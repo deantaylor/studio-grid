@@ -5,6 +5,8 @@ contextBridge.exposeInMainWorld("electronAPI", {
   saveSet: (payload) => ipcRenderer.invoke("save-set", payload),
   getNiBridgeSetting: () => ipcRenderer.invoke("get-ni-bridge-setting"),
   setNiBridgeSetting: (enabled) => ipcRenderer.invoke("set-ni-bridge-setting", enabled),
+  setNiBridgePreview: (visible) => ipcRenderer.invoke("set-ni-bridge-preview", visible),
+  onNiBridgeStatus: (handler) => ipcRenderer.on("ni-bridge-status", (_event, status) => handler(status)),
   setDirty: (dirty) => ipcRenderer.send("dirty-changed", { dirty: !!dirty }),
   onSaveBeforeQuit: (handler) => ipcRenderer.on("save-before-quit", handler),
   respondSaveBeforeQuit: (ok) => ipcRenderer.send("save-before-quit-result", { ok: !!ok }),

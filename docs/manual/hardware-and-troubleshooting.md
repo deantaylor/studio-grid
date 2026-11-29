@@ -24,5 +24,6 @@
 ## Troubleshooting
 - No grid input/LEDs: verify `serialosc`, replug hardware, wait for rediscovery.
 - No MIDI output: verify WebMIDI permission and per-page output/channel routing.
-- External clock not advancing: verify clock source is `External` and input is selected.
+- If external clock is missing, check that the source is sending MIDI clock and
+  that MIDI settings show the correct clock input or **Any MIDI input**.
 - Lost work after reload: export regularly or enable auto-load last project.

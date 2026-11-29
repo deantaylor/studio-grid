@@ -111,7 +111,7 @@ test("the eighth-row layout shows notes on its top row at the upper scroll limit
 });
 
 test("Monome note edit uses the right column and top row unless the held note occupies that edge", async () => {
-  for (const [x, row, uiMode] of [[14, 1, false], [15, 0, false], [15, 0, true], [2, 7, true]]) {
+  for (const [x, row, uiMode] of [[14, 2, false], [14, 2, true], [15, 0, false], [15, 0, true], [2, 7, true]]) {
     const state = new SGridState();
     const options = { uiMode };
     state.pages[1].sequencerStopped = true;
@@ -133,6 +133,7 @@ test("Monome note edit uses the right column and top row unless the held note oc
     assert.equal(state.handleGridKey(8, timingRow, 1, options)?.microOffset, 1);
     state.handleGridKey(8, timingRow, 0, options);
     assert.equal(state.handleGridKey(octaveColumn, twoOctavesUpRow, 1, options)?.octave, 2);
+    assert.equal(state.getPattern().steps[octaveColumn].on, false);
     state.handleGridKey(octaveColumn, twoOctavesUpRow, 0, options);
     state.handleGridKey(x, row, 0, options);
     assert.equal(state.microtiming.active, false);

@@ -18,12 +18,14 @@ On macOS, install a current stable Rust toolchain to build the bundled
 Native Instruments bridge. Packaging builds it automatically from the Encdr
 sources included in the repository. For an unpackaged app, run
 `npm run ni:build` once, then `npm run electron` and turn on the bridge in
-**Settings → General**. The [NI controller guide](ni-controller.md) lists the
+**Settings → NI Bridge**. The [NI controller guide](ni-controller.md) lists the
 supported models.
 
 ### Live NI display preview
 
-On macOS, run `npm run ni:build` and then `npm run electron:ni:preview`.
+In the macOS desktop app, turn on **Show displays on screen** under
+**Settings → NI Bridge**. The setting is off by default. From a checkout,
+`npm run ni:build` and `npm run electron:ni:preview` also open the preview.
 One window shows the two 480 × 272 NI displays side by side. On narrow screens
 the panels stack. The preview follows the controller Studio Grid owns, or
 shows a live track view as you edit or play when no controller is owned.
