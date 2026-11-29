@@ -40,7 +40,11 @@
 
 ## MIDI, Clock, and Transport
 - Transport supports play/stop from UI and hardware interactions.
-- Clock source can be internal or external MIDI clock.
+- Studio Grid uses its internal clock until it receives MIDI clock. If the
+  internal sequencer is already playing, incoming clock takes over at the
+  current position. When MIDI clock stops arriving, press Play to use the
+  internal sequencer again.
+- In MIDI settings, choose a clock input or leave **Any MIDI input** selected.
 - Tempo and swing are adjustable from top bar and settings.
 - Base note length supports `1/8`, `1/16`, `1/32`.
 - MIDI output and channel are per-page.
