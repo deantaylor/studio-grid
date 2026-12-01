@@ -1,3 +1,10 @@
+import { normalizeLiveTrack, normalizeNativeLane, parameterAddressKey, parameterValue } from "../public/parameter-target.js";
+import {
+  ccAddressKey, isLauncherParameterPage, LAUNCHER_PARAMETER_LENGTH, LAUNCHER_PARAMETER_PAGE,
+  normalizeAssignment, PARAMETER_LANE_COUNT
+} from "../public/parameter-midi.js";
+import { hasParameterSteps, laneSteps } from "./parameter-locks.js";
+
 // Base pitch for degree 0, octave 0 (C3). Raised one octave.
 const BASE_PITCH = 48;
 const TRACK_ACTIVITY_FLASH_MS = 10;
@@ -8,6 +15,8 @@ const PPQN_INT = 96;
 const INT_MULT = PPQN_INT / PPQN_EXT;
 const TICKS_PER_STEP_EXT = PPQN_EXT / 4;
 const TICKS_PER_STEP_INT = TICKS_PER_STEP_EXT * INT_MULT;
+const validLauncherRoute = (route) => typeof route?.outId === "string" &&
+  Number.isInteger(route.channel) && route.channel >= 1 && route.channel <= 16;
 const PATTERN_CONTROL_BUTTON = 15; // bottom-row button to enter pattern control view (x index)
 const PATTERN_MODIFIER_BUTTON = 14;
 const NOTE_VIEW_UP_BUTTON = PATTERN_CONTROL_BUTTON;
@@ -88,6 +97,7 @@ export class SGridState {
     this.gateLength = 1; // fraction of step length (0.25..1)
     this.scale = { root: 0, mode: "major" };
     this.pages = this.buildDefaultPages();
+    this.launcherParameters = this.buildLauncherParameters();
     this.sequencerTypes = this.pages.map((p, i) => (i === 0 ? null : p.sequencerType));
     this.sequencerTypes = this.pages.map((p, i) => (i === 0 ? null : p.sequencerType));
     this.deviceNames = this.pages.map((p, i) => (i === 0 ? null : p.name));
@@ -332,6 +342,7 @@ export class SGridState {
   }
 
   resetTickCounters() {
+    this.playheads[0] = 0;
     this.pageTicks = Array(9).fill(0);
     this.pageTickPos = Array(9).fill(-1);
     this.skipNextMDNote = {};
@@ -358,6 +369,7 @@ export class SGridState {
       time_scale: 1.0,
       change_mode: "end_of_pattern",
       barView: 0,
+      parameterSteps: laneSteps(),
       steps
     };
   }
@@ -601,6 +613,8 @@ export class SGridState {
         note: "",
         color: DEFAULT_DEVICE_COLORS[p - 1] || "#ffb703",
         active_pattern: 1,
+        parameterDevice: { adapter: "midi", slot: 0 },
+        parameterLanes: Array(PARAMETER_LANE_COUNT).fill(null),
         patterns,
         transpose: 0,
         noteViewOffset: 0,
@@ -617,7 +631,19 @@ export class SGridState {
     return pages;
   }
 
+  buildLauncherParameters() {
+    return Array.from({ length: PARAMETER_LANE_COUNT }, () => ({
+      parameterDevice: { adapter: "midi", slot: 0 },
+      parameterLanes: [null],
+      route: { outId: "", channel: 1 },
+      active_pattern: 1,
+      sequencerStopped: false,
+      patterns: [null, { length_steps: LAUNCHER_PARAMETER_LENGTH, time_scale: 1, parameterSteps: [{}] }]
+    }));
+  }
+
   resetSet({ defaultColor, keepDeviceNames = false, keepMidi = false } = {}) {
+    this.launcherParameters = this.buildLauncherParameters();
     const fallbackColor = safeColor(defaultColor, BASE_DEFAULT_DEVICE_COLOR);
     const newColors = [null];
     const newNotes = [null];
@@ -637,6 +663,8 @@ export class SGridState {
         patterns.push(this.makeEmptyPattern());
       }
       page.patterns = patterns;
+      page.parameterDevice = { adapter: "midi", slot: 0 };
+      page.parameterLanes = Array(PARAMETER_LANE_COUNT).fill(null);
       page.active_pattern = 1;
       page.pending_pattern = null;
       page.pendingMute = null; // legacy mute flag
@@ -697,7 +725,7 @@ export class SGridState {
       for (let b = oldBars; b < newBars; b++) {
         // only autofill if target bar is empty to preserve previously entered data
         const start = b * 16;
-        const hasData = pat.steps.slice(start, start + 16).some((s) => s?.on);
+        const hasData = pat.steps.slice(start, start + 16).some((s) => s?.on) || hasParameterSteps(pat, start, 16);
         if (hasData) continue;
         const src = b % oldBars;
         const snap = this.barSnapshot(page, pattern, src);
@@ -742,7 +770,127 @@ export class SGridState {
 
   setMidiConfig(page, cfg) {
     if (page < 1 || page > 8) return;
-    this.midi[page] = { ...this.midi[page], ...cfg };
+    const before = this.midi[page];
+    if (!before || !this.pages[page]) return;
+    const after = { ...before, ...cfg };
+    if (before.outId !== after.outId || before.channel !== after.channel) {
+      this.pages[page].parameterLanes = this.pages[page].parameterLanes.map((lane) =>
+        lane?.baseline && !lane.native ? { ...lane, stale: true } : lane);
+    }
+    this.midi[page] = after;
+  }
+
+  reservedParameterAddresses() {
+    const reserved = [];
+    for (let page = 1; page <= 8; page++) {
+      const { outId, channel } = this.midi[page];
+      if (!outId) continue;
+      const track = this.pages[page];
+      if (track.sequencerType === "cc") reserved.push(ccAddressKey({ outId, channel, cc: track.ccNumber }));
+      if (track.sequencerType === "mdtonal") {
+        const { ccNumber, ccChannel } = this.mdTrackConfig(page);
+        reserved.push(ccAddressKey({ outId, channel: ccChannel, cc: ccNumber }));
+      }
+    }
+    return reserved;
+  }
+
+  parameterTrack(page) {
+    if (!Number.isInteger(page)) return null;
+    return isLauncherParameterPage(page) ? this.launcherParameters[page - LAUNCHER_PARAMETER_PAGE] : this.pages[page];
+  }
+
+  parameterTracks() {
+    return [...this.pages, ...this.launcherParameters];
+  }
+
+  parameterRoute(page) {
+    return this.parameterTrack(page)?.route ?? this.midi[page];
+  }
+
+  setParameterDevice(page, adapter, slot = 0, liveTrack = null) {
+    const track = this.parameterTrack(page);
+    if (!track || !["midi", "g2", "g1", "live"].includes(adapter) || !Number.isInteger(slot) || slot < 0 || slot > 3 ||
+        (adapter === "live" && (slot !== 0 || (liveTrack !== null && !normalizeLiveTrack(liveTrack))))) {
+      return "Select a valid track adapter and slot.";
+    }
+    const before = track.parameterDevice;
+    if (before.adapter !== adapter || (adapter !== "midi" && before.slot !== slot) ||
+        (adapter === "live" && (before.liveTrack?.index !== liveTrack?.index || before.liveTrack?.name !== liveTrack?.name))) {
+      track.parameterDevice = adapter === "live" ? { adapter, slot: 0, liveTrack: normalizeLiveTrack(liveTrack) } : { adapter, slot };
+      track.parameterLanes.fill(null);
+    }
+    return null;
+  }
+
+  parameterLaneAddress(page, lane, route = this.parameterRoute(page)) {
+    const { slot, liveTrack } = this.parameterTrack(page).parameterDevice;
+    return parameterAddressKey({ ...lane, ...route, slot, liveTrack });
+  }
+
+  setParameterAssignment(page, lane, raw, launcherRoute) {
+    const track = this.parameterTrack(page);
+    if (!track || !Number.isInteger(lane) || lane < 0 || lane >= track.parameterLanes.length) return "Invalid parameter lane.";
+    if (raw === null) {
+      track.parameterLanes[lane] = null;
+      return null;
+    }
+    const { adapter } = track.parameterDevice;
+    if (launcherRoute !== undefined && (!isLauncherParameterPage(page) || adapter !== "midi" ||
+        !validLauncherRoute(launcherRoute))) {
+      return "Choose a MIDI output and channel for this launcher lane.";
+    }
+    const route = launcherRoute ?? this.parameterRoute(page);
+    if (isLauncherParameterPage(page) && adapter === "midi" && !route.outId) {
+      return "Choose a MIDI output for this launcher lane.";
+    }
+    if (adapter === "live" && !track.parameterDevice.liveTrack) return "Choose a Live track before assigning a parameter.";
+    const native = adapter !== "midi";
+    const assignment = native ? normalizeNativeLane(raw, adapter) : normalizeAssignment(raw, route.channel);
+    if (!assignment) return adapter === "live" ? "Select a valid Live parameter." :
+      native ? `Select a valid Nord ${adapter.toUpperCase()} parameter.` : "Enter a valid CC for this lane.";
+    const address = this.parameterLaneAddress(page, assignment, route);
+    if (this.reservedParameterAddresses().includes(address)) return "That destination is used by an existing CC sequencer.";
+    if (this.parameterTracks().some((other, index) => other?.parameterLanes.some((entry, slot) =>
+      entry && (index !== page || slot !== lane) && (entry.id === assignment.id ||
+        ((native || route.outId || index === page) && this.parameterLaneAddress(index, entry) === address))))) {
+      return "That destination is already assigned to another lane.";
+    }
+    if (launcherRoute) track.route = { outId: route.outId, channel: route.channel };
+    track.parameterLanes[lane] = assignment;
+    return null;
+  }
+
+  setParameterStep(page, pattern, lane, step, edit) {
+    const track = this.parameterTrack(page);
+    const pat = track?.patterns[pattern];
+    if (!Number.isInteger(lane) || lane < 0 || lane >= PARAMETER_LANE_COUNT) return;
+    const steps = pat?.parameterSteps[lane];
+    if (!steps || !Number.isInteger(step) || step < 0 || step >= pat.length_steps) return;
+    const assignment = track.parameterLanes[lane];
+    if (assignment?.native && Number.isInteger(edit.lock)) edit = { ...edit, lock: parameterValue(assignment, edit.lock) };
+    const result = laneSteps([{ [step]: { ...steps[step], ...edit } }])[0][step];
+    if (result) steps[step] = result;
+    else delete steps[step];
+  }
+
+  parameterConfig() {
+    return {
+      swing: this.swing,
+      tracks: this.parameterTracks().map((track, page) => track && ({
+        device: track.parameterDevice,
+        lanes: track.parameterLanes.map((lane) => lane && (lane.native
+          ? { ...lane, slot: track.parameterDevice.slot, ...(lane.adapter === "live" && { liveTrack: track.parameterDevice.liveTrack }) }
+          : { ...lane, ...this.parameterRoute(page) })),
+        ...(track.route && { route: track.route }),
+        pattern: track.active_pattern,
+        stopped: track.sequencerStopped,
+        length: track.patterns[track.active_pattern]?.length_steps,
+        scale: track.patterns[track.active_pattern]?.time_scale,
+        steps: track.patterns.map((pat) => hasParameterSteps(pat) ? pat.parameterSteps : null)
+      })),
+      reserved: this.reservedParameterAddresses()
+    };
   }
 
   setMDSlideFactor(val) {
@@ -1090,6 +1238,7 @@ export class SGridState {
           time_scale: pat.time_scale,
           change_mode: pat.change_mode,
           barView: pat.barView || 0,
+          ...(hasParameterSteps(pat) && { parameterSteps: laneSteps(pat.parameterSteps) }),
           steps: pat.steps.map((s) => ({
             on: !!s.on,
             degree: s.degree || 0,
@@ -1123,6 +1272,9 @@ export class SGridState {
         drumNotes: Array.isArray(p.drumNotes) ? p.drumNotes.slice(0, 8) : undefined,
         ccNumber: clamp(Math.round(p.ccNumber ?? DEFAULT_CC), 0, 127),
         mdTrack: clamp(Math.round(p.mdTrack || 1), 1, 16),
+        ...(p.parameterDevice.adapter !== "midi" && { parameterDevice: { ...p.parameterDevice } }),
+        ...(p.parameterLanes.some(Boolean) && { parameterLanes: p.parameterLanes.map((lane) =>
+          lane && (lane.native ? normalizeNativeLane(lane, p.parameterDevice.adapter) : normalizeAssignment(lane, this.midi[idx].channel))) }),
         patterns
       };
     });
@@ -1131,6 +1283,13 @@ export class SGridState {
       tempo: this.tempo,
       swing: this.swing,
       microFormat: "int96",
+      parameterLockVersion: 1,
+      launcherParameters: this.launcherParameters.map((track) => ({
+        parameterDevice: structuredClone(track.parameterDevice),
+        parameterLanes: structuredClone(track.parameterLanes),
+        route: { ...track.route },
+        steps: laneSteps(track.patterns[1].parameterSteps)
+      })),
       scale: this.scale,
       sequencerTypes: this.pages.map((p, idx) => (idx === 0 ? null : p?.sequencerType || "mono")),
       pages,
@@ -1189,6 +1348,28 @@ export class SGridState {
       });
     }
 
+    for (let p = 1; p <= 8; p++) {
+      const route = this.midi[p];
+      const device = snap.pages?.[p]?.parameterDevice;
+      const live = device?.adapter === "live";
+      const native = ["g1", "g2"].includes(device?.adapter) && Number.isInteger(device.slot) && device.slot >= 0 && device.slot < 4;
+      const liveTrack = live ? normalizeLiveTrack(device.liveTrack) : null;
+      this.pages[p].parameterDevice = live ? { adapter: "live", slot: 0, liveTrack } :
+        native ? { adapter: device.adapter, slot: device.slot } : { adapter: "midi", slot: 0 };
+      this.pages[p].parameterLanes = Array.from({ length: PARAMETER_LANE_COUNT }, (_, lane) => {
+        if (snap.parameterLockVersion !== 1) return null;
+        const raw = snap.pages?.[p]?.parameterLanes?.[lane];
+        if (live) return liveTrack ? normalizeNativeLane(raw, "live") : null;
+        if (native) return normalizeNativeLane(raw, device.adapter);
+        const assignment = normalizeAssignment(raw, route.channel);
+        if (assignment?.baseline && typeof raw.outId === "string" &&
+            (raw.outId !== route.outId || raw.channel !== route.channel)) assignment.stale = true;
+        return assignment;
+      });
+      for (const pat of this.pages[p].patterns) {
+        if (pat) pat.parameterSteps = laneSteps();
+      }
+    }
     if (Array.isArray(snap.pages)) {
       for (let p = 1; p <= 8; p++) {
         const pageSnap = snap.pages[p];
@@ -1218,6 +1399,7 @@ export class SGridState {
             }
             const pat = page.patterns[pi] || this.makeEmptyPattern();
             page.patterns[pi] = pat;
+            if (snap.parameterLockVersion === 1) pat.parameterSteps = laneSteps(patSnap.parameterSteps);
             pat.length_steps = clamp(patSnap.length_steps || pat.length_steps, 1, 128);
             pat.root = patSnap.root || 0;
             pat.scale_mode = patSnap.scale_mode || "major";
@@ -1256,11 +1438,31 @@ export class SGridState {
         }
       }
     }
+    this.launcherParameters = this.buildLauncherParameters();
+    if (snap.parameterLockVersion === 1) {
+      this.launcherParameters.forEach((track, index) => {
+        const saved = snap.launcherParameters?.[index];
+        if (!saved) return;
+        const page = LAUNCHER_PARAMETER_PAGE + index;
+        const device = saved.parameterDevice;
+        if (this.setParameterDevice(page, device?.adapter, device?.slot, normalizeLiveTrack(device?.liveTrack))) return;
+        if (validLauncherRoute(saved.route)) track.route = { outId: saved.route.outId, channel: saved.route.channel };
+        const lane = saved.parameterLanes?.[0];
+        if (device.adapter === "midi" && track.route.outId) {
+          track.parameterLanes[0] = normalizeAssignment(lane, track.route.channel);
+        } else if (device.adapter !== "midi" && (device.adapter !== "live" || track.parameterDevice.liveTrack)) {
+          track.parameterLanes[0] = normalizeNativeLane(lane, device.adapter);
+        }
+        const [steps] = laneSteps(saved.steps, 0, LAUNCHER_PARAMETER_LENGTH);
+        track.patterns[1].parameterSteps[0] = steps;
+      });
+    }
     return true;
   }
 
   syncPlayheads(tickIndex) {
     const idx = Math.max(0, Math.floor(tickIndex || 0));
+    this.playheads[0] = idx % LAUNCHER_PARAMETER_LENGTH;
     for (let p = 1; p <= 8; p++) {
       const pat = this.pages[p]?.patterns[this.pages[p]?.active_pattern];
       if (!pat) continue;
@@ -3245,7 +3447,7 @@ export class SGridState {
       if (hasHiddenData) {
         const pg = this.pages[pageIdx];
         const targetPattern = patternIdx || pg?.active_pattern;
-        if (targetPattern) this.clearPattern(pageIdx, targetPattern);
+        if (targetPattern) this.clearPattern(pageIdx, targetPattern, { notesOnly: true });
       }
     }
   }
@@ -3260,6 +3462,8 @@ export class SGridState {
       length_steps: pat.length_steps,
       time_scale: pat.time_scale,
       barView: pat.barView || 0,
+      parameterSteps: laneSteps(pat.parameterSteps),
+      parameterAddresses: pg.parameterLanes.map((lane) => lane && this.parameterLaneAddress(page, lane)),
       steps: pat.steps.map((s) => ({
         on: !!s.on,
         degree: s.degree || 0,
@@ -3292,6 +3496,7 @@ export class SGridState {
     if (snap.time_scale !== undefined) {
       pat.time_scale = Math.max(1, Math.min(4, Number(snap.time_scale) || 1));
     }
+    pat.parameterSteps = laneSteps(snap.parameterSteps);
     pat.barView = clamp(snap.barView || 0, 0, Math.max(0, Math.ceil(pat.length_steps / 16) - 1));
     for (let i = 0; i < pat.steps.length && i < snap.steps.length; i++) {
       const s = snap.steps[i];
@@ -3330,6 +3535,8 @@ export class SGridState {
     return {
       length_steps: snap.length_steps,
       bar,
+      parameterSteps: laneSteps(snap.parameterSteps, start, 16),
+      parameterAddresses: snap.parameterAddresses,
       steps: snap.steps.slice(start, end)
     };
   }
@@ -3344,10 +3551,18 @@ export class SGridState {
     const bars = Math.max(1, Math.ceil(len / 16));
     const barIdx = clamp(bar || 0, 0, bars - 1);
     const start = barIdx * 16;
+    const copiedLanes = laneSteps(snap.parameterSteps, 0, 16);
+    pat.parameterSteps.forEach((lane, index) => {
+      for (let i = 0; i < 16; i++) {
+        const entry = copiedLanes[index][i];
+        if (entry) lane[start + i] = entry;
+        else delete lane[start + i];
+      }
+    });
     for (let i = 0; i < 16 && (start + i) < pat.steps.length; i++) {
       const s = snap.steps?.[i];
       if (!s) {
-        this.clearStep(pat, start + i);
+        this.clearStep(pat, start + i, page, { skipAutoClear: true });
         continue;
       }
       pat.steps[start + i] = {
@@ -3376,7 +3591,7 @@ export class SGridState {
     if (patternIdx < 1 || patternIdx > 8) return false;
     const pat = this.pages[pageIdx]?.patterns?.[patternIdx];
     if (!pat || !Array.isArray(pat.steps)) return false;
-    return pat.steps.some((s) => s?.on);
+    return pat.steps.some((s) => s?.on) || hasParameterSteps(pat);
   }
 
   patternSelectorLevel(pageIdx, patternIdx) {
@@ -3394,17 +3609,20 @@ export class SGridState {
 
   deviceHasData(pageIdx) {
     if (pageIdx < 1 || pageIdx > 8) return false;
-    const patterns = this.pages[pageIdx]?.patterns;
+    const track = this.pages[pageIdx];
+    if (track?.parameterLanes.some(Boolean)) return true;
+    const patterns = track?.patterns;
     if (!Array.isArray(patterns)) return false;
-    return patterns.some((pat, idx) => idx > 0 && Array.isArray(pat?.steps) && pat.steps.some((s) => s?.on));
+    return patterns.some((pat, idx) => idx > 0 && (pat?.steps.some((s) => s?.on) || hasParameterSteps(pat)));
   }
 
-  clearPattern(page, pattern) {
+  clearPattern(page, pattern, { notesOnly = false } = {}) {
     if (page < 1 || page > 8) return;
     const pg = this.pages[page];
     if (!pg || pattern < 1 || pattern > 8) return;
     const pat = pg.patterns[pattern];
     if (!pat) return;
+    if (!notesOnly) pat.parameterSteps = laneSteps();
     pat.steps.forEach((_, idx) => this.clearStep(pat, idx, page, { skipAutoClear: true, patternIdx: pattern }));
     this.enqueueOctaveOverlay({ page, clearAll: true });
   }
@@ -3420,11 +3638,12 @@ export class SGridState {
     const barIdx = clamp(bar || 0, 0, bars - 1);
     const start = barIdx * 16;
     for (let i = 0; i < 16 && (start + i) < pat.steps.length; i++) {
+      for (const lane of pat.parameterSteps) delete lane[start + i];
       this.clearStep(pat, start + i, page, { skipAutoClear: true, patternIdx: pattern });
     }
     const hasDataInLength = pat.steps.slice(0, len).some((s) => s?.on);
     if (!hasDataInLength) {
-      this.clearPattern(page, pattern);
+      this.clearPattern(page, pattern, { notesOnly: true });
       return;
     }
     this.enqueueOctaveOverlay({ page, clearAll: true });
@@ -3462,6 +3681,14 @@ export class SGridState {
           nextSteps[dest] = pat.steps[start + i];
         }
         pat.steps = nextSteps;
+        pat.parameterSteps = pat.parameterSteps.map((lane) => Object.fromEntries(
+          Object.entries(lane).map(([key, value]) => {
+            const index = Number(key);
+            const destination = index >= start && index < start + span
+              ? start + (index - start + norm) % span : index;
+            return [destination, value];
+          })
+        ));
         changed = true;
       }
     }
@@ -3541,6 +3768,8 @@ export class SGridState {
     const barChanges = [];
     const barPlayheadChanges = [];
     const midiEvents = [];
+    const parameterVisits = [];
+    let parameterContextChanged = false;
     this.gatePadMs = externalStepMs ? this.externalGatePadMs : 0;
     this.lastTickTime = Date.now();
     const currentTick = this.tickCount; // use pre-increment tick for alignment
@@ -3549,6 +3778,18 @@ export class SGridState {
     this.pulse = (currentTick % 4) === 0; // pulse on quarter notes (assuming 1/16 ticks)
     const isGlobalBarBoundary = (currentTick % 16) === 0;
     const patternSwitches = [];
+    const swingAmount = Math.max(0, Math.min(0.5, ((this.swing || 50) - 50) / 60));
+    const swingTicks = Math.round(TICKS_PER_STEP_INT * swingAmount);
+    const launcherStep = currentTick % LAUNCHER_PARAMETER_LENGTH;
+    this.playheads[0] = launcherStep;
+    this.launcherParameters.forEach((track, index) => {
+      if (!track.parameterLanes[0]) return;
+      parameterVisits.push({
+        type: "parameter_step", page: LAUNCHER_PARAMETER_PAGE + index, pattern: 1,
+        step: launcherStep, length: LAUNCHER_PARAMETER_LENGTH, hasNote: false,
+        tick: baseTick + (launcherStep % 2 ? swingTicks : 0), baseTick, stepTicks: TICKS_PER_STEP_INT, swingTicks
+      });
+    });
     for (let p = 1; p <= 8; p++) {
       const page = this.pages[p];
       if (!page) continue;
@@ -3559,6 +3800,7 @@ export class SGridState {
         if (nextPat) {
           const prevIdx = page.active_pattern;
           page.active_pattern = page.pending_pattern;
+          parameterContextChanged = true;
           page.pending_pattern = null;
           this.pendingPatternTick[p] = null;
           page.patterns[page.active_pattern].barView = 0;
@@ -3581,6 +3823,7 @@ export class SGridState {
             this.pendingStopTick[p] = null;
           } else {
             page.sequencerStopped = targetStop;
+            parameterContextChanged = true;
             page.pendingStop = null;
             this.pendingStopTick[p] = null;
             if (!page.sequencerStopped) {
@@ -3604,6 +3847,16 @@ export class SGridState {
       const prevPos = this.pageTickPos[p] ?? -1;
       const canWrapSlide = prevPos === (len - 1);
       this.pageTicks[p] = currentTicks + 1;
+      let parameterVisit;
+      if ((prevPos !== stepPos || (len === 1 && currentTicks % scaleFactor === 0)) && page.parameterLanes.some(Boolean)) {
+        parameterVisit = {
+          type: "parameter_step", page: p, pattern: page.active_pattern, step: stepPos, length: len,
+          hasNote: prevPos !== stepPos && page.sequencerType !== "cc" && !!pat.steps[stepPos]?.on,
+          tick: baseTick + (stepPos % 2 ? swingTicks : 0), baseTick, stepTicks: TICKS_PER_STEP_INT * scaleFactor,
+          swingTicks, firstStepTicks: (scaleFactor - currentTicks % scaleFactor) * TICKS_PER_STEP_INT
+        };
+        parameterVisits.push(parameterVisit);
+      }
       if (prevPos === stepPos) {
         continue; // no new step to process this tick at this scale
       }
@@ -3627,12 +3880,12 @@ export class SGridState {
       const prevStep = pat.steps[(pos - 1 + len) % len];
       const seqTypePlay = page.sequencerType || "mono";
       const skipMdNote = (seqTypePlay === "mdtonal" && this.skipNextMDNote && this.skipNextMDNote[p] === pos);
+      if (parameterVisit && (skipCurrentStep || skipMdNote)) parameterVisit.hasNote = false;
       if (skipMdNote) {
         delete this.skipNextMDNote[p];
       }
       const baseDur = externalStepMs ? (externalStepMs * scaleFactor) : this.stepDurationMs(scaleFactor);
-      const swingAmt = Math.max(0, Math.min(0.5, (this.swing || 50) > 50 ? (this.swing - 50) / 60 : 0));
-      const swingOffsetTicks = (pos % 2 === 1) ? Math.round(TICKS_PER_STEP_INT * swingAmt) : 0;
+      const swingOffsetTicks = pos % 2 === 1 ? swingTicks : 0;
       const chan = clamp(this.midi[p]?.channel || 1, 1, 16);
       // Legacy mute path kept for reference:
       // if (page.muted) {
@@ -3753,6 +4006,7 @@ export class SGridState {
                 const pitchPrev = this.calcPitch(pat.root || 0, mode, prevStep.degree || 0, prevStep.octave || 0) + pageTranspose;
                 const samePitch = pitchPrev === pitchCur;
                 if (samePitch) {
+                  if (parameterVisit) parameterVisit.hasNote = false;
                   continue; // already held by previous slide gate
                 }
                 if (!step.slide && !step.chain) {
@@ -3846,6 +4100,7 @@ export class SGridState {
                 continue;
               }
             }
+            let heldNotes = 0;
             degrees.forEach((deg) => {
               if (seqTypePlay === "poly") {
                 const octave = this.getNoteOctave(step, deg);
@@ -3856,7 +4111,10 @@ export class SGridState {
                 const prevSlidesHere = (prevStep?.on && this.hasPolyNoteSlide(prevStep, deg)
                   && Array.isArray(prevStep.notes) && prevStep.notes.includes(deg)
                   && this.getNoteOctave(prevStep, deg) === octave) || wrapSlidesHere;
-                if (prevSlidesHere) return;
+                if (prevSlidesHere) {
+                  heldNotes++;
+                  return;
+                }
                 const pageTranspose = this.pages[p].transpose || 0;
                 const pitch = this.calcPitch(pat.root || 0, mode, deg || 0, octave) + pageTranspose;
                 const microOffset = this.getNoteMicroOffset(step, deg, seqTypePlay);
@@ -3916,12 +4174,13 @@ export class SGridState {
                 });
               }
             });
+            if (parameterVisit && heldNotes === degrees.length) parameterVisit.hasNote = false;
           }
         }
       }
       const nextPos = (pos + 1) % len;
       const nextStepObj = pat.steps[nextPos];
-      const nextSwingOffsetTicks = (nextPos % 2 === 1) ? Math.round(TICKS_PER_STEP_INT * swingAmt) : 0;
+      const nextSwingOffsetTicks = nextPos % 2 === 1 ? swingTicks : 0;
       const nextBaseTick = baseTick + TICKS_PER_STEP_INT;
       if (nextStepObj?.on) {
         if (seqTypePlay === "mdtonal") {
@@ -4175,7 +4434,7 @@ export class SGridState {
       barChanges.push(...this.applyFollowToPlayhead());
     }
     const ledFrame = this.renderLED();
-    return { midiEvents, ledFrame, patternSwitches, barChanges, barPlayheadChanges };
+    return { midiEvents, parameterVisits, parameterContextChanged, ledFrame, patternSwitches, barChanges, barPlayheadChanges };
   }
 
   applyFollowToPlayhead() {
@@ -4530,7 +4789,7 @@ export class SGridState {
         if (hasHiddenData) {
           const pg = this.pages[pageIdx];
           const targetPattern = opts.patternIdx || pg?.active_pattern;
-          if (targetPattern) this.clearPattern(pageIdx, targetPattern);
+          if (targetPattern) this.clearPattern(pageIdx, targetPattern, { notesOnly: true });
         }
       }
     }
@@ -4733,6 +4992,37 @@ export class SGridState {
     return frame;
   }
 
+  visiblePlayheadColumn() {
+    const page = this.pages[this.currentPage];
+    const pattern = page?.patterns[page.active_pattern];
+    if (!pattern || page.sequencerStopped) return null;
+    const step = Math.max(0, Math.floor(this.playheads[this.currentPage] ?? 0)) % Math.max(1, pattern.length_steps);
+    return Math.floor(step / 16) === (pattern.barView || 0) ? step % 16 : null;
+  }
+
+  isomorphicPlayheadLevel() {
+    return Math.max(1, Math.round((this.ledLevels.playhead || 15) * 0.25));
+  }
+
+  gridPlayhead() {
+    if (this.patternControlMode) {
+      return { page: 0, pattern: 1, bar: 0, column: this.playheads[0], level: this.ledLevels.playhead };
+    }
+    const column = this.visiblePlayheadColumn();
+    if (column === null) return null;
+    const page = this.pages[this.currentPage];
+    const pattern = page.active_pattern;
+    const bar = page.patterns[pattern].barView || 0;
+    const stepLevel = this.ledLevels.step_on || 10;
+    let level = this.isIsomorphicMode(this.currentPage)
+      ? Math.max(Math.round(stepLevel * 0.35), this.isomorphicPlayheadLevel())
+      : this.ledLevels.playhead;
+    if (this.microtiming.active) {
+      level = Math.min(level, Math.max(1, Math.min(15, Math.round(stepLevel * 0.2))));
+    }
+    return { page: this.currentPage, pattern, bar, column, level };
+  }
+
   renderIsomorphicLED(slideTimeMs, opts = {}) {
     const WIDTH = 16;
     const STEP_ROWS = 7;
@@ -4751,19 +5041,12 @@ export class SGridState {
         baseFrame[idx] = info.degree === 0 ? rootLevel : baseLevel;
       }
     }
-    if (!page.sequencerStopped) {
-      const pat = page.patterns?.[page.active_pattern];
-      const len = Math.max(1, pat?.length_steps || 16);
-      const ph = Math.max(0, Math.floor(this.playheads[this.currentPage] ?? 0)) % len;
-      const phBar = Math.floor(ph / 16);
-      const bar = pat?.barView || 0;
-      if (phBar === bar) {
-        const phX = ph % 16;
-        const playLevel = Math.max(1, Math.round((this.ledLevels.playhead || 15) * 0.25));
-        for (let yy = 0; yy < STEP_ROWS; yy += 1) {
-          const idx = yy * WIDTH + phX;
-          baseFrame[idx] = Math.max(baseFrame[idx] || 0, playLevel);
-        }
+    const column = this.visiblePlayheadColumn();
+    if (column !== null) {
+      const playLevel = this.isomorphicPlayheadLevel();
+      for (let yy = 0; yy < STEP_ROWS; yy += 1) {
+        const idx = yy * WIDTH + column;
+        baseFrame[idx] = Math.max(baseFrame[idx] || 0, playLevel);
       }
     }
     const activeMidi = this.getActiveNotesSet(this.currentPage);
@@ -4799,19 +5082,12 @@ export class SGridState {
         frame[y * WIDTH + x] = info.degree === 0 ? rootLevel : baseLevel;
       }
     }
-    if (!page.sequencerStopped) {
-      const pat = page.patterns?.[page.active_pattern];
-      const len = Math.max(1, pat?.length_steps || 16);
-      const ph = Math.max(0, Math.floor(this.playheads[this.currentPage] ?? 0)) % len;
-      const phBar = Math.floor(ph / 16);
-      const bar = pat?.barView || 0;
-      if (phBar === bar) {
-        const phX = ph % 16;
-        const playLevel = Math.max(1, Math.round((this.ledLevels.playhead || 15) * 0.25));
-        for (let yy = 0; yy < HEIGHT; yy += 1) {
-          const idx = yy * WIDTH + phX;
-          frame[idx] = Math.max(frame[idx] || 0, playLevel);
-        }
+    const column = this.visiblePlayheadColumn();
+    if (column !== null) {
+      const playLevel = this.isomorphicPlayheadLevel();
+      for (let yy = 0; yy < HEIGHT; yy += 1) {
+        const idx = yy * WIDTH + column;
+        frame[idx] = Math.max(frame[idx] || 0, playLevel);
       }
     }
     const activeMidi = this.getActiveNotesSet(this.currentPage);
@@ -4896,10 +5172,7 @@ export class SGridState {
         uiFrame[x] = topFrame ? (topFrame[6 * WIDTH + x] || 0) : 0;
       }
     }
-    const bar = pat.barView || 0;
-    const len = Math.max(1, pat.length_steps);
-    const ph = Math.max(0, Math.floor(this.playheads[this.currentPage] ?? 0)) % len;
-    const playheadColumn = !page.sequencerStopped && Math.floor(ph / WIDTH) === bar ? ph % WIDTH : null;
+    const playheadColumn = this.visiblePlayheadColumn();
     this.octaveAnchorCells({ uiMode: true }).forEach((index) => {
       uiFrame[index] = OCTAVE_ANCHOR_LEVEL;
     });
@@ -5178,17 +5451,10 @@ export class SGridState {
           }
         }
       }
-      // microtiming hint in edit mode: light left/right neighbors by offset sign
-      if (!page.sequencerStopped) {
-        const len = Math.max(1, pat.length_steps);
-        // Use the computed playhead to avoid the pageTicks pre-increment offset.
-        const ph = Math.max(0, Math.floor(this.playheads[this.currentPage] ?? 0)) % len;
-        const phBar = Math.floor(ph / 16);
-        if (phBar === bar) {
-          playheadColumn = ph % WIDTH;
-          for (let yy = 0; yy < STEP_ROWS; yy++) {
-            frame[yy * WIDTH + playheadColumn] = PLAYHEAD;
-          }
+      playheadColumn = this.visiblePlayheadColumn();
+      if (playheadColumn !== null) {
+        for (let yy = 0; yy < STEP_ROWS; yy++) {
+          frame[yy * WIDTH + playheadColumn] = PLAYHEAD;
         }
       }
       const chainCells = new Set();

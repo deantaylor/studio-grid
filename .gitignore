@@ -5,3 +5,5 @@ debug/
 __MACOSX/
 .DS_Store
 studio-grid.code-workspace
+
+/bridges/g2/build/

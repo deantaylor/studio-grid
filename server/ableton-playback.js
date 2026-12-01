@@ -1,0 +1,231 @@
+import { AbletonOSC } from "./ableton-osc.js";
+
+const ECHO_MS = 500;
+const VALIDATION_LEASE_MS = 1250;
+const HEALTH_INTERVAL_MS = 2000;
+const normalizedValue = (entry) => 127 * (entry.baseline - entry.min) / (entry.max - entry.min);
+const fingerprint = (lane) => JSON.stringify([lane.id, lane.liveTrack, lane.native]);
+const sameValue = (a, b) => Number.isFinite(a) && Number.isFinite(b) &&
+  Math.abs(a - b) <= Math.max(0.000001, Math.abs(b) * 0.000001);
+
+export class AbletonPlayback {
+  constructor({ changed, status, now = () => performance.now(), open = (options) => new AbletonOSC(options) }) {
+    this.changed = changed;
+    this.status = status;
+    this.now = now;
+    this.open = open;
+    this.entries = new Map();
+    this.problems = new Map();
+    this.generation = 0;
+    this.observation = 0;
+    this.epoch = 0;
+    this.lastHealthAt = -Infinity;
+  }
+
+  disconnect(error) {
+    const changed = !!this.version || this.entries.size > 0;
+    this.epoch++;
+    if (this.version) {
+      for (const entry of this.entries.values()) {
+        if (entry.listening && !entry.invalid) this.bridge.listenParameter(entry.address, false);
+      }
+    }
+    this.bridge?.close();
+    this.bridge = null;
+    this.version = null;
+    this.lastHealthAt = -Infinity;
+    this.entries.clear();
+    this.status({ version: null, error });
+    if (changed) this.changed();
+  }
+
+  async connect() {
+    this.bridge = this.open({
+      onValue: (args) => this.receive(args),
+      onStartup: () => {
+        this.epoch++;
+        for (const entry of this.entries.values()) entry.invalid = true;
+        this.entries.clear();
+        this.changed();
+      }
+    });
+    this.version = await this.bridge.connect();
+    this.lastHealthAt = this.now();
+    this.status({ version: this.version });
+  }
+
+  poll(config) {
+    if (this.polling) return this.polling;
+    this.polling = this.scan(config).catch((error) => {
+      this.disconnect(error.code === "EADDRINUSE" ? "OSC reply port 11001 is already in use." : undefined);
+    }).finally(() => { this.polling = null; });
+    return this.polling;
+  }
+
+  async scan(config) {
+    if (!this.version) await this.connect();
+    if (this.now() - this.lastHealthAt >= HEALTH_INTERVAL_MS) {
+      await this.bridge.version();
+      this.lastHealthAt = this.now();
+    }
+    const lanes = config.tracks.flatMap((track) => track?.device.adapter === "live"
+      ? track.lanes.filter((lane) => lane && !lane.inactive && lane.liveTrack) : []);
+    const wanted = new Set(lanes.map(fingerprint));
+    let updated = false;
+    for (const [key, entry] of this.entries) {
+      if (wanted.has(key)) continue;
+      if (entry.listening && !entry.invalid) this.bridge.listenParameter(entry.address, false);
+      this.entries.delete(key);
+      updated = true;
+    }
+    for (const key of this.problems.keys()) {
+      if (!wanted.has(key)) this.problems.delete(key);
+    }
+    const checking = lanes.filter((lane) => !this.problems.has(fingerprint(lane)));
+    if (checking.length) {
+      const epoch = this.epoch;
+      const tracks = await this.bridge.tracks();
+      if (epoch !== this.epoch) return;
+      const names = new Map();
+      const get = (key, read) => {
+        if (!names.has(key)) names.set(key, read());
+        return names.get(key);
+      };
+      const results = await Promise.all(checking.map(async (lane) => {
+        try {
+          return await this.verify(lane, tracks, get, epoch);
+        } catch {
+          if (epoch !== this.epoch) return false;
+          const key = fingerprint(lane);
+          const entry = this.entries.get(key);
+          if (!entry || entry.invalid) return false;
+          entry.invalid = true;
+          return true;
+        }
+      }));
+      updated ||= results.some(Boolean);
+    }
+    if (updated) this.changed();
+  }
+
+  reject(key, reason) {
+    const entry = this.entries.get(key);
+    if (entry) entry.invalid = true;
+    this.entries.delete(key);
+    this.problems.set(key, reason);
+    return true;
+  }
+
+  async verify(lane, tracks, get, epoch) {
+    const key = fingerprint(lane);
+    const { liveTrack, native } = lane;
+    const track = tracks[liveTrack.index];
+    if (track?.name !== liveTrack.name) {
+      return this.reject(key, `Live track “${liveTrack.name}” was deleted, moved, or renamed.`);
+    }
+    if (tracks.filter(({ name }) => name === liveTrack.name).length !== 1) {
+      return this.reject(key, `More than one Live track is named “${liveTrack.name}”. Give the target a unique name, then choose it again.`);
+    }
+    const devices = await get(`devices/${track.index}`, () => this.bridge.deviceNames(track.index));
+    if (epoch !== this.epoch) return false;
+    if (devices[native.device] !== native.deviceName) {
+      return this.reject(key, `Live device “${native.deviceName}” was removed, moved, or renamed.`);
+    }
+    if (devices.filter((name) => name === native.deviceName).length !== 1) {
+      return this.reject(key, `More than one device on “${liveTrack.name}” is named “${native.deviceName}”. Give the target a unique name, then choose it again.`);
+    }
+    const address = [track.index, native.device, native.parameter];
+    const labels = await get(`device/${track.index}/${native.device}/name`,
+      () => this.bridge.parameterProperty(track.index, native.device, "name"));
+    if (epoch !== this.epoch) return false;
+    if (labels[native.parameter] !== native.parameterName) {
+      return this.reject(key, `Live parameter “${native.parameterName}” is no longer available.`);
+    }
+
+    let entry = this.entries.get(key);
+    if (entry && !entry.invalid) {
+      entry.checked = this.now();
+      if (this.now() - Math.max(entry.receivedAt, entry.polledAt) >= HEALTH_INTERVAL_MS) {
+        entry.polledAt = this.now();
+        const [value] = await this.bridge.parameterValue(address);
+        if (epoch !== this.epoch) return false;
+        const changed = this.observe(entry, value, true);
+        if (!entry.listening && this.bridge.listenParameter(address, true)) entry.listening = true;
+        return changed;
+      }
+      return false;
+    }
+    const [mins, maxes, quantized, [value]] = await Promise.all([
+      ...["min", "max", "is_quantized"].map((property) => get(`device/${track.index}/${native.device}/${property}`,
+        () => this.bridge.parameterProperty(track.index, native.device, property))),
+      this.bridge.parameterValue(address)
+    ]);
+    if (epoch !== this.epoch) return false;
+    const min = mins[native.parameter], max = maxes[native.parameter];
+    if (![min, max, value].every(Number.isFinite) || max <= min || value < min || value > max) {
+      return this.reject(key, `Live parameter “${native.parameterName}” has no usable value range.`);
+    }
+    entry = {
+      address, key, min, max, quantized: !!quantized[native.parameter], baseline: value,
+      checked: this.now(), polledAt: this.now(), receivedAt: -Infinity,
+      version: ++this.generation, observation: 0, echoes: []
+    };
+    this.entries.set(key, entry);
+    entry.listening = this.bridge.listenParameter(address, true);
+    return true;
+  }
+
+  observe(entry, value, snapshot) {
+    if (!Number.isFinite(value) || value < entry.min || value > entry.max) return false;
+    const now = this.now();
+    entry.echoes = entry.echoes.filter(({ until }) => until >= now);
+    if (entry.echoes.some((echo) => sameValue(echo.value, value)) || (snapshot && sameValue(entry.lastWrite, value))) return false;
+    if (sameValue(entry.baseline, value) && entry.lastWrite == null) return false;
+    entry.lastWrite = null;
+    entry.baseline = value;
+    entry.observation = ++this.observation;
+    return true;
+  }
+
+  receive([track, device, parameter, value]) {
+    for (const entry of this.entries.values()) {
+      const [t, d, p] = entry.address;
+      if (entry.invalid || track !== t || device !== d || parameter !== p) continue;
+      entry.receivedAt = this.now();
+      if (this.observe(entry, value, false)) this.changed();
+    }
+  }
+
+  enrich(config) {
+    for (const track of config.tracks) {
+      if (track?.device.adapter !== "live") continue;
+      for (const lane of track.lanes) {
+        if (!lane || lane.inactive) continue;
+        const key = fingerprint(lane);
+        const entry = this.entries.get(key);
+        const problem = this.problems.get(key);
+        if (problem) lane.liveProblem = problem;
+        if (!entry || entry.invalid) continue;
+        lane.baseline = { value: normalizedValue(entry), source: "device" };
+        lane.live = { version: entry.version, observation: entry.observation, value: entry.baseline, min: entry.min, max: entry.max };
+      }
+    }
+    return config;
+  }
+
+  write(lane, stepValue, { kind }) {
+    const entry = this.entries.get(fingerprint(lane));
+    const now = this.now();
+    if (!this.version || !entry || entry.invalid || lane.live?.version !== entry.version ||
+        now - entry.checked > VALIDATION_LEASE_MS) return false;
+    const restore = kind === "restore" || kind === "default";
+    let value = restore ? entry.baseline : entry.min + (entry.max - entry.min) * stepValue / 127;
+    if (!restore && entry.quantized) value = Math.max(entry.min, Math.min(entry.max, Math.round(value)));
+    if (sameValue(entry.lastWrite, value)) return true;
+    if (!this.bridge.setParameter(entry.address, value)) return false;
+    entry.lastWrite = value;
+    entry.echoes = entry.echoes.filter(({ until }) => until >= now);
+    entry.echoes.push({ value, until: now + ECHO_MS });
+    return true;
+  }
+}

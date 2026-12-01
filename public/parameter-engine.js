@@ -1,0 +1,134 @@
+export function nextParameterLockDistance(steps, step, length) {
+  for (let distance = 1; distance < length; distance++) {
+    if (steps[(step + distance) % length]?.lock != null) return distance;
+  }
+  return 0;
+}
+
+// Host-independent playback. Adapters supply synchronous normalization and a
+// write result for due events. A successful write is never a device observation.
+export class ParameterEngine {
+  constructor(adapter) {
+    this.adapter = adapter;
+    this.parameters = new Map();
+    this.sampleStart = 0;
+  }
+
+  register(id, address, baseline) {
+    this.parameters.set(id, {
+      address, baseline, observed: null, desired: null, lastSent: null,
+      modified: false, suspended: false, slide: null, sampledPosition: null
+    });
+  }
+
+  getState(id) {
+    const state = this.parameters.get(id);
+    return state ? { ...state, slide: state.slide && { ...state.slide } } : null;
+  }
+
+  unregister(id) {
+    this.parameters.delete(id);
+  }
+
+  observe(id, observation) {
+    const state = this.parameters.get(id);
+    if (!state) return;
+    state.observed = observation;
+    if (observation?.value !== state.lastSent) state.lastSent = null;
+  }
+
+  updateBaseline(id, value) {
+    const state = this.parameters.get(id);
+    if (!state || state.baseline === value) return;
+    state.baseline = value;
+    state.lastSent = null;
+  }
+
+  observeDefault(id, value) {
+    const state = this.parameters.get(id);
+    if (!state) return;
+    this.observe(id, { value, source: "device" });
+    state.baseline = value;
+    state.modified = false;
+  }
+
+  rebase(id, address, value) {
+    const state = this.parameters.get(id);
+    state.address = address;
+    state.baseline = value;
+    if (state.lastSent === value) state.modified = false;
+  }
+
+  cancel(id) {
+    const state = this.parameters.get(id);
+    if (state) state.slide = null;
+  }
+
+  suspend(id) {
+    const state = this.parameters.get(id);
+    if (!state) return;
+    state.slide = null;
+    state.observed = null;
+    state.lastSent = null;
+    state.suspended = true;
+  }
+
+  write(id, raw, kind, timestamp, { force = false } = {}) {
+    const state = this.parameters.get(id);
+    if (!state || state.baseline == null || state.suspended) return false;
+    const value = this.adapter.normalize(raw, state.address);
+    state.desired = value;
+    if (!force && state.lastSent === value) return true;
+    if (!this.adapter.write(state.address, value, { kind, timestamp })) return false;
+    state.lastSent = value;
+    state.modified = value !== state.baseline;
+    return true;
+  }
+
+  restore(id, timestamp) {
+    const state = this.parameters.get(id);
+    if (!state) return true;
+    state.slide = null;
+    if (!state.modified) return true;
+    return this.write(id, state.baseline, "restore", timestamp);
+  }
+
+  visit(id, { step, length, hasNote, position, positionAfter, steps }) {
+    const state = this.parameters.get(id);
+    if (!state || state.baseline == null || state.suspended) return;
+    const source = steps[step];
+    if (source?.lock == null) {
+      if (state.slide && position >= state.slide.end) state.slide = null;
+      if (state.slide) this.sampleParameter(id, state, position);
+      else if (hasNote) this.write(id, state.baseline, "default", position);
+      return;
+    }
+    state.slide = null;
+    this.write(id, source.lock, "boundary", position);
+    if (!source.slide) return;
+    const distance = nextParameterLockDistance(steps, step, length);
+    if (!distance || state.suspended) return;
+    const end = positionAfter(distance);
+    if (end > position) {
+      state.slide = { start: position, end, from: source.lock, to: steps[(step + distance) % length].lock };
+      state.sampledPosition = position;
+    }
+  }
+
+  sampleParameter(id, state, position) {
+    const { slide } = state;
+    if (!slide || position < state.sampledPosition || position <= slide.start || position >= slide.end) return;
+    state.sampledPosition = position;
+    const progress = (position - slide.start) / (slide.end - slide.start);
+    this.write(id, slide.from + (slide.to - slide.from) * progress, "intermediate", position);
+  }
+
+  sample(position) {
+    const entries = [...this.parameters];
+    for (let offset = 0; offset < entries.length; offset++) {
+      const [id, state] = entries[(this.sampleStart + offset) % entries.length];
+      this.sampleParameter(id, state, position);
+    }
+    this.sampleStart = entries.length ? (this.sampleStart + 1) % entries.length : 0;
+  }
+}

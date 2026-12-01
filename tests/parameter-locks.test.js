@@ -1,0 +1,568 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { AudioEventScheduler } from "../public/scheduler.js";
+import { ParameterEngine } from "../public/parameter-engine.js";
+import { ccValue, createCCAdapter, LAUNCHER_PARAMETER_PAGE, parseControlChange } from "../public/parameter-midi.js";
+import { ParameterPlayback } from "../public/parameter-playback.js";
+import { SGridState } from "../server/state.js";
+
+const lock = (value, slide = false) => ({ lock: value, slide });
+const assignment = (index, options = {}) => ({
+  id: `lane-${index}`, name: `Lane ${index + 1}`, outId: "synth", channel: 1,
+  cc: index + 20, baseline: { value: 76, source: "manual", at: 1 }, ...options
+});
+
+test("the parameter strip shares the grid playhead's column and LED level", () => {
+  const state = new SGridState();
+  state.ledLevels.playhead = 12;
+  state.ledLevels.step_on = 8;
+  state.setPatternLength(1, 1, 32);
+  const pattern = state.pages[1].patterns[1];
+  assert.deepEqual(state.gridPlayhead(), { page: 1, pattern: 1, bar: 0, column: 0, level: 12 });
+  state.playheads[1] = 18;
+  assert.equal(state.gridPlayhead(), null);
+  pattern.barView = 1;
+  const playhead = state.gridPlayhead();
+  assert.deepEqual(playhead, { page: 1, pattern: 1, bar: 1, column: 2, level: 12 });
+  assert.equal(state.renderLED()[playhead.column], playhead.level);
+  assert.equal(state.renderUIFrame()[playhead.column], playhead.level);
+
+  state.setIsomorphicMode(1, true);
+  const isomorphic = state.gridPlayhead();
+  const frame = state.renderIsomorphicUIFrame();
+  const ordinaryRow = Array.from({ length: 8 }, (_, row) => row)
+    .find((row) => state.getIsomorphicNoteInfo(isomorphic.column, row - 1, state.pages[1]).degree !== 0);
+  assert.equal(isomorphic.column, playhead.column);
+  assert.equal(frame[ordinaryRow * 16 + isomorphic.column], isomorphic.level);
+  state.pages[1].sequencerStopped = true;
+  assert.equal(state.gridPlayhead(), null);
+  state.pages[1].sequencerStopped = false;
+  state.patternControlMode = true;
+  state.syncPlayheads(18);
+  assert.deepEqual(state.gridPlayhead(), { page: 0, pattern: 1, bar: 0, column: 2, level: 12 });
+});
+
+function core() {
+  const writes = [];
+  const engine = new ParameterEngine({
+    normalize: ccValue,
+    write: (address, value, timing) => { writes.push({ address, value, ...timing }); return true; }
+  });
+  engine.register("lane", "any adapter address", 76);
+  return { engine, writes };
+}
+
+function visit(engine, steps, step, position = step, length = 16, hasNote = true) {
+  engine.visit("lane", { step, position, length, hasNote, positionAfter: (distance) => position + distance, steps });
+}
+
+test("native targets inherit one track slot and retain step locks when the adapter changes", () => {
+  const state = new SGridState();
+  const native = {
+    id: "g2-level", name: "Level",
+    native: { area: 1, module: 2, parameter: 0, type: 4, min: 0, max: 5, topology: "a".repeat(64) },
+    baseline: { value: 3, at: 1 }
+  };
+  assert.equal(state.setParameterDevice(1, "g2", 2), null);
+  assert.match(state.setParameterAssignment(1, 0, assignment(0)), /Nord G2/);
+  assert.equal(state.setParameterAssignment(1, 0, native), null);
+  assert.match(state.setParameterAssignment(1, 1, { ...native, id: "same-address" }), /already assigned/);
+  state.setParameterStep(1, 1, 0, 0, { lock: 10 });
+  const reopened = new SGridState();
+  assert.equal(reopened.loadSnapshot(state.snapshot()), true);
+  let track = reopened.parameterConfig().tracks[1];
+  assert.deepEqual(track.device, { adapter: "g2", slot: 2 });
+  assert.equal(track.lanes[0].slot, 2);
+  assert.equal(track.steps[1][0][0].lock, 5);
+  assert.equal(reopened.setParameterDevice(1, "midi"), null);
+  track = reopened.parameterConfig().tracks[1];
+  assert.equal(track.lanes[0], null);
+  assert.equal(track.steps[1][0][0].lock, 5);
+});
+
+test("empty steps hold locks and only an unlocked note step restores the default", () => {
+  const { engine, writes } = core();
+  const steps = { 0: lock(100), 2: lock(100), 5: lock(0), 7: lock(76) };
+  for (let step = 0; step < 9; step++) {
+    visit(engine, steps, step, step, 16, [2, 3, 4, 8].includes(step));
+  }
+  assert.deepEqual(writes.map(({ kind, value, timestamp }) => [kind, value, timestamp]), [
+    ["boundary", 100, 0], ["default", 76, 3], ["boundary", 0, 5], ["boundary", 76, 7]
+  ]);
+  assert.equal(engine.getState("lane").baseline, 76);
+});
+
+test("slides use musical position, hit their destination exactly and wrap in traversal order", () => {
+  const { engine, writes } = core();
+  const steps = { 2: lock(110, true), 6: lock(30) };
+  for (let step = 0; step < 8; step++) {
+    visit(engine, steps, step);
+    if (step === 2) engine.sample(2.5);
+  }
+  assert.deepEqual(writes.map(({ value }) => value), [76, 110, 100, 90, 70, 50, 30, 76]);
+  writes.length = 0;
+  const wrap = { 13: lock(20, true), 1: lock(100) };
+  for (let position = 13; position <= 17; position++) {
+    visit(engine, wrap, position % 16, position);
+  }
+  assert.deepEqual(writes.map(({ value }) => value), [20, 40, 60, 80, 100]);
+});
+
+test("a single lock and an inert flag do not slide, while two equal-value locks do", () => {
+  const { engine, writes } = core();
+  const steps = { 0: lock(14, true), 1: lock(null, true) };
+  visit(engine, steps, 0);
+  assert.equal(engine.getState("lane").slide, null);
+  visit(engine, steps, 1);
+  assert.deepEqual(writes.map(({ value }) => value), [14, 76]);
+  steps[2] = lock(14);
+  visit(engine, steps, 0, 16);
+  assert.deepEqual(engine.getState("lane").slide, { start: 16, end: 18, from: 14, to: 14 });
+  engine.sample(17);
+  visit(engine, steps, 2, 18);
+  assert.deepEqual(writes.map(({ value }) => value), [14, 76, 14]);
+});
+
+test("restoring mid-slide is idempotent and discards later intermediates", () => {
+  const { engine, writes } = core();
+  visit(engine, { 0: lock(0, true), 8: lock(127) }, 0);
+  engine.sample(4);
+  assert.equal(engine.restore("lane"), true);
+  engine.sample(6);
+  assert.equal(engine.restore("lane"), true);
+  assert.deepEqual(writes.map(({ value }) => value), [0, 64, 76]);
+  assert.equal(writes.at(-1).kind, "restore");
+});
+
+test("generic MIDI only accepts eligible CCs and encodes the one-based channel once", () => {
+  assert.deepEqual(parseControlChange([0xbf, 119, 0]), { channel: 16, cc: 119, value: 0 });
+  for (const bytes of [[0x90, 1, 1], [0xb1, 120, 40], [0xb1, 1], [0xf8]]) {
+    assert.equal(parseControlChange(bytes), null);
+  }
+  const writes = [];
+  const adapter = createCCAdapter((address, bytes) => writes.push({ address, bytes }));
+  const address = assignment(0, { channel: 16 });
+  adapter.write(address, 0, {});
+  assert.deepEqual(writes[0].bytes, [0xbf, 20, 0]);
+});
+
+function host({ connected = () => true, send } = {}) {
+  let now = 0;
+  const writes = [];
+  const reports = [];
+  const invalidations = [];
+  const playback = new ParameterPlayback({
+    now: () => now, available: connected, report: (message) => reports.push(message),
+    invalidate: (page) => invalidations.push(page),
+    send: send || ((out, bytes) => writes.push({ out, bytes, now }))
+  });
+  playback.owner = true;
+  return { playback, writes, reports, invalidations, time: (value) => { now = value; } };
+}
+
+function routedState() {
+  const state = new SGridState();
+  state.setMidiConfig(1, { outId: "synth", channel: 1 });
+  return state;
+}
+
+function checkStep(state, playback, tick) {
+  const { parameterVisits, midiEvents } = state.tick(false, null, tick);
+  parameterVisits.forEach((event) => playback.visit(event));
+  return { parameterVisits, midiEvents };
+}
+
+test("the server visits all four assigned lanes on a lock-only pattern regardless of note output", () => {
+  const state = routedState();
+  const { playback, writes, time } = host();
+  for (let lane = 0; lane < 4; lane++) {
+    const entry = assignment(lane, { cc: 23 + lane });
+    assert.equal(state.setParameterAssignment(1, lane, entry), null);
+    state.setParameterStep(1, 1, lane, 0, lock(lane, true));
+    state.setParameterStep(1, 1, lane, 2, lock(50 + lane));
+    playback.configure(state.parameterConfig(), { verified: entry.id });
+  }
+  const { midiEvents, parameterVisits } = checkStep(state, playback, 0);
+  assert.equal(midiEvents.length, 0);
+  assert.equal(parameterVisits[0].hasNote, false);
+  time(60);
+  playback.sample(12);
+  time(120);
+  checkStep(state, playback, 6);
+  time(240);
+  checkStep(state, playback, 12);
+  playback.reset();
+  assert.equal(writes.length, 20);
+  assert.deepEqual(writes.slice(0, 4).map(({ out, bytes }) => [out, ...bytes]), [
+    ["synth", 0xb0, 23, 0], ["synth", 0xb0, 24, 1], ["synth", 0xb0, 25, 2], ["synth", 0xb0, 26, 3]
+  ]);
+  assert.deepEqual(writes.slice(-4).map(({ bytes }) => bytes[2]), [76, 76, 76, 76]);
+});
+
+test("all four launcher lanes send on the same step to their own destinations", () => {
+  const state = routedState();
+  const { playback, writes } = host();
+  const pages = Array.from({ length: 4 }, (_, lane) => LAUNCHER_PARAMETER_PAGE + lane);
+  for (const [lane, page] of pages.entries()) {
+    const entry = assignment(lane, { cc: 23 });
+    const route = { outId: `output-${lane % 2}`, channel: lane + 1 };
+    assert.equal(state.setParameterAssignment(page, 0, entry, route), null);
+    state.setParameterStep(page, 1, 0, 0, lock(90 + lane));
+    playback.configure(state.parameterConfig(), { verified: entry.id });
+  }
+  assert.match(state.setParameterAssignment(1, 0, assignment(10, { cc: 23 }),
+    { outId: "output-0", channel: 1 }), /launcher lane/);
+  assert.match(state.setParameterAssignment(pages[1], 0, assignment(10, { cc: 23 }),
+    { outId: "output-0", channel: 1 }), /already assigned/);
+
+  const first = checkStep(state, playback, 0).parameterVisits;
+  assert.deepEqual(first.map(({ page, step, tick, hasNote }) => [page, step, tick, hasNote]),
+    pages.map((page) => [page, 0, 0, false]));
+  assert.deepEqual(writes.map(({ out, bytes }) => [out, ...bytes]), [
+    ["output-0", 0xb0, 23, 90], ["output-1", 0xb1, 23, 91],
+    ["output-0", 0xb2, 23, 92], ["output-1", 0xb3, 23, 93]
+  ]);
+  state.patternControlMode = true;
+  state.setPattern(2);
+  for (let step = 1; step <= 16; step++) {
+    const { parameterVisits } = checkStep(state, playback, step * 6);
+    assert.equal(parameterVisits[0].step, step % 16);
+  }
+  assert.equal(writes.length, 4);
+  playback.reset();
+  assert.deepEqual(writes.slice(4).map(({ bytes }) => bytes[2]), [76, 76, 76, 76]);
+});
+
+test("launcher assignments and slides round-trip independently from track patterns", () => {
+  const state = new SGridState();
+  const page = LAUNCHER_PARAMETER_PAGE;
+  const route = { outId: "synth", channel: 9 };
+  assert.equal(state.setParameterAssignment(page, 0, assignment(0), route), null);
+  assert.equal(state.setParameterDevice(page + 1, "live", 0, { index: 2, name: "Return" }), null);
+  assert.equal(state.setParameterAssignment(page + 1, 0, {
+    id: "live", native: { device: 1, deviceName: "Delay", parameter: 2, parameterName: "Feedback" }
+  }), null);
+  state.setParameterStep(page, 1, 0, 15, lock(12, true));
+  state.setParameterStep(page, 1, 1, 0, lock(13));
+  state.setParameterStep(page, 1, 0, 16, lock(14));
+
+  const saved = state.snapshot();
+  const reopened = new SGridState();
+  assert.equal(reopened.loadSnapshot(saved), true);
+  const { tracks } = reopened.parameterConfig();
+  assert.deepEqual(tracks[page].route, route);
+  assert.deepEqual(tracks[page].steps[1], [{ 15: lock(12, true) }]);
+  assert.equal(tracks[page + 1].lanes[0].liveTrack.name, "Return");
+  assert.equal(reopened.pages.length, 9);
+  const { launcherParameters: _launcherParameters, ...oldSet } = saved;
+  assert.equal(reopened.loadSnapshot(oldSet), true);
+  assert.deepEqual(reopened.parameterConfig().tracks[page].lanes, [null]);
+});
+
+test("a MIDI CC lock holds at rests and restores once on the track’s next unlocked note", () => {
+  const state = routedState();
+  const { playback, writes } = host();
+  const lane = assignment(0);
+  state.setParameterAssignment(1, 0, lane);
+  state.setParameterStep(1, 1, 0, 0, lock(99));
+  state.toggleStep(2, 6, 0);
+  state.toggleStep(3, 6, 0);
+  playback.configure(state.parameterConfig(), { verified: lane.id });
+  const visits = [0, 6, 12, 18].map((tick) => checkStep(state, playback, tick).parameterVisits[0]);
+  assert.deepEqual(visits.map(({ hasNote }) => hasNote), [false, false, true, true]);
+  assert.deepEqual(writes.map(({ bytes }) => bytes[2]), [99, 76]);
+});
+
+test("a held note in a chain leaves the lock active until the next trigger", () => {
+  const state = routedState();
+  const { playback, writes } = host();
+  const lane = assignment(0);
+  state.setParameterAssignment(1, 0, lane);
+  state.setParameterStep(1, 1, 0, 0, lock(99));
+  for (const step of [0, 1, 3]) state.toggleStep(step, 6, 0);
+  state.getPattern().steps[0].chain = true;
+  playback.configure(state.parameterConfig(), { verified: lane.id });
+  const visits = [0, 6, 12, 18].map((tick) => checkStep(state, playback, tick).parameterVisits[0]);
+  assert.deepEqual(visits.map(({ hasNote }) => hasNote), [true, false, false, true]);
+  assert.deepEqual(writes.map(({ bytes }) => bytes[2]), [99, 76]);
+});
+
+test("saving a MIDI default during playback preserves the lock until the next unlocked trigger", () => {
+  const state = routedState();
+  const { playback, writes } = host();
+  const lane = assignment(0);
+  state.setParameterAssignment(1, 0, lane);
+  state.setParameterStep(1, 1, 0, 0, lock(99));
+  state.toggleStep(2, 6, 0);
+  state.toggleStep(3, 6, 0);
+  playback.configure(state.parameterConfig(), { verified: lane.id });
+  checkStep(state, playback, 0);
+  state.setParameterAssignment(1, 0, { ...lane, baseline: { ...lane.baseline, value: 45 } });
+  playback.configure(state.parameterConfig(), { verified: lane.id });
+  checkStep(state, playback, 6);
+  assert.deepEqual(writes.map(({ bytes }) => bytes[2]), [99]);
+  checkStep(state, playback, 12);
+  checkStep(state, playback, 18);
+  playback.reset();
+  assert.deepEqual(writes.map(({ bytes }) => bytes[2]), [99, 45]);
+});
+
+test("saved baselines require confirmation and external feedback invalidates dedup without replacing the default", () => {
+  const state = routedState();
+  const { playback, writes, time } = host();
+  const lane = assignment(0, { inputId: "feedback", inputChannel: 1, inputCC: 20, echo: true });
+  state.setParameterAssignment(1, 0, lane);
+  state.setParameterStep(1, 1, 0, 0, lock(99));
+  state.setParameterStep(1, 1, 0, 1, lock(99));
+  state.setParameterStep(1, 1, 0, 2, lock(99));
+  playback.configure(state.parameterConfig());
+  const step = checkStep(state, playback, 0).parameterVisits[0];
+  assert.deepEqual(writes, []);
+  playback.configure(state.parameterConfig(), { verified: lane.id });
+  playback.visit(step);
+  assert.equal(playback.receive("feedback", [0xb0, 20, 99]), null);
+  assert.ok(playback.receive("other", [0xb0, 20, 99]));
+  checkStep(state, playback, 6);
+  assert.equal(writes.length, 1);
+  time(40);
+  playback.receive("feedback", [0xb0, 20, 99]);
+  playback.visit(step);
+  assert.equal(writes.length, 1);
+  playback.receive("feedback", [0xb0, 20, 27]);
+  checkStep(state, playback, 12);
+  assert.equal(playback.status(1, 0).observed.value, 27);
+  playback.reset();
+  assert.deepEqual(writes.map(({ bytes }) => bytes[2]), [99, 99, 76]);
+});
+
+test("disconnect and program change fence pending slides and require an explicit new validation", () => {
+  let attached = true;
+  const { playback, writes, reports } = host({ connected: () => attached });
+  const state = routedState();
+  const lane = assignment(0, { inputId: "synth in" });
+  state.setParameterAssignment(1, 0, lane);
+  state.setParameterStep(1, 1, 0, 0, lock(99, true));
+  state.setParameterStep(1, 1, 0, 4, lock(32));
+  playback.configure(state.parameterConfig(), { verified: lane.id });
+  const step = checkStep(state, playback, 0).parameterVisits[0];
+  attached = false;
+  playback.refreshPorts();
+  playback.reset();
+  assert.match(reports[0], /restoration is unresolved/);
+  assert.equal(reports.length, 1);
+  attached = true;
+  playback.refreshPorts();
+  playback.configure(state.parameterConfig());
+  playback.visit(step);
+  assert.equal(writes.length, 1);
+  playback.configure(state.parameterConfig(), { verified: lane.id });
+  playback.visit(step);
+  playback.receive("synth in", [0xb0, 20, 19]);
+  assert.equal(playback.status(1, 0).observed.value, 19);
+  assert.deepEqual(playback.receive("synth in", [0xc0, 2]), {
+    inputId: "synth in", channel: 1, contextChanged: true
+  });
+  assert.equal(playback.status(1, 0).observed, null);
+  playback.reset();
+  assert.equal(writes.length, 2);
+});
+
+test("assignment conflicts are rejected and saved data retains lock-only patterns and zero", () => {
+  const state = routedState();
+  const lane = assignment(0, { baseline: { value: 0, source: "manual", at: 1 } });
+  assert.equal(state.setParameterAssignment(1, 0, lane), null);
+  state.setMidiConfig(2, { outId: "synth", channel: 1 });
+  assert.match(state.setParameterAssignment(2, 0, { ...lane, id: "duplicate" }), /already assigned/);
+  state.setSequencerType(2, "cc");
+  state.setCCNumber(2, 21);
+  assert.match(state.setParameterAssignment(1, 1, assignment(1)), /existing CC sequencer/);
+  state.setParameterStep(1, 1, 0, 3, lock(0, true));
+  state.setParameterStep(1, 1, 2, 3, lock(null, true));
+  assert.equal(state.deviceHasData(1), true);
+  const exported = JSON.parse(JSON.stringify(state.snapshot()));
+  const loaded = routedState();
+  loaded.loadSnapshot(exported);
+  assert.deepEqual(loaded.pages[1].parameterLanes[0].baseline, lane.baseline);
+  const pat = loaded.pages[1].patterns[1];
+  assert.deepEqual(pat.parameterSteps[0][3], lock(0, true));
+  assert.deepEqual(pat.parameterSteps[2][3], lock(null, true));
+  loaded.clearStep(pat, 3);
+  assert.deepEqual(pat.parameterSteps[0][3], lock(0, true));
+  loaded.shiftPattern(1, 1, { dx: 1 });
+  assert.deepEqual(pat.parameterSteps[0][4], lock(0, true));
+  const copied = loaded.barSnapshot(1, 1, 0);
+  loaded.applyBarSnapshot(1, 2, 0, copied);
+  assert.deepEqual(loaded.pages[1].patterns[2].parameterSteps[0][4], lock(0, true));
+  loaded.clearBar(1, 2, 0);
+  assert.equal(loaded.patternHasData(1, 2), false);
+  loaded.loadSnapshot({ pages: [null, { patterns: [] }] });
+  assert.equal(loaded.pages[1].parameterLanes[0], null);
+});
+
+test("intermediates share a port budget while notes, endpoints and restoration retain their existing paths", () => {
+  const state = routedState();
+  const { playback, time, writes } = host();
+  for (let page = 1; page <= 8; page++) {
+    state.setMidiConfig(page, { outId: "synth", channel: page });
+    for (let lane = 0; lane < 4; lane++) {
+      const entry = assignment((page - 1) * 4 + lane, { channel: page, cc: 20 + lane });
+      assert.equal(state.setParameterAssignment(page, lane, entry), null);
+      state.setParameterStep(page, 1, lane, 0, lock(0, true));
+      state.setParameterStep(page, 1, lane, 15, lock(127));
+      playback.configure(state.parameterConfig(), { verified: entry.id });
+    }
+  }
+  checkStep(state, playback, 0);
+  for (let now = 40; now < 1000; now += 40) {
+    time(now);
+    playback.sample(now / 4);
+  }
+  assert.equal(writes.length, 32 + 125);
+  time(1000);
+  for (let step = 1; step <= 15; step++) checkStep(state, playback, step * 6);
+  assert.deepEqual(writes.slice(-32).map(({ bytes }) => bytes[2]), Array(32).fill(127));
+  playback.reset();
+  assert.deepEqual(writes.slice(-32).map(({ bytes }) => bytes[2]), Array(32).fill(76));
+});
+
+test("the scheduler keeps parameter writes cancellable and preserves due order for shared-timestamp notes", () => {
+  let now = 0;
+  const executed = [];
+  const scheduler = new AudioEventScheduler(() => now);
+  scheduler.setTickTimeResolver((tick) => tick);
+  scheduler.start(({ type }) => executed.push(type));
+  try {
+    scheduler.enqueue([{ type: "parameter_step", tick: 0.02, page: 1 }, { type: "note_on", tick: 0.02 }]);
+    scheduler.tick();
+    assert.deepEqual(executed, ["note_on"]);
+    scheduler.removeParameterSteps(1);
+    now = 0.02;
+    scheduler.tick();
+    assert.deepEqual(executed, ["note_on"]);
+    scheduler.enqueue([{ type: "parameter_step", tick: now, page: 1 }, { type: "note_on", tick: now }]);
+    scheduler.tick();
+    assert.deepEqual(executed, ["note_on", "parameter_step", "note_on"]);
+    const noteStep = {};
+    scheduler.enqueue([
+      { type: "parameter_step", tick: 0.1, page: 1, noteStep },
+      { type: "note_on", tick: 0.1, noteStep },
+      { type: "note_off", tick: 0.1, offsetMs: 40, noteStep }
+    ]);
+    scheduler.tick();
+    assert.equal(executed.length, 3);
+    now = 0.1;
+    scheduler.tick();
+    assert.deepEqual(executed.slice(3), ["parameter_step", "note_on", "note_off"]);
+  } finally {
+    scheduler.stop();
+  }
+});
+
+test("a changed tempo changes wall time without changing the slide's musical value", () => {
+  const state = routedState();
+  const { playback, writes, time } = host();
+  const lane = assignment(0);
+  state.setParameterAssignment(1, 0, lane);
+  state.setPatternLength(1, 1, 3);
+  state.setPatternTimeScale(1, 1, 2);
+  state.setSwing(75);
+  state.setParameterStep(1, 1, 0, 2, lock(20, true));
+  state.setParameterStep(1, 1, 0, 1, lock(100));
+  playback.configure(state.parameterConfig(), { verified: lane.id });
+  const visits = [];
+  for (let step = 0; step <= 4; step++) {
+    visits.push(...state.tick(false, null, step * 6).parameterVisits);
+  }
+  assert.deepEqual(visits.map(({ step, tick }) => [step, tick]), [[0, 0], [1, 58], [2, 96]]);
+  playback.visit(visits[2]);
+  const midpoint = 96 + (96 + 10) / 2;
+  time(90);
+  playback.sample(midpoint);
+  state.setTempo(75);
+  time(150);
+  playback.sample(midpoint);
+  assert.deepEqual(writes.map(({ bytes }) => bytes[2]), [20, 60]);
+  // The first intermediate remains current until the actual destination visit.
+  playback.sample(96 + 106);
+  assert.equal(writes.at(-1).bytes[2], 60);
+});
+
+test("a failed transmission is never recorded as sent and does not retry automatically", () => {
+  const state = routedState();
+  let attempts = 0;
+  const { playback, reports } = host({ send: () => { attempts++; throw Error("MIDI unavailable"); } });
+  const lane = assignment(0);
+  state.setParameterAssignment(1, 0, lane);
+  state.setParameterStep(1, 1, 0, 0, lock(99));
+  playback.configure(state.parameterConfig(), { verified: lane.id });
+  checkStep(state, playback, 0);
+  checkStep(state, playback, 6);
+  assert.equal(attempts, 1);
+  assert.equal(playback.status(1, 0).lastSent, null);
+  assert.equal(playback.status(1, 0).valid, false);
+  assert.match(reports[0], /transmission failed/);
+});
+
+test("pattern switches and reassignment restore the old target before the next lock", () => {
+  const state = routedState();
+  const { playback, writes } = host();
+  const lane = assignment(0);
+  state.setParameterAssignment(1, 0, lane);
+  state.setParameterStep(1, 1, 0, 0, lock(99, true));
+  state.setParameterStep(1, 1, 0, 4, lock(32));
+  state.setParameterStep(1, 2, 0, 0, lock(55));
+  playback.configure(structuredClone(state.parameterConfig()), { verified: lane.id });
+  checkStep(state, playback, 0);
+  state.pages[1].active_pattern = 2;
+  playback.configure(structuredClone(state.parameterConfig()));
+  playback.sample(72);
+  playback.visit({ page: 1, pattern: 2, step: 0, length: 16, tick: 96, baseTick: 96, stepTicks: 24, swingTicks: 0 });
+  state.setMidiConfig(1, { outId: "other", channel: 4 });
+  playback.configure(structuredClone(state.parameterConfig()));
+  const replacement = { ...lane, baseline: { value: 60, source: "manual", at: 2 } };
+  state.setParameterAssignment(1, 0, replacement);
+  playback.configure(structuredClone(state.parameterConfig()), { verified: lane.id });
+  playback.visit({ page: 1, pattern: 2, step: 0, length: 16, tick: 120, baseTick: 120, stepTicks: 24, swingTicks: 0 });
+  assert.deepEqual(writes.map(({ out, bytes }) => [out, bytes[2]]), [
+    ["synth", 99], ["synth", 76], ["synth", 55], ["synth", 76], ["other", 55]
+  ]);
+});
+
+test("saving a confirmed default previews it immediately on the track route", () => {
+  const state = routedState();
+  state.setMidiConfig(1, { outId: "track-port", channel: 7 });
+  const { playback, writes } = host();
+  const lane = assignment(0, { outId: "old-override", channel: 3 });
+  assert.equal(state.setParameterAssignment(1, 0, { ...lane, baseline: null }), null);
+  assert.equal(playback.configure(state.parameterConfig(), { verified: lane.id, preview: true }), false);
+  assert.deepEqual(writes, []);
+
+  const baseline = { value: 0, source: "manual", at: 2 };
+  assert.equal(state.setParameterAssignment(1, 0, { ...lane, baseline }), null);
+  assert.equal(playback.configure(state.parameterConfig(), { verified: lane.id, preview: true }), true);
+  assert.equal(playback.configure(state.parameterConfig(), { verified: lane.id, preview: true }), true);
+  const unavailable = host({ connected: () => false });
+  assert.equal(unavailable.playback.configure(state.parameterConfig(), { verified: lane.id, preview: true }), false);
+  assert.deepEqual(unavailable.writes, []);
+  assert.deepEqual(writes.map(({ out, bytes }) => [out, ...bytes]), [
+    ["track-port", 0xb6, 20, 0], ["track-port", 0xb6, 20, 0]
+  ]);
+  assert.equal(playback.status(1, 0).lastSent, 0);
+  playback.reset();
+  assert.equal(writes.length, 2);
+});
+
+test("older lane output overrides migrate to the track route and leave the old default stale", () => {
+  const state = routedState();
+  const snapshot = state.snapshot();
+  snapshot.pages[1].parameterLanes = [assignment(0, { outId: "old-override", channel: 9 })];
+  state.loadSnapshot(snapshot);
+  const lane = state.parameterConfig().tracks[1].lanes[0];
+  assert.equal(lane.outId, "synth");
+  assert.equal(lane.channel, 1);
+  assert.equal(lane.stale, true);
+  assert.equal(lane.baseline.value, 76);
+  const saved = state.snapshot().pages[1].parameterLanes[0];
+  assert.equal("outId" in saved, false);
+  assert.equal("channel" in saved, false);
+});

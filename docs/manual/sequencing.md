@@ -47,5 +47,5 @@
 
 ## Scale and Transpose
 - Global scale supports root + mode selection.
-- Per-page transpose is `+/- 2` octaves.
+- The **Octave** selector transposes the selected track by up to two octaves in either direction. The centre dot selects the original octave.
 - Octave overlays mirror between UI and hardware.

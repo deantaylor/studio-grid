@@ -26,6 +26,7 @@ const niSettings = createNiSettings(app);
 const niServerUrl = () => `ws://127.0.0.1:${chosenPort}`;
 let playbackBlocker = null;
 let pauseLedOutput = () => {};
+let disconnectNordG2 = () => {};
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const BASE_WIDTH = 1080;
 const BASE_HEIGHT = 690;
@@ -208,6 +209,7 @@ async function ensureServer() {
   startServerFn = mod.startServer;
   serialRef = mod.serial;
   pauseLedOutput = mod.pauseLEDOutput || (() => {});
+  disconnectNordG2 = mod.disconnectNordG2;
 
   chosenPort = await findFreePort(3000);
   process.env.PORT = String(chosenPort);
@@ -348,6 +350,19 @@ ipcMain.on("ui-scale-changed", (event, payload) => {
     width = Number(payload.width) || null;
     height = Number(payload.height) || null;
   }
+  if (payload?.keepPosition && width > 0 && height > 0) {
+    const bounds = win.getBounds();
+    const content = win.getContentBounds();
+    const { workArea } = screen.getDisplayMatching(bounds);
+    const frameWidth = Math.min(width + bounds.width - content.width, workArea.width);
+    const frameHeight = Math.min(height + bounds.height - content.height, workArea.height);
+    const x = Math.max(workArea.x, Math.min(bounds.x, workArea.x + workArea.width - frameWidth));
+    const y = Math.max(workArea.y, Math.min(bounds.y, workArea.y + workArea.height - frameHeight));
+    if (frameWidth !== bounds.width || frameHeight !== bounds.height || x !== bounds.x || y !== bounds.y) {
+      win.setBounds({ x, y, width: frameWidth, height: frameHeight });
+    }
+    return;
+  }
   const { width: targetW, height: targetH } = clampWindowSize(scale, width, height);
   win.setContentSize(targetW, targetH);
   win.center();
@@ -380,6 +395,7 @@ async function cleanupAndQuit() {
   if (cleaningUp) return;
   cleaningUp = true;
   await niSettings.stop();
+  await disconnectNordG2();
   keepPlaybackActive(false);
   try {
     pauseLedOutput(true);

@@ -14,6 +14,7 @@
     "electron": "electron .",
     "electron:ni": "STUDIO_GRID_NI=1 electron .",
     "electron:ni:preview": "STUDIO_GRID_NI=1 STUDIO_GRID_NI_PREVIEW=1 electron .",
+    "g2:build": "mkdir -p bridges/g2/build && clang -O2 -Wall -Wextra -Wno-deprecated-declarations -framework CoreFoundation -framework IOKit bridges/g2/mac-usb.c -o bridges/g2/build/g2-usb",
     "ni:build": "node bridges/ni/build.mjs",
     "ni:bridge": "node bridges/ni/bridge.mjs",
     "dist": "electron-builder -mwl",

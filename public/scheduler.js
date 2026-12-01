@@ -25,12 +25,17 @@ export class AudioEventScheduler {
     });
   }
 
+  removeParameterSteps(page) {
+    this.queue = this.queue.filter((evt) => evt.type !== "parameter_step" || (page != null && evt.page !== page));
+  }
+
   clear() {
     this.queue = [];
   }
 
-  start(scheduleFn) {
+  start(scheduleFn, afterTick = null) {
     this.scheduleFn = scheduleFn;
+    this.afterTick = afterTick;
     if (this.timer) return;
     this.timer = setInterval(() => this.tick(), this.lookaheadMs);
   }
@@ -60,12 +65,15 @@ export class AudioEventScheduler {
         return;
       }
       const targetTime = baseTime + (Number(evt.offsetMs) || 0) / 1000;
-      if (targetTime <= horizon) {
+      const dueNow = evt.type === "parameter_step" || (evt.type === "note_on" && evt.noteStep);
+      const deadline = dueNow ? now : horizon;
+      if (targetTime <= deadline && !(evt.noteStep && baseTime > now)) {
         this.scheduleFn(evt, targetTime);
       } else {
         nextQueue.push(evt);
       }
     });
     this.queue = nextQueue;
+    this.afterTick?.();
   }
 }

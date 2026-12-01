@@ -1,4 +1,39 @@
 import { AudioEventScheduler } from "./scheduler.js";
+import { ParameterPlayback } from "./parameter-playback.js";
+import { mountParameterUI } from "./parameter-ui.js";
+import { mountNordG2Browser } from "./nord-g2-browser.js";
+import { mountAbletonBrowser } from "./ableton-browser.js";
+import { isLauncherParameterPage, LAUNCHER_PARAMETER_LENGTH, LAUNCHER_PARAMETER_PAGE } from "./parameter-midi.js";
+
+let parameterUI;
+let nordG2Browser;
+let abletonBrowser;
+let draftParameterInput = "";
+let parameterLearnArmed = false;
+let externalParameterStopped = false;
+let gridPlayhead = null;
+let midiParameterStepTime;
+let parameterConfig;
+const parameterInputs = new Map();
+const parameterPlayback = new ParameterPlayback({
+  now: () => performance.now(),
+  available: (id) => midiAccess?.outputs.get(id)?.state === "connected",
+  send: (id, bytes) => {
+    const out = midiAccess?.outputs.get(id);
+    if (out?.state !== "connected") throw new Error("MIDI output disconnected");
+    sendMIDISafe(out, bytes, midiParameterStepTime ?? performance.now(), { keepTimestamp: midiParameterStepTime != null });
+  },
+  sendG1: (lane, value) => parameterUI?.writeG1(lane, value, midiParameterStepTime) ?? false,
+  invalidate: (page) => scheduler?.removeParameterSteps(page),
+  report: (message) => { log(message); showToast(message); }
+});
+
+function configureParameterPlayback(config, options) {
+  const tracks = config.tracks.map((track) => track?.device?.adapter === "g1" && parameterUI
+    ? { ...track, lanes: track.lanes.map((lane) => lane && parameterUI.resolveG1(lane)) }
+    : track);
+  return parameterPlayback.configure({ ...config, tracks }, options);
+}
 
 const WS_URL = `ws://${location.host}`;
 const WIDTH = 16;
@@ -164,7 +199,6 @@ let pendingLauncherExitPage = null;
 let deviceToolbarBaseHeight = null;
 let baseDivision = 16; // base step division (1/16)
 let gateLength = 1; // fraction of step length (0.25..1)
-let playheads = Array(9).fill(0);
 let deviceHeld = false;
 let draggedDevicePage = null;
 let deviceHasData = Array(9).fill(null);
@@ -212,9 +246,8 @@ const scaleModeSel = document.getElementById("scale-mode");
 const settingsTempoInput = document.getElementById("settings-tempo");
 const settingsScaleRootSel = document.getElementById("settings-scale-root");
 const settingsScaleModeSel = document.getElementById("settings-scale-mode");
-const transposeDisplay = document.getElementById("transpose-value");
-const transposeDec = document.getElementById("transpose-dec");
-const transposeInc = document.getElementById("transpose-inc");
+const transposeSwitch = document.getElementById("transpose-switch");
+const transposeOptions = transposeSwitch.querySelectorAll('input[name="track-octave"]');
 const seqTypeWrap = document.getElementById("seq-type-wrap");
 const patternLauncherType = document.getElementById("pattern-launcher-type");
 // legacy device pill (optional)
@@ -293,6 +326,7 @@ function updateCustomSelect(select) {
   if (!custom) return;
   const { trigger, menu } = custom;
   trigger.textContent = getSelectLabel(select);
+  if (custom.fieldLabel) trigger.setAttribute("aria-label", [custom.fieldLabel, trigger.textContent].filter(Boolean).join(", "));
   const options = Array.from(menu.querySelectorAll(".custom-select-option"));
   options.forEach((btn) => {
     const isSelected = btn.dataset.value === select.value;
@@ -307,7 +341,7 @@ function rebuildCustomSelect(select) {
   if (!custom) return;
   const { menu } = custom;
   menu.innerHTML = "";
-  Array.from(select.options).forEach((opt) => {
+  function appendOption(opt, container) {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "custom-select-option";
@@ -315,18 +349,35 @@ function rebuildCustomSelect(select) {
     btn.dataset.value = opt.value;
     btn.setAttribute("role", "option");
     btn.dataset.clickOnUp = "true";
-    if (opt.disabled) {
+    if (opt.disabled || (opt.parentElement.tagName === "OPTGROUP" && opt.parentElement.disabled)) {
       btn.disabled = true;
       btn.setAttribute("aria-disabled", "true");
     }
     btn.onclick = () => {
-      if (select.disabled || opt.disabled) return;
+      if (select.disabled || btn.disabled) return;
       select.value = opt.value;
       select.dispatchEvent(new Event("change", { bubbles: true }));
+      if (menu.contains(document.activeElement) && !custom.trigger.disabled) custom.trigger.focus();
       closeCustomSelect(select);
     };
-    menu.appendChild(btn);
-  });
+    container.appendChild(btn);
+  }
+  for (const entry of select.children) {
+    if (entry.tagName === "OPTGROUP") {
+      const group = document.createElement("div");
+      group.setAttribute("role", "group");
+      group.setAttribute("aria-label", entry.label);
+      const heading = document.createElement("div");
+      heading.className = "custom-select-group-label";
+      heading.textContent = entry.label;
+      heading.setAttribute("aria-hidden", "true");
+      group.appendChild(heading);
+      for (const option of entry.children) appendOption(option, group);
+      menu.appendChild(group);
+    } else if (entry.tagName === "OPTION") {
+      appendOption(entry, menu);
+    }
+  }
   updateCustomSelect(select);
 }
 
@@ -356,7 +407,8 @@ function openCustomSelect(select) {
   if (rect.bottom + menuHeight > window.innerHeight && rect.top - menuHeight > 0) {
     wrap.classList.add("opens-up");
   }
-  const selected = custom.menu.querySelector(".custom-select-option.is-selected");
+  const selected = custom.menu.querySelector(".custom-select-option.is-selected:not(:disabled)") ||
+    custom.menu.querySelector(".custom-select-option:not(:disabled)");
   if (selected) selected.focus();
 }
 
@@ -384,7 +436,7 @@ function handleCustomSelectKeydown(e, select) {
 }
 
 function handleCustomSelectMenuKeydown(e, select) {
-  const options = Array.from(e.currentTarget.querySelectorAll(".custom-select-option"));
+  const options = Array.from(e.currentTarget.querySelectorAll(".custom-select-option:not(:disabled)"));
   const currentIndex = options.findIndex((el) => el === document.activeElement);
   if (e.key === "ArrowDown") {
     e.preventDefault();
@@ -417,7 +469,17 @@ function buildCustomSelect(select) {
   menu.setAttribute("role", "listbox");
   wrap.appendChild(trigger);
   wrap.appendChild(menu);
-  select.__customSelect = { trigger, menu };
+  let fieldLabel;
+  if (select.closest("dialog.modal")) {
+    select.tabIndex = -1;
+    select.setAttribute("aria-hidden", "true");
+    fieldLabel = select.closest("label")?.querySelector(".label-text")?.textContent.trim();
+    const caret = document.createElement("i");
+    caret.className = "iconoir-nav-arrow-down select-caret";
+    caret.setAttribute("aria-hidden", "true");
+    wrap.appendChild(caret);
+  }
+  select.__customSelect = { trigger, menu, fieldLabel };
   customSelects.add(select);
   rebuildCustomSelect(select);
   trigger.addEventListener("click", (e) => {
@@ -427,8 +489,11 @@ function buildCustomSelect(select) {
   trigger.addEventListener("keydown", (e) => handleCustomSelectKeydown(e, select));
   menu.addEventListener("keydown", (e) => handleCustomSelectMenuKeydown(e, select));
   select.addEventListener("change", () => updateCustomSelect(select));
-  const observer = new MutationObserver(() => rebuildCustomSelect(select));
-  observer.observe(select, { childList: true, subtree: true });
+  const observer = new MutationObserver((changes) => {
+    if (changes.every((change) => change.target === select && change.attributeName === "disabled")) updateCustomSelect(select);
+    else rebuildCustomSelect(select);
+  });
+  observer.observe(select, { childList: true, subtree: true, attributes: true, attributeFilter: ["disabled", "label"] });
   select.__customSelect.observer = observer;
 }
 
@@ -814,8 +879,13 @@ function updateTempo(val, opts = {}) {
   if (tempoInput) tempoInput.value = display;
   if (settingsTempoInput) settingsTempoInput.value = display;
   if (clockSource === "internal" && running) {
-    internalTickPeriodSec = 60 / (tempo * PPQN_EXT);
-    internalStartTimeSec = getNowSec() - transportTickExt * internalTickPeriodSec;
+    const period = 60 / (tempo * PPQN_EXT);
+    if (period !== internalTickPeriodSec) {
+      const now = getNowSec();
+      const position = internalTickPeriodSec > 0 ? (now - internalStartTimeSec) / internalTickPeriodSec : transportTickExt;
+      internalStartTimeSec = now - position * period;
+      internalTickPeriodSec = period;
+    }
   }
   if (broadcast) {
     ws?.readyState === WebSocket.OPEN && ws.send(JSON.stringify({ type: "tempo", bpm: tempo }));
@@ -863,9 +933,7 @@ logMissingDom([
   "seq-type",
   "midi-out",
   "midi-chan",
-  "transpose-dec",
-  "transpose-inc",
-  "transpose-value",
+  "transpose-switch",
   "md-track",
   "export-td3",
   "td3-modal",
@@ -998,6 +1066,16 @@ const NON_DIRTY_WS_TYPES = new Set([
   "set_led_levels",
   "set_pattern_control_latch",
   "set_midi",
+  "set_parameter_assignment",
+  "g2_read_patch",
+  "g2_connect",
+  "g2_disconnect",
+  "set_parameter_device",
+  "g2_bind_lane",
+  "g2_test_parameter",
+  "live_list_tracks",
+  "live_read_devices",
+  "parameter_preview_result",
   "set_monome_controls",
   "set_monome_rotation",
   "set_mono_slide_pad",
@@ -1430,9 +1508,8 @@ function connectWS() {
         const raw = localStorage.getItem("studio_grid_last_snapshot");
         if (raw) {
           const snap = JSON.parse(raw);
-          ws.send(JSON.stringify({ type: "import_state", snapshot: snap }));
           appliedLocalSnapshot = true;
-          log("Restoring last saved project");
+          requestSetImport(snap);
         }
       } catch (e) {
         console.warn("Failed to load last project", e);
@@ -1446,6 +1523,10 @@ function connectWS() {
   };
   ws.onclose = () => {
     hardwareChainPreviewEnd = null;
+    parameterPlayback.reset({ clearValidation: true });
+    parameterPlayback.owner = false;
+    parameterUI?.g2Disconnected();
+    abletonBrowser?.reset();
     if (wsStatus) wsStatus.textContent = "WS: closed";
     applyTrackActivity(0);
     log("WS closed; retrying");
@@ -1492,6 +1573,7 @@ function connectWS() {
       applyTrackActivity(msg.mask);
     } else if (msg.type === "led_frame") {
       const incoming = msg.frame;
+      gridPlayhead = msg.playhead;
       let targetPage = serverCurrentPage;
       if (!Number.isFinite(targetPage) || targetPage < 1 || targetPage > 8) {
         targetPage = currentPage;
@@ -1599,10 +1681,6 @@ function connectWS() {
       if (msg.clockOutDevice) clockOutPortId = msg.clockOutDevice;
       if (msg.ledLevels) ledLevels = { ...ledLevels, ...msg.ledLevels };
       if (msg.clockInput) clockInputId = msg.clockInput;
-      if (clockSource === "internal" && running) {
-        internalTickPeriodSec = 60 / (tempo * PPQN_EXT);
-        internalStartTimeSec = getNowSec() - transportTickExt * internalTickPeriodSec;
-      }
       if (msg.mdTracks) {
         mdTracks = msg.mdTracks.map((t, idx) => {
           if (idx === 0) return null;
@@ -1945,9 +2023,60 @@ function connectWS() {
       applyLedSettingsUI();
     } else if (msg.type === "pattern_lengths") {
       // pattern lengths no longer handled client-side
+    } else if (msg.type === "live_status") {
+      abletonBrowser?.connection(msg);
+      if (reconnectModal.open && pendingSetImport && !missingAdapters(pendingSetImport.snapshot).length) submitSetImport();
+    } else if (msg.type === "live_reply") {
+      abletonBrowser?.receive(msg);
+    } else if (msg.type === "g2_patch") {
+      if (msg.requestId < 0) parameterUI?.g2Patch(msg);
+      else nordG2Browser?.receive(msg);
+    } else if (msg.type === "g2_slot_update") {
+      parameterUI?.g2SlotUpdate(msg);
+      nordG2Browser?.updatePatch(msg);
+    } else if (msg.type === "g2_output_error") {
+      showToast(msg.error);
+      parameterUI?.clearG2Patches();
+    } else if (msg.type === "g2_disconnected") {
+      if (msg.error) showToast(msg.error);
+      parameterUI?.g2Disconnected();
+    } else if (msg.type === "parameter_device_saved") {
+      setDirty(true);
+      queueUndoSnapshot();
+      parameterUI?.deviceSaved();
+    } else if (msg.type === "parameter_config") {
+      parameterConfig = msg.config;
+      const sent = configureParameterPlayback(parameterConfig, msg);
+      if (msg.reset && !msg.keepValidation) parameterUI?.refreshG1();
+      if (msg.reset && !msg.keepValidation) parameterUI?.clearG2Patches();
+      if (msg.preview && typeof sent === "boolean") {
+        ws.send(JSON.stringify({ type: "parameter_preview_result", preview: msg.preview, sent }));
+      }
+      refreshParameterInputs();
+      parameterUI?.render();
+      parameterUI?.updateStatus();
+      showUnavailableLiveTarget();
+    } else if (msg.type === "parameter_output_owner") {
+      parameterPlayback.owner = true;
+      parameterUI?.updateStatus();
+    } else if (msg.type === "parameter_reset") {
+      parameterPlayback.reset();
+      parameterUI?.updateStatus();
+    } else if (msg.type === "parameter_saved") {
+      setDirty(true);
+      queueUndoSnapshot();
+      parameterUI?.saved();
+    } else if (msg.type === "parameter_preview_result") {
+      const { cc, value, channel, sent } = msg;
+      const message = sent ? `Sent CC ${cc} = ${value} on MIDI channel ${channel}`
+        : `Could not send CC ${cc} on MIDI channel ${channel}. Check the track’s MIDI output.`;
+      log(message);
+      showToast(message);
+    } else if (msg.type === "parameter_error") {
+      parameterUI?.error(msg.error);
     } else if (msg.type === "events") {
       ensureScheduler();
-      scheduler?.enqueue(msg.events || []);
+      scheduler?.enqueue(linkParameterStepNotes(msg.events || []));
       scheduler?.tick();
     } else if (msg.type === "live_note") {
       if (Number.isFinite(msg.note)) {
@@ -1972,18 +2101,23 @@ function connectWS() {
 
 async function initMIDI() {
   try {
-    midiAccess = await requestMidiAccessSysex();
-    if (midiStatus) midiStatus.textContent = "MIDI: ok";
-    refreshMIDIDevices();
-    midiAccess.onstatechange = refreshMIDIDevices;
+    try {
+      await requestMidiAccessSysex();
+    } catch {
+      useMidiAccess(await navigator.requestMIDIAccess());
+    }
   } catch (e) {
     if (midiStatus) midiStatus.textContent = "MIDI: unavailable";
     log("WebMIDI blocked or unsupported");
   }
 }
 
-function refreshMIDIDevices() {
+function refreshMIDIDevices(event) {
   if (!midiSel) return;
+  if (clockSource === "external" && event?.port === midiClockIn && midiClockIn?.state === "disconnected") {
+    externalParameterStopped = true;
+    parameterPlayback.reset();
+  }
   const prevSelectedId = midiSel.value || (midiOut && midiOut.id) || "";
   const prevClockOutId = clockOutPortId;
   if (prevSelectedId && midiAccess?.outputs && !midiAccess.outputs.get(prevSelectedId)) {
@@ -2058,7 +2192,37 @@ function refreshMIDIDevices() {
   if (midiStatus) midiStatus.textContent = `MIDI: ${midiAccess ? midiAccess.outputs.size : 0} outputs`;
   if (outs.length) log(`Available MIDI outs: ${outs.join(", ")}`);
   sendNiMidiOutputs();
+  parameterPlayback.refreshPorts();
+  refreshParameterInputs();
+  parameterUI?.updateStatus();
+  parameterUI?.render();
   // keep user-selected clock source; do not auto-force external here
+}
+
+function handleParameterMIDI(event) {
+  parameterUI?.receive(parameterPlayback.receive(event.currentTarget.id, event.data));
+  parameterUI?.render();
+}
+
+function refreshParameterInputs() {
+  const wanted = new Set(parameterLearnArmed ? midiAccess?.inputs.keys() : [draftParameterInput]);
+  if (draftParameterInput) wanted.add(draftParameterInput);
+  parameterPlayback.tracks.forEach((track) => track?.lanes.forEach((lane) => {
+    if (lane?.inputId) wanted.add(lane.inputId);
+  }));
+  for (const [id, port] of parameterInputs) {
+    if (!wanted.has(id) || midiAccess?.inputs.get(id) !== port || port.state !== "connected") {
+      port.removeEventListener("midimessage", handleParameterMIDI);
+      parameterInputs.delete(id);
+    }
+  }
+  for (const id of wanted) {
+    const port = midiAccess?.inputs.get(id);
+    if (port?.state === "connected" && !parameterInputs.has(id)) {
+      port.addEventListener("midimessage", handleParameterMIDI);
+      parameterInputs.set(id, port);
+    }
+  }
 }
 
 function sendNiMidiOutputs() {
@@ -2071,10 +2235,13 @@ function start() {
   if (clockSource === "external") {
     if (!externalArmed) {
       externalArmed = true;
+      externalParameterStopped = false;
       ws?.readyState === WebSocket.OPEN && ws.send(JSON.stringify({ type: "set_external_arm", enabled: true }));
       log("External clock armed");
     } else {
       externalArmed = false;
+      externalParameterStopped = true;
+      parameterPlayback.reset();
       ws?.readyState === WebSocket.OPEN && ws.send(JSON.stringify({ type: "set_external_arm", enabled: false }));
       log("External clock disarmed");
     }
@@ -2085,6 +2252,8 @@ function start() {
 function stop() {
   if (clockSource === "external") {
     externalArmed = false;
+    externalParameterStopped = true;
+    parameterPlayback.reset();
     ws?.readyState === WebSocket.OPEN && ws.send(JSON.stringify({ type: "set_external_arm", enabled: false }));
     log("External clock disarmed");
     return;
@@ -2118,7 +2287,10 @@ function stopInternalTransport() {
 }
 
 function setRunningState(isRunning) {
+  if (!isRunning && running) parameterPlayback.reset();
   running = !!isRunning;
+  parameterUI?.render();
+  parameterUI?.updateStatus();
   const transportBtn = document.getElementById("transport-toggle");
   if (transportBtn) {
     const icon = transportBtn.querySelector("i");
@@ -2257,7 +2429,12 @@ function ensureScheduler() {
   if (scheduler) return;
   scheduler = new AudioEventScheduler(() => getNowSec(), { lookaheadMs: 15, scheduleAheadMs: 150 });
   scheduler.setTickTimeResolver(resolveTickTime);
-  scheduler.start(scheduleMidiEvent);
+  scheduler.start(scheduleMidiEvent, () => {
+    if (!running || (clockSource === "external" && externalParameterStopped)) return;
+    const position = getInterpolatedTransportTickInt();
+    parameterPlayback.sample(clockSource === "external" ? Math.min(position, extToIntTick(externalTick)) : position);
+    parameterUI?.updateStatus();
+  });
 }
 
 function startInternalClockLoop() {
@@ -2283,7 +2460,9 @@ function handleInternalTick(tick, tickTimeSec) {
   setTransportTickExt(tick);
   if (tick % TICKS_PER_STEP_EXT === 0) {
     ws?.readyState === WebSocket.OPEN &&
-      ws.send(JSON.stringify({ type: "clockTicks", ticks: [{ tick, intervalMs: internalTickPeriodSec * 1000 }] }));
+      ws.send(JSON.stringify({ type: "clockTicks", ticks: [{
+        tick, intervalMs: internalTickPeriodSec * 1000, atMs: performance.timeOrigin + audioTimeToPerfMs(tickTimeSec)
+      }] }));
   }
   if (clockOutEnabled) {
     sendMidiClockPulse(audioTimeToPerfMs(tickTimeSec));
@@ -2325,12 +2504,80 @@ function trackNoteOff(out, channel, note) {
   if (!notes.size) activeNotes.delete(key);
 }
 
+function linkParameterStepNotes(events) {
+  const steps = new Map();
+  const launcherSteps = new Map();
+  const noteGroups = new Map();
+  const notes = new Map();
+  for (const event of events) {
+    if (event.type === "parameter_step") {
+      const track = parameterPlayback.tracks[event.page];
+      if (isLauncherParameterPage(event.page)) {
+        const lane = track?.lanes[0];
+        if (lane && !lane.native && track.steps[event.pattern]?.[0]?.[event.step]?.lock != null &&
+            parameterPlayback.status(event.page, 0).valid) {
+          const route = JSON.stringify([lane.outId, lane.channel, event.tick]);
+          if (!launcherSteps.has(route)) launcherSteps.set(route, []);
+          launcherSteps.get(route).push(event);
+        }
+      } else if (getMidiOutForPage(event.page) && track?.lanes.some((lane, index) =>
+        lane && (!lane.native || lane.adapter === "g1") && parameterPlayback.status(event.page, index).valid)) {
+        steps.set(`${event.page}/${event.tick}`, event);
+      }
+    } else if (event.type === "note_on" && !event.offsetMs) {
+      const out = getMidiOutForPage(event.page);
+      if (!out) continue;
+      const channel = getMidiChannelForPage(event.page, event.channel);
+      const route = JSON.stringify([out.id, channel, event.tick]);
+      const launcher = launcherSteps.get(route);
+      const track = steps.get(`${event.page}/${event.tick}`);
+      if (!launcher && !track) continue;
+      if (!noteGroups.has(route)) noteGroups.set(route, { outId: out.id, notes: [] });
+      const group = noteGroups.get(route);
+      if (track) track.noteStep = group;
+      if (launcher) launcher.forEach((step) => { step.noteStep = group; });
+      event.noteStep = group;
+      group.notes.push({ channel, note: event.note });
+      notes.set(`${event.page}/${event.tick}/${event.channel}/${event.note}`, group);
+    } else if (event.type === "note_off") {
+      const step = notes.get(`${event.page}/${event.tick}/${event.channel}/${event.note}`);
+      if (step) event.noteStep = step;
+    }
+  }
+  return events;
+}
+
 function scheduleMidiEvent(evt, targetTimeSec) {
+  if (evt.type === "parameter_step") {
+    if (running && !(clockSource === "external" && externalParameterStopped)) {
+      const step = evt.noteStep;
+      if (step) {
+        if (step.midiTime == null) {
+          step.midiTime = Math.max(audioTimeToPerfMs(targetTimeSec), performance.now());
+          const out = midiAccess?.outputs.get(step.outId);
+          if (out) {
+            for (const { channel, note } of step.notes) {
+              const lastOff = lastScheduledNoteOff.get(noteEventKey(out, channel, note));
+              if (Number.isFinite(lastOff) && step.midiTime <= lastOff + 0.5) step.midiTime = lastOff + 1;
+            }
+          }
+        }
+        midiParameterStepTime = step.midiTime;
+      }
+      try {
+        parameterPlayback.visit(evt);
+      } finally {
+        midiParameterStepTime = undefined;
+      }
+    }
+    return;
+  }
   const out = getMidiOutForPage(evt.page);
   if (!out) return;
   const channel = getMidiChannelForPage(evt.page, evt.channel);
   const nowPerf = performance.now();
-  let targetPerf = audioTimeToPerfMs(targetTimeSec);
+  const sharedMidiTime = evt.type === "note_on" ? evt.noteStep?.midiTime : undefined;
+  let targetPerf = sharedMidiTime ?? audioTimeToPerfMs(targetTimeSec);
   if (evt.type === "note_on") {
     const key = noteEventKey(out, channel, evt.note);
     const lastOff = lastScheduledNoteOff.get(key);
@@ -2338,11 +2585,11 @@ function scheduleMidiEvent(evt, targetTimeSec) {
       targetPerf = lastOff + 1;
     }
   }
-  const ts = Math.max(targetPerf, nowPerf);
+  const ts = sharedMidiTime != null ? targetPerf : Math.max(targetPerf, nowPerf);
   if (evt.type === "note_on") {
     const status = 0x90 + (channel - 1);
     const vel = Math.max(0, Math.min(127, Math.round(evt.velocity || 0)));
-    sendMIDISafe(out, [status, evt.note, vel], ts);
+    sendMIDISafe(out, [status, evt.note, vel], ts, { keepTimestamp: sharedMidiTime != null });
     trackNoteOn(out, channel, evt.note);
   } else if (evt.type === "note_off") {
     const status = 0x80 + (channel - 1);
@@ -2376,7 +2623,7 @@ function panicAll() {
   activeNotes.clear();
 }
 
-function sendMIDISafe(out, bytes, ts) {
+function sendMIDISafe(out, bytes, ts, { keepTimestamp = false } = {}) {
   if (!out || !Array.isArray(bytes) || !bytes.length) return;
   const status = bytes[0] & 0xf0;
   if (status === 0xc0) {
@@ -2386,7 +2633,7 @@ function sendMIDISafe(out, bytes, ts) {
   let sendTime = ts;
   if (Number.isFinite(sendTime)) {
     const now = performance.now();
-    if (sendTime < now) sendTime = now;
+    if (sendTime < now && !keepTimestamp) sendTime = now;
     if (MIDI_LOG && (status === 0x80 || status === 0x90)) {
       const note = bytes[1];
       const vel = bytes[2] ?? 0;
@@ -2403,7 +2650,7 @@ function sendMIDISafe(out, bytes, ts) {
       console.log("[midi-log]", payload);
       ws?.readyState === WebSocket.OPEN &&
         ws.send(JSON.stringify({ type: "midi_log", data: payload }));
-    } else if (MIDI_LOG) {
+    } else if (MIDI_LOG && status !== 0xb0) {
       console.log("[midi-log]", { kind: "non_note", status: bytes[0], nowTs: Number(now.toFixed(3)) });
     }
     if (clockDebug) {
@@ -2417,6 +2664,12 @@ function sendMIDISafe(out, bytes, ts) {
     }
   }
   out.send(bytes, sendTime);
+  if (MIDI_LOG && status === 0xb0) {
+    console.log("[midi-log]", {
+      kind: "cc", port: out.name || out.id, channel: (bytes[0] & 0x0f) + 1,
+      cc: bytes[1], value: bytes[2], sendTs: sendTime
+    });
+  }
 }
 
 function sendLiveMidiNote(page, note, velocity, isOn) {
@@ -2620,6 +2873,7 @@ function drawNoteChains(shortening) {
 }
 
 function renderFrame(frame) {
+  parameterUI?.render();
   updateGridNoteCursor();
   const safeFrame = patternControlActive ? launcherFrame : (Array.isArray(frame) ? frame : BLANK_FRAME);
   const displayFrame = safeFrame.slice();
@@ -3127,6 +3381,8 @@ function handleClockMessage(evt) {
   if (clockSource !== "external") return;
   const [status, data1, data2] = evt.data || [];
   if (status === 0xfa) {
+    externalParameterStopped = false;
+    parameterPlayback.reset();
     ensureScheduler();
     externalTick = 0;
     externalTickTimes = new Map();
@@ -3152,6 +3408,7 @@ function handleClockMessage(evt) {
     return;
   }
   if (status === 0xfc || status === 0xfd) {
+    externalParameterStopped = true;
     setRunningState(false);
     scheduler?.clear();
     externalTickTimes = new Map();
@@ -3175,6 +3432,7 @@ function handleClockMessage(evt) {
     return;
   }
   if (status === 0xfb) {
+    externalParameterStopped = false;
     setRunningState(true);
     ws?.readyState === WebSocket.OPEN &&
       ws.send(JSON.stringify({ type: "transport", action: "continue", tick: transportTickExt }));
@@ -3183,6 +3441,7 @@ function handleClockMessage(evt) {
     return;
   }
   if (status === 0xf2) {
+    parameterPlayback.reset();
     const spp = ((data2 || 0) << 7) | (data1 || 0);
     const tick = spp * TICKS_PER_STEP_EXT;
     setTransportTickExt(tick);
@@ -3283,7 +3542,7 @@ function handleClockMessage(evt) {
   ws?.readyState === WebSocket.OPEN &&
     ws.send(JSON.stringify({
       type: "clockTicks",
-      ticks: [{ tick: externalTick, intervalMs }]
+      ticks: [{ tick: externalTick, intervalMs, atMs: performance.timeOrigin + (externalPredictedTickMs ?? nowMs) }]
     }));
 
   if (clockOutEnabled) sendMidiClockPulse(nowMs);
@@ -3409,12 +3668,17 @@ const closeTd3SysexModal = () => {
   hideTd3BackdropIfIdle();
 };
 
-async function requestMidiAccessSysex() {
-  if (midiAccess) return midiAccess;
-  midiAccess = await navigator.requestMIDIAccess({ sysex: true });
-  refreshMIDIDevices();
+function useMidiAccess(access) {
+  if (midiAccess && midiAccess !== access) midiAccess.onstatechange = null;
+  midiAccess = access;
   midiAccess.onstatechange = refreshMIDIDevices;
+  refreshMIDIDevices();
   return midiAccess;
+}
+
+async function requestMidiAccessSysex() {
+  if (midiAccess?.sysexEnabled) return midiAccess;
+  return useMidiAccess(await navigator.requestMIDIAccess({ sysex: true }));
 }
 
 function findTd3Ports(access) {
@@ -3500,7 +3764,7 @@ async function importTd3PatternFromSynth(state, midiPorts, {
   applyMode,
   timeoutMs
 } = {}) {
-  const access = midiAccess || await requestMidiAccessSysex();
+  const access = await requestMidiAccessSysex();
   const ports = midiPorts || resolveTd3Ports(access);
   const { group, slot } = td3DestToAddress({ groupUI, bank, patternUI });
   const resp = await requestTd3Pattern(ports, { group, slot }, { timeoutMs });
@@ -3526,7 +3790,7 @@ async function exportTd3PatternToSynth(state, midiPorts, {
   bank,
   patternUI
 } = {}) {
-  const access = midiAccess || await requestMidiAccessSysex();
+  const access = await requestMidiAccessSysex();
   const ports = midiPorts || resolveTd3Ports(access);
   const { group, slot } = td3DestToAddress({ groupUI, bank, patternUI });
   if (!ports.output) throw new Error("TD-3 MIDI output unavailable");
@@ -3686,6 +3950,118 @@ if (td3ReplaceConfirm) {
     closeTd3ReplaceModal();
   };
 }
+const reconnectModal = document.getElementById("adapter-reconnect");
+let pendingSetImport;
+let reconnectSettings = false;
+const liveTargetModal = document.getElementById("live-target-missing");
+const dismissedLiveTargets = new Set();
+let currentLiveProblem;
+
+function showUnavailableLiveTarget() {
+  if (settingsOpen || document.querySelector("dialog[open]")) return;
+  for (const [page, track] of (parameterConfig?.tracks || []).entries()) {
+    const lane = track?.lanes.findIndex((entry) => entry?.liveProblem && !dismissedLiveTargets.has(entry.id)) ?? -1;
+    if (lane === -1) continue;
+    const reason = track.lanes[lane].liveProblem;
+    const lanes = track.lanes.filter((entry) => entry?.liveProblem === reason);
+    currentLiveProblem = { page, lane, ids: lanes.map(({ id }) => id) };
+    const names = lanes.map((entry) => entry.name || entry.native.parameterName).join(", ");
+    const label = isLauncherParameterPage(page) ? `launcher lane ${page - LAUNCHER_PARAMETER_PAGE + 1}` :
+      deviceNames[page] || `Track ${page}`;
+    liveTargetModal.querySelector("[data-live-target-detail]").textContent = `${reason} Affected lanes on ${label}: ${names}.`;
+    liveTargetModal.showModal();
+    return;
+  }
+}
+
+function resolveLiveProblem(reassign) {
+  if (!currentLiveProblem) return;
+  const { page, lane, ids } = currentLiveProblem;
+  currentLiveProblem = null;
+  ids.forEach((id) => dismissedLiveTargets.add(id));
+  liveTargetModal.close();
+  if (reassign) {
+    parameterUI?.open(page, lane);
+    abletonBrowser?.reload();
+  } else if (ws?.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ type: "live_targets_inactive", page, ids }));
+  }
+}
+liveTargetModal.querySelector("[data-live-reassign]").onclick = () => resolveLiveProblem(true);
+liveTargetModal.querySelector("[data-live-keep-inactive]").onclick = () => resolveLiveProblem(false);
+liveTargetModal.addEventListener("cancel", (event) => {
+  event.preventDefault();
+  resolveLiveProblem(false);
+});
+document.addEventListener("close", showUnavailableLiveTarget, true);
+
+function missingAdapters(snapshot) {
+  const labels = { g1: "Nord G1", g2: "Nord G2", live: "Ableton Live" };
+  const missing = [];
+  const tracks = Array.isArray(snapshot?.pages) ? snapshot.pages : [];
+  const launcher = Array.isArray(snapshot?.launcherParameters) ? snapshot.launcherParameters : [];
+  for (const [page, track] of [...tracks.entries(), ...launcher.map((track, lane) => [LAUNCHER_PARAMETER_PAGE + lane, track])]) {
+    const adapter = track?.parameterDevice?.adapter;
+    if (!Object.hasOwn(labels, adapter) || !track.parameterLanes?.some?.(Boolean) || parameterUI?.adapterConnected(adapter)) continue;
+    const name = isLauncherParameterPage(page) ? `Launcher lane ${page - LAUNCHER_PARAMETER_PAGE + 1}` :
+      track.name || `Track ${page}`;
+    missing.push(`${name} (${labels[adapter]})`);
+  }
+  return missing;
+}
+
+function submitSetImport() {
+  if (!pendingSetImport) return;
+  const { snapshot, filename } = pendingSetImport;
+  pendingSetImport = null;
+  if (reconnectModal.open) reconnectModal.close();
+  if (ws?.readyState !== WebSocket.OPEN) {
+    showToast("Sequencer disconnected");
+    return;
+  }
+  if (filename) {
+    currentSetFilename = ensureSetFilename(filename);
+    currentSetFileHandle = null;
+  }
+  ws.send(JSON.stringify({ type: "import_state", snapshot, filename }));
+  if (filename) showToast(`${filename} loaded`);
+}
+
+function showSetReconnect() {
+  if (!pendingSetImport) return;
+  const missing = missingAdapters(pendingSetImport.snapshot);
+  if (!missing.length) {
+    submitSetImport();
+    return;
+  }
+  reconnectModal.querySelector("[data-missing-adapters]").textContent =
+    `Reconnect the adapters for ${missing.join(", ")}. You can also load the set with those lanes inactive. Their assignments will be kept.`;
+  if (!reconnectModal.open) reconnectModal.showModal();
+}
+
+function requestSetImport(snapshot, filename) {
+  if (!snapshot || typeof snapshot !== "object" || pendingSetImport) return;
+  pendingSetImport = { snapshot, filename };
+  showSetReconnect();
+}
+
+function cancelSetImport() {
+  pendingSetImport = null;
+  reconnectModal.close();
+}
+reconnectModal.querySelector("[data-cancel]").onclick = cancelSetImport;
+reconnectModal.querySelector("[data-continue]").onclick = submitSetImport;
+reconnectModal.querySelector("[data-reconnect]").onclick = () => {
+  reconnectSettings = true;
+  reconnectModal.close();
+  setSettingsTab("settings-panel-adapters");
+  settingsBtn.click();
+};
+reconnectModal.addEventListener("cancel", (event) => {
+  event.preventDefault();
+  cancelSetImport();
+});
+
 document.getElementById("import").onclick = () => {
   const picker = document.createElement("input");
   picker.type = "file";
@@ -3697,14 +4073,10 @@ document.getElementById("import").onclick = () => {
     const reader = new FileReader();
     reader.onload = (ev) => {
       const raw = String(ev.target.result || "");
-      if (ws?.readyState === WebSocket.OPEN) {
-        currentSetFilename = ensureSetFilename(fileName);
-        currentSetFileHandle = null;
-        ws.send(JSON.stringify({ type: "import_state", snapshot: raw, filename: fileName }));
-        log("Import sent to server");
-        showToast(`${fileName} loaded`);
-      } else {
-        log("WS not connected; cannot import");
+      try {
+        requestSetImport(JSON.parse(raw), fileName);
+      } catch {
+        showToast("Import failed: invalid JSON");
       }
     };
     reader.readAsText(file);
@@ -3943,6 +4315,7 @@ function setSettingsTab(panelId) {
   settingsPanels.forEach((panel) => {
     panel.classList.toggle("is-active", panel.id === settingsActiveTabId);
   });
+  if (settingsActiveTabId === "settings-panel-adapters") parameterUI?.updateStatus();
 }
 
   if (settingsBtn && settingsModal && settingsBackdrop) {
@@ -3955,12 +4328,18 @@ function setSettingsTab(panelId) {
     setSettingsTab(settingsActiveTabId);
     settingsModal.classList.remove("hidden");
     settingsBackdrop.classList.remove("hidden");
+    parameterUI?.updateStatus();
   };
   const closeSettings = () => {
     settingsOpen = false;
     updateDefaultColorTrigger();
     settingsModal.classList.add("hidden");
     settingsBackdrop.classList.add("hidden");
+    if (reconnectSettings) {
+      reconnectSettings = false;
+      showSetReconnect();
+    }
+    showUnavailableLiveTarget();
   };
   const confirmSettings = () => {
     if (!settingsOpen) return;
@@ -4310,7 +4689,7 @@ function applySnapshotFromHistory(snapshot) {
     }
   }
   applyingUndoRedo = true;
-  ws.send(JSON.stringify({ type: "import_state", snapshot: payload }));
+  ws.send(JSON.stringify({ type: "import_state", snapshot: payload, history: true }));
   setTimeout(() => {
     applyingUndoRedo = false;
   }, 0);
@@ -5024,6 +5403,7 @@ function renderPatternRow() {
 }
 
 function renderBarRow() {
+  parameterUI?.render();
   if (!barRow) return;
   barRow.innerHTML = "";
   const patIdx = activePatterns[currentPage] || 1;
@@ -5188,11 +5568,11 @@ function applyPageTranspose() {
   const oct = Math.max(-2, Math.min(2, Math.round(val / 12)));
   const type = sequencerTypes[currentPage] || "mono";
   const disableTranspose = patternControlActive || type === "drum" || type === "cc";
-  if (transposeDisplay) transposeDisplay.textContent = `${oct}`;
-  if (transposeDec) transposeDec.disabled = disableTranspose || oct <= -2;
-  if (transposeInc) transposeInc.disabled = disableTranspose || oct >= 2;
-  const transposeWrap = document.querySelector(".transpose-switch");
-  if (transposeWrap) transposeWrap.classList.toggle("hidden", patternControlActive || type === "cc");
+  for (const option of transposeOptions) {
+    option.checked = Number(option.value) === oct;
+    option.disabled = disableTranspose;
+  }
+  transposeSwitch.classList.toggle("hidden", patternControlActive || type === "cc");
 }
 
 function applySeqTypeUI({ deferFrame = false } = {}) {
@@ -6842,6 +7222,18 @@ function applyScaleUI() {
   applyScaleNotesUI();
 }
 
+function fitWindowToParameterStrip() {
+  if (!window.electronAPI?.resizeForScale) return;
+  const shell = document.getElementById("app-shell");
+  const height = Math.max(shell.offsetHeight, BASE_WINDOW_HEIGHT);
+  window.electronAPI.resizeForScale({
+    scale: uiScale,
+    width: Math.round(BASE_WINDOW_WIDTH * uiScale),
+    height: Math.ceil(height * uiScale),
+    keepPosition: true
+  });
+}
+
 function applyUiScale(val) {
   const num = Math.max(0.75, Math.min(1.25, Number(val) || 1));
   const prev = uiScale;
@@ -6888,18 +7280,20 @@ function sendScale() {
   ws?.readyState === WebSocket.OPEN && ws.send(JSON.stringify({ type: "set_scale", root: Number(scale.root) || 0, mode: scale.mode || "major" }));
 }
 
-const adjustTranspose = (delta) => {
+function setOctaveTranspose(octave) {
   if (patternControlActive) return;
   const type = sequencerTypes[currentPage] || "mono";
   if (type === "drum" || type === "cc") return;
-  const current = transposes[currentPage] ?? 0;
-  const oct = Math.max(-2, Math.min(2, Math.round(current / 12) + delta));
-  const semis = oct * 12;
+  const semis = Math.max(-2, Math.min(2, octave)) * 12;
   transposes[currentPage] = semis;
   applyPageTranspose();
   ws?.readyState === WebSocket.OPEN &&
     ws.send(JSON.stringify({ type: "set_transpose", page: currentPage, transpose: semis }));
-};
+}
+
+function adjustTranspose(delta) {
+  setOctaveTranspose(Math.round((transposes[currentPage] ?? 0) / 12) + delta);
+}
 
 function setNoteViewOffsetFromUI(offset) {
   if (patternControlActive) return;
@@ -7001,8 +7395,11 @@ noteScrollbar.addEventListener("keydown", (event) => {
   setNoteViewOffsetFromUI(offsets[event.key]);
 });
 
-if (transposeDec) transposeDec.addEventListener("click", () => adjustTranspose(-1));
-if (transposeInc) transposeInc.addEventListener("click", () => adjustTranspose(1));
+for (const option of transposeOptions) {
+  option.addEventListener("change", () => {
+    if (option.checked) setOctaveTranspose(Number(option.value));
+  });
+}
 
 if (swingInput) {
   swingInput.addEventListener("change", () => updateSwing(swingInput.value));
@@ -7139,10 +7536,12 @@ if (pasteBtn) {
     const patIdx = activePatterns[currentPage] || 1;
     const bar = (barViews[currentPage] && barViews[currentPage][patIdx]) || 0;
     if (lastCopyType === "pattern" && patternClipboard) {
+      if (parameterUI && !parameterUI.confirmPaste(patternClipboard)) return;
       ws?.readyState === WebSocket.OPEN &&
         ws.send(JSON.stringify({ type: "paste_pattern", data: patternClipboard }));
       showToast("Pattern pasted");
     } else if (lastCopyType === "bar" && barClipboard) {
+      if (parameterUI && !parameterUI.confirmPaste(barClipboard)) return;
       ws?.readyState === WebSocket.OPEN &&
         ws.send(JSON.stringify({ type: "paste_bar", bar, data: barClipboard }));
       showToast("Bar pasted");
@@ -8039,7 +8438,7 @@ document.addEventListener("keydown", (e) => {
     return;
   }
   if ((e.code === "Space" || e.key === " ") && clockSource === "internal") {
-    if (isTypingTarget(e.target)) return;
+    if (isTypingTarget(e.target) || e.target.closest?.("#parameter-strip, #parameter-settings")) return;
     e.preventDefault();
     toggleTransport();
     return;
@@ -8409,5 +8808,75 @@ if (noteMenuChain) {
     closeNoteMenu();
   };
 }
+
+nordG2Browser = mountNordG2Browser((request) => {
+  if (ws?.readyState !== WebSocket.OPEN) return false;
+  ws.send(JSON.stringify(request));
+  return true;
+});
+
+abletonBrowser = mountAbletonBrowser({
+  root: document.getElementById("settings-panel-adapters"),
+  form: document.querySelector("#parameter-settings form"),
+  send: (request) => {
+    if (ws?.readyState !== WebSocket.OPEN) return false;
+    ws.send(JSON.stringify(request));
+    return true;
+  },
+  changed: () => parameterUI?.updateStatus()
+});
+
+parameterUI = mountParameterUI({
+  view: () => {
+    const page = patternControlActive ? 0 : currentPage;
+    const pattern = page ? activePatterns[page] || 1 : 1;
+    const bar = page ? barViews[page]?.[pattern] || 0 : 0;
+    const playhead = gridPlayhead?.page === page && gridPlayhead.pattern === pattern &&
+      gridPlayhead.bar === bar ? gridPlayhead : null;
+    return {
+      page, pattern, bar,
+      length: page ? patternLengths[page]?.[pattern] || WIDTH : LAUNCHER_PARAMETER_LENGTH,
+      playheadColumn: playhead?.column,
+      playheadColor: playhead ? getLedColor(playhead.level) : null,
+      running, trackColor: page ? getDeviceDisplayColor(page) : "var(--fg)",
+      route: (page) => isLauncherParameterPage(page) ? parameterPlayback.tracks[page]?.route : midiSettings[page]
+    };
+  },
+  playback: parameterPlayback,
+  syncSelect: updateCustomSelect,
+  ableton: abletonBrowser,
+  midi: () => midiAccess,
+  requestMidiAccessSysex,
+  nearStep: () => {
+    const now = getNowSec();
+    return scheduler?.queue.some((event) => {
+      if (event.type !== "parameter_step") return false;
+      const time = resolveTickTime(event.tick);
+      return Number.isFinite(time) && time < now + 0.02;
+    }) ?? false;
+  },
+  g1Changed: () => {
+    if (parameterConfig) configureParameterPlayback(parameterConfig);
+    parameterUI?.render();
+    parameterUI?.updateStatus();
+  },
+  listen: ({ armed = false, inputId = "" } = {}) => {
+    parameterLearnArmed = armed;
+    draftParameterInput = inputId;
+    refreshParameterInputs();
+  },
+  send: (message) => {
+    if (ws?.readyState !== WebSocket.OPEN) {
+      showToast("Sequencer disconnected");
+      return false;
+    }
+    ws.send(JSON.stringify(message));
+    return true;
+  },
+  resize: fitWindowToParameterStrip,
+  report: showToast
+});
+parameterUI.render();
+window.addEventListener("pagehide", () => parameterPlayback.reset());
 
 // studio grid frontend logic: handles UI, WebSocket sync, WebMIDI, rendering the grid canvas, and local config caching.
