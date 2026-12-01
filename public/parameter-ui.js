@@ -12,7 +12,7 @@ function fillRatio(lane, value) {
   return (value - min) / (max - min || 1);
 }
 
-export function mountParameterUI({ view, playback, ableton, midi, requestMidiAccessSysex, g1Changed, nearStep, listen, send, resize, report, syncSelect }) {
+export function mountParameterUI({ view, playback, ableton, midi, requestMidiAccessSysex, g1Changed, nearStep, listen, send, resize, report, syncSelect, buildSelect }) {
   const strip = document.getElementById("parameter-strip");
   const toggle = document.getElementById("parameter-toggle");
   const reveal = document.getElementById("parameter-strip-reveal");
@@ -27,25 +27,21 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
   fields.launcherChannel.replaceChildren(...Array.from({ length: 16 }, (_, index) => new Option(index + 1)));
   const selectedCC = () => fields.controller.value === "" ? NaN : Number(fields.controller.value);
   const launcherMidiFields = form.querySelectorAll("[data-launcher-midi]");
-  const destinationLegend = form.querySelector("[data-parameter-destination]");
-
+  const assignmentList = form.querySelector(".parameter-assignment-list");
   const save = form.querySelector('[type="submit"]');
-  const status = dialog.querySelector("[data-status]");
-  const message = dialog.querySelector("[data-message]");
-  const learn = dialog.querySelector("[data-learn]");
-  const capture = dialog.querySelector("[data-capture]");
-  const refresh = dialog.querySelector("[data-refresh]");
+  const cancel = form.querySelector("[data-close]");
+  const status = form.querySelector("[data-status]");
+  const midiStatus = form.querySelector("[data-midi-status]");
+  const message = form.querySelector("[data-message]");
+  const learn = form.querySelector("[data-learn]");
+  const capture = form.querySelector("[data-capture]");
+  const refresh = form.querySelector("[data-refresh]");
   const connections = document.getElementById("settings-panel-adapters");
   const connectG2 = connections.querySelector("[data-g2-connect]");
   const disconnectG2 = connections.querySelector("[data-g2-disconnect]");
   const g2Connection = connections.querySelector("[data-g2-connection]");
   const inspectG2 = document.getElementById("g2-open-browser");
   const g1Track = form.querySelector("[data-g1-track]");
-  const clear = dialog.querySelector("[data-clear]");
-  const confirmation = dialog.querySelector("[data-track-confirmation]");
-  const confirmationMessage = confirmation.querySelector("[data-confirmation-message]");
-  const cancelConfirmation = confirmation.querySelector("[data-confirmation-cancel]");
-  const applyConfirmation = confirmation.querySelector("[data-confirmation-apply]");
   const g2Patches = new Map();
   const g2Options = new Map();
   let g2Authorized = false;
@@ -53,16 +49,25 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
   let g2Pending = null;
   let g2Error = "";
   let g2Disconnecting = false;
-  let devicePending = false;
-  let trackConfirmation = null;
+  const pickerNames = { midi: "controller", g2: "g2Parameter", g1: "g1Parameter", live: "liveParameter" };
+  const catalogVersions = new Map();
+  for (const name of Object.values(pickerNames)) {
+    catalogVersions.set(name, 0);
+    new MutationObserver(() => {
+      catalogVersions.set(name, catalogVersions.get(name) + 1);
+      if (dialog.open) updateStatus();
+    }).observe(fields[name], { childList: true, subtree: true });
+  }
+  let activeRow = 0;
+  let drafts = [];
+  let devices = new Map();
+  let saveQueue = null;
   const selection = Array(9).fill(0);
   let editingPage = null;
   let editingLane = 0;
-  let editingRoute = null;
   let assigned = null;
   let learning = false;
   let feedback = null;
-  let draftCC = NaN;
   let observed = null;
   let captured = null;
   let pointer = null;
@@ -114,10 +119,56 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
     return playback.tracks[page]?.lanes[lane];
   }
 
+  function laneIcon(index) {
+    const icon = document.createElement("i");
+    icon.className = `iconoir-number-${index + 1}-square`;
+    icon.setAttribute("aria-hidden", "true");
+    return icon;
+  }
+
+  const rows = Array.from({ length: PARAMETER_LANE_COUNT }, (_, index) => {
+    const row = document.createElement("div");
+    row.className = "parameter-assignment-row";
+    const number = document.createElement("button");
+    number.type = "button";
+    number.className = "parameter-row-number label label-text";
+    number.setAttribute("aria-label", `Edit lane ${index + 1}`);
+    number.textContent = String(index + 1);
+    number.onclick = () => focusRow(index);
+    const wrap = document.createElement("div");
+    wrap.className = "select-wrap";
+    const picker = document.createElement("select");
+    picker.setAttribute("aria-label", `Lane ${index + 1} parameter`);
+    picker.onchange = () => chooseParameter(index, picker.value);
+    wrap.append(picker);
+    wrap.addEventListener("focusin", () => focusRow(index));
+    wrap.addEventListener("click", (event) => {
+      if (event.target.closest(".custom-select-trigger")) focusRow(index);
+    }, true);
+    const clear = document.createElement("button");
+    clear.type = "button";
+    clear.className = "icon-btn parameter-clear";
+    clear.title = `Clear lane ${index + 1}`;
+    clear.setAttribute("aria-label", clear.title);
+    const cross = document.createElement("i");
+    cross.className = "iconoir-xmark";
+    cross.setAttribute("aria-hidden", "true");
+    clear.append(cross);
+    clear.onclick = () => {
+      focusRow(index);
+      resetRow(drafts[index], drafts[index].original !== null);
+      loadAssignment();
+    };
+    row.append(number, wrap, clear);
+    assignmentList.append(row);
+    buildSelect(picker);
+    return { number, picker, clear };
+  });
   const laneButtons = Array.from({ length: PARAMETER_LANE_COUNT }, (_, index) => {
     const button = document.createElement("button");
     button.type = "button";
     button.className = "parameter-lane-selector";
+    button.append(laneIcon(index));
     button.onclick = () => {
       selection[view().page] = index;
       render();
@@ -237,7 +288,10 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
       columns.style.setProperty("--parameter-default-fill", fill);
     }
     laneButtons.forEach((button, index) => {
-      const label = laneAt(laneTarget(page, index))?.name || `Lane ${index + 1}`;
+      const assignment = laneAt(laneTarget(page, index));
+      const label = assignment?.name ? `Lane ${index + 1}, ${assignment.name}` :
+        `Lane ${index + 1}${assignment ? "" : ", empty"}`;
+      button.classList.toggle("assigned", !!assignment);
       const pressed = String(index === selected);
       if (button.getAttribute("aria-pressed") !== pressed) button.setAttribute("aria-pressed", pressed);
       if (button.title !== label) {
@@ -281,7 +335,7 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
   }
 
   function editingDevice() {
-    return playback.tracks[editingPage]?.device || { adapter: "midi", slot: 0 };
+    return devices.get(editingPage)?.draft ?? playback.tracks[editingPage]?.device ?? { adapter: "midi", slot: 0 };
   }
 
   function syncDeviceFields() {
@@ -289,24 +343,58 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
     fields.adapter.value = adapter;
     fields.g2Slot.value = String(slot);
     fields.g1Slot.value = String(slot);
+    for (const field of [fields.adapter, fields.g2Slot, fields.g1Slot]) syncSelect(field);
     inspectG2.dataset.slot = String(slot);
-    if (adapter === "live") ableton.restoreTrackChoice();
+    if (adapter === "live") {
+      ableton.restoreTrackChoice();
+      syncSelect(fields.liveTrack);
+    }
   }
 
-  function confirmTrackChange(label, detail, action, field) {
-    trackConfirmation = { action, field };
-    confirmationMessage.textContent = detail;
-    applyConfirmation.textContent = label;
-    updateStatus();
-    cancelConfirmation.focus();
+  function pickerValue(assignment, adapter) {
+    const native = assignment?.native;
+    if (adapter === "midi") return String(assignment?.cc ?? "");
+    if (!native) return "";
+    return adapter === "live" ? `${native.device}/${native.parameter}` :
+      `${native.area}/${native.module}/${native.parameter}`;
   }
 
-  function closeTrackConfirmation() {
-    const field = trackConfirmation?.field;
-    trackConfirmation = null;
-    if (field) syncDeviceFields();
-    updateStatus();
-    return field;
+  function syncRows(busy) {
+    rows.forEach((controls, index) => {
+      const { number, picker, clear } = controls;
+      const row = drafts[index];
+      const device = devices.get(row.page).draft;
+      const name = pickerNames[device.adapter];
+      const canonical = fields[name];
+      const sameDestination = row.page === editingPage || device.adapter === "midi";
+      const value = pickerValue(row.assignment, device.adapter);
+      const version = sameDestination ? `${name}/${catalogVersions.get(name)}` : "";
+      if (controls.version !== version) {
+        controls.version = version;
+        controls.value = null;
+        const options = sameDestination ? Array.from(canonical.children, (option) => option.cloneNode(true)) : [];
+        picker.replaceChildren(...(options.length ? options : [new Option("Select a parameter", "")]));
+      }
+      if (controls.value !== value) {
+        controls.value = value;
+        controls.savedOption?.remove();
+        controls.savedOption = null;
+        if (value && !Array.from(picker.options).some((option) => option.value === value)) {
+          controls.savedOption = new Option(row.assignment.name || "Saved parameter", value);
+          picker.append(controls.savedOption);
+        }
+      }
+      if (picker.value !== value) {
+        picker.value = value;
+        syncSelect(picker);
+      }
+      const active = String(index === activeRow);
+      if (number.getAttribute("aria-pressed") !== active) number.setAttribute("aria-pressed", active);
+      number.disabled = busy;
+      const disabled = busy || (sameDestination && index === activeRow && canonical.disabled);
+      if (picker.disabled !== disabled) picker.disabled = disabled;
+      clear.disabled = busy || !row.assignment;
+    });
   }
 
   function rebuildG2Picker(keepSelection = false) {
@@ -389,19 +477,15 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
       fields.adapter.replaceChildren(...options);
       fields.adapter.value = adapter;
     }
-    const trackBusy = devicePending || !!g2Pending || !!trackConfirmation;
-    g1Track.hidden = !g1Selected;
-    confirmation.hidden = !trackConfirmation;
+    const trackBusy = !!saveQueue;
     fields.adapter.disabled = trackBusy;
-    fields.g2Slot.disabled = fields.adapter.disabled;
-    inspectG2.disabled = trackBusy || !g2Patches.has(slot);
-    clear.disabled = !assigned || trackBusy;
-    fields.lane.disabled = trackBusy;
-    for (const field of form.querySelectorAll("[data-g2-track]")) field.hidden = !native || !g2Authorized;
-    for (const field of form.querySelectorAll("[data-g2-lane]")) field.hidden = !native;
-    for (const field of form.querySelectorAll("[data-g1-lane]")) field.hidden = !g1Selected;
-    for (const field of form.querySelectorAll("[data-live-track-field], [data-live-lane]")) field.hidden = !liveSelected;
-    for (const field of form.querySelectorAll("[data-generic-lane]")) field.hidden = adapter !== "midi";
+    fields.g2Slot.disabled = trackBusy || !!g2Pending;
+    inspectG2.disabled = trackBusy || !!g2Pending || !g2Patches.has(slot);
+    cancel.disabled = trackBusy;
+    form.querySelector("[data-g2-track]").hidden = !native;
+    g1Track.hidden = !g1Selected;
+    form.querySelector("[data-live-track-field]").hidden = !liveSelected;
+    form.querySelector("[data-generic-lane]").hidden = adapter !== "midi";
     const launcherMidi = isLauncherParameterPage(editingPage) && adapter === "midi";
     for (const field of launcherMidiFields) field.hidden = !launcherMidi;
     if (launcherMidi) {
@@ -409,35 +493,19 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
       fields.launcherOutput.disabled = trackBusy;
       fields.launcherChannel.disabled = trackBusy;
     }
-    fields.g2Parameter.disabled = trackBusy || !g2Options.size;
-    if (liveSelected) {
-      const liveStatus = ableton.sync(trackBusy, playback.tracks[editingPage]?.lanes[editingLane]);
-      if (status.textContent !== liveStatus) status.textContent = liveStatus;
-      capture.hidden = true;
-      save.textContent = "Save";
-      save.disabled = fields.liveParameter.disabled || !ableton.selected();
-      return;
-    }
-    if (g1Selected) {
-      const deviceStatus = g1.sync(trackBusy);
-      if (status.textContent !== deviceStatus) status.textContent = deviceStatus;
-      capture.hidden = true;
-      save.textContent = "Save";
-      save.disabled = fields.g1Parameter.disabled || !g1.selected();
-      return;
-    }
-    if (native) {
-      const patch = g2Patches.get(slot);
-      const selected = g2Options.get(fields.g2Parameter.value);
-      const patchStatus = patch ? `Slot ${"ABCD"[slot]} · Variation ${patch.activeVariation + 1}` : "Waiting for the selected slot…";
-      status.textContent = g2Pending ? "Reading the Nord G2 over USB…" : !g2Authorized ? "Connect Nord G2 in Settings → Adapters." :
-        selected ? `${patchStatus} · Default ${selected.value}` : patchStatus;
-      capture.hidden = true;
-      save.textContent = "Save";
-      save.disabled = fields.g2Parameter.disabled || !selected;
-      return;
-    }
+    fields.g2Parameter.disabled = !g2Authorized || !!g2Pending || !g2Options.size;
     save.disabled = trackBusy;
+    let statusText = "";
+    if (liveSelected) {
+      const current = laneAt(drafts[activeRow]);
+      statusText = ableton.sync(trackBusy, current?.id === assigned?.id ? current : assigned);
+    }
+    if (g1Selected) statusText = g1.sync(trackBusy);
+    syncRows(trackBusy);
+    if (native && g2Pending) statusText = "Reading the Nord G2 over USB…";
+    if (native && !g2Authorized) statusText = "Connect Nord G2 in Settings → Adapters.";
+    if (status.textContent !== statusText) status.textContent = statusText;
+    if (adapter !== "midi") return;
     if (learning && view().running) {
       learning = false;
       syncInputListening();
@@ -447,10 +515,8 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
     const observedValue = observed?.value;
     const baseline = assigned?.baseline;
     const baselineText = baseline ? `${baseline.value} (${baseline.source}${current.valid ? "" : ", confirm before playback"})` : "Unknown";
-    const statusText = `${feedback ? `Observed ${observedValue ?? "unknown"} · ` : ""}Last sent ${current.lastSent ?? "—"} · Default ${baselineText}`;
-    const saveText = !view().running && fields.baseline.value !== "" ? "Save & Send" : "Save";
-    if (save.textContent !== saveText) save.textContent = saveText;
-    if (status.textContent !== statusText) status.textContent = statusText;
+    const midiText = `${feedback ? `Observed ${observedValue ?? "unknown"} · ` : ""}Last sent ${current.lastSent ?? "—"} · Default ${baselineText}`;
+    if (midiStatus.textContent !== midiText) midiStatus.textContent = midiText;
     capture.hidden = !feedback;
     capture.disabled = current.automating || !observed;
     refresh.disabled = !baseline;
@@ -475,28 +541,47 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
     }
   }
 
+  function rememberMidiOptions() {
+    const row = drafts[activeRow];
+    if (!row || editingDevice().adapter !== "midi") return;
+    if (isLauncherParameterPage(editingPage)) {
+      row.route = { outId: fields.launcherOutput.value, channel: Number(fields.launcherChannel.value) };
+    }
+    if (!row.assignment) return;
+    const value = fields.baseline.valueAsNumber;
+    const existing = row.assignment.baseline;
+    row.assignment = {
+      ...row.assignment,
+      name: fields.parameterName.value,
+      ...feedback,
+      inputId: feedback?.inputId || "",
+      baseline: Number.isFinite(value) ? (existing?.value === value && !captured ? existing :
+        { value, source: captured ? "observed" : "manual", at: Date.now() }) : null
+    };
+  }
+
   function loadAssignment() {
-    assigned = playback.tracks[editingPage]?.lanes[editingLane] || null;
+    const row = drafts[activeRow];
+    ({ page: editingPage, lane: editingLane } = row);
+    assigned = row.assignment;
     const { adapter, liveTrack } = editingDevice();
-    editingRoute = adapter === "midi" ? { ...view().route(editingPage) } : null;
-    const launcher = isLauncherParameterPage(editingPage);
-    const legend = launcher ? "Launcher lane destination" : "Track";
-    if (destinationLegend.textContent !== legend) destinationLegend.textContent = legend;
-    fields.lane.value = String(launcher ? editingPage - LAUNCHER_PARAMETER_PAGE : editingLane);
-    syncSelect(fields.lane);
-    if (launcher && adapter === "midi") {
-      syncLauncherOutputs(editingRoute.outId);
-      fields.launcherChannel.value = String(editingRoute.channel || 1);
+    if (isLauncherParameterPage(editingPage) && adapter === "midi") {
+      syncLauncherOutputs(row.route.outId);
+      fields.launcherChannel.value = String(row.route.channel);
       syncSelect(fields.launcherChannel);
     }
-    syncDeviceFields();
     if (adapter === "live") ableton.show(liveTrack, assigned);
     else ableton.hide();
-    rebuildG2Picker();
-    g1.select(adapter === "g1" ? assigned : null);
+    syncDeviceFields();
+    if (adapter === "g2") {
+      rebuildG2Picker();
+      if (g2Authorized && !g2Patches.has(editingDevice().slot)) readG2(false);
+    }
+    if (adapter === "g1") {
+      g1.select(assigned);
+    }
     fields.parameterName.value = assigned?.name || "";
     fields.controller.value = assigned?.cc ?? "";
-    draftCC = selectedCC();
     feedback = assigned?.inputId ? {
       inputId: assigned.inputId, inputChannel: assigned.inputChannel,
       inputCC: assigned.inputCC, echo: assigned.echo
@@ -505,63 +590,122 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
     learning = false;
     captured = null;
     observed = playback.status(editingPage, editingLane).observed;
-    message.textContent = "";
+    syncInputListening();
     updateStatus();
   }
 
-  function open(page = view().page, lane = selection[page]) {
-    const target = laneTarget(page, lane);
-    editingPage = target.page;
-    editingLane = target.lane;
+  function resetRow(row, dirty = false) {
+    row.assignment = null;
+    row.dirty = dirty;
+  }
+
+  function focusRow(index) {
+    if (index === activeRow || saveQueue) return;
+    rememberMidiOptions();
+    const previousPage = editingPage;
+    activeRow = index;
     loadAssignment();
-    const { adapter } = editingDevice();
+    if (previousPage !== editingPage && editingDevice().adapter === "g1") void g1.read();
+  }
+
+  function open(page = view().page, lane = selection[page]) {
+    if (saveQueue) return;
+    const setupPage = isLauncherParameterPage(page) ? 0 : page;
+    activeRow = isLauncherParameterPage(page) ? page - LAUNCHER_PARAMETER_PAGE : lane;
+    devices = new Map();
+    drafts = rows.map((_, index) => {
+      const target = laneTarget(setupPage, index);
+      const original = laneAt(target) || null;
+      const device = playback.tracks[target.page]?.device || { adapter: "midi", slot: 0 };
+      devices.set(target.page, { original: device, draft: device });
+      return { ...target, original, assignment: original, dirty: false,
+        route: { outId: "", channel: 1, ...view().route(target.page) } };
+    });
+    message.textContent = "";
+    form.querySelector("[data-generic-lane]").open = false;
+    loadAssignment();
     if (!dialog.open) dialog.showModal();
-    syncInputListening();
+    if (editingDevice().adapter === "g1") void g1.read();
     updateStatus();
-    if (adapter === "g1") void g1.read();
-    if (adapter === "g2" && g2Authorized && !g2Patches.has(editingDevice().slot)) readG2(false);
   }
   document.getElementById("parameter-configure").onclick = () => open();
-  fields.lane.onchange = () => {
-    open(isLauncherParameterPage(editingPage) ? 0 : editingPage, Number(fields.lane.value));
-  };
-  fields.launcherOutput.onchange = fields.launcherChannel.onchange = () => {
-    fields.baseline.value = "";
-    feedback = null;
-    learning = false;
-    observed = null;
-    captured = null;
-    syncInputListening();
-    updateStatus();
-  };
+
+  function chooseParameter(index, value) {
+    focusRow(index);
+    rememberMidiOptions();
+    const row = drafts[index];
+    const { adapter, slot } = editingDevice();
+    if (!value) {
+      resetRow(row, !!row.original);
+      loadAssignment();
+      return;
+    }
+    const picker = fields[pickerNames[adapter]];
+    picker.value = value;
+    if (!picker.value) return;
+    const id = (adapter !== "live" && row.assignment?.id) || Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-");
+    let assignment;
+    if (adapter === "midi") {
+      const cc = selectedCC();
+      if (!isLockCC(cc)) return;
+      const same = row.assignment?.cc === cc;
+      assignment = same ? row.assignment : { id, cc, name: "", baseline: null };
+      if (!same) {
+        feedback = null;
+        captured = null;
+      }
+    } else if (adapter === "live") {
+      const choice = ableton.selected();
+      if (choice) assignment = { id, name: choice.name, native: choice.native };
+    } else if (adapter === "g1") {
+      const choice = g1.selected();
+      if (choice) assignment = { id, slot, name: choice.name, native: choice.native, baseline: { value: choice.value, at: Date.now() } };
+    } else {
+      const choice = g2Options.get(value);
+      if (choice) {
+        const { patch, area, module, parameter } = choice;
+        assignment = { id, name: parameter.name, native: {
+          area: area.id, module: module.id, parameter: parameter.index, topology: patch.topology,
+          type: module.type ?? 0, min: parameter.min, max: parameter.max
+        } };
+      }
+    }
+    if (!assignment) return;
+    row.assignment = assignment;
+    row.dirty = true;
+    loadAssignment();
+  }
+
   function changeDevice(adapter, slot, liveTrack = null) {
-    const current = editingDevice();
+    const device = devices.get(editingPage);
+    const current = device.draft;
     if (current.adapter === adapter && current.slot === slot &&
         current.liveTrack?.index === liveTrack?.index && current.liveTrack?.name === liveTrack?.name) return;
-    const sendChange = () => {
-      devicePending = !!send({ type: "set_parameter_device", page: editingPage, adapter, slot, liveTrack });
-      if (!devicePending) syncDeviceFields();
-      message.textContent = devicePending ? "Updating the destination…" : "The sequencer is disconnected. Try again after it reconnects.";
-      updateStatus();
-    };
-    if (playback.tracks[editingPage]?.lanes.some(Boolean)) {
-      const switchingAdapter = adapter !== current.adapter;
-      confirmTrackChange(switchingAdapter ? "Switch adapter" : adapter === "live" ? "Change Live track" : "Change slot",
-        isLauncherParameterPage(editingPage) ? "This clears this lane’s assignment and keeps its step locks." :
-          "This clears the track’s lane assignments and keeps its step locks.", sendChange,
-        switchingAdapter ? fields.adapter : adapter === "live" ? fields.liveTrack : adapter === "g1" ? fields.g1Slot : fields.g2Slot);
-    } else {
-      sendChange();
+    const original = device.original;
+    const restoring = original.adapter === adapter && original.slot === slot &&
+      original.liveTrack?.index === liveTrack?.index && original.liveTrack?.name === liveTrack?.name;
+    device.draft = restoring ? original : { adapter, slot, liveTrack };
+    for (const row of drafts) {
+      if (row.page !== editingPage) continue;
+      resetRow(row);
+      if (restoring) row.assignment = row.original;
     }
+    loadAssignment();
+    if (adapter === "g1") void g1.read();
   }
-  fields.adapter.onchange = () => {
-    const adapter = fields.adapter.value;
-    if (adapter === editingDevice().adapter) return;
-    changeDevice(adapter, adapter === "g1" || adapter === "g2" ? editingDevice().slot : 0);
-  };
+
+  fields.adapter.onchange = () => changeDevice(fields.adapter.value, 0);
   fields.g2Slot.onchange = () => changeDevice("g2", Number(fields.g2Slot.value));
   fields.g1Slot.onchange = () => changeDevice("g1", Number(fields.g1Slot.value));
   fields.liveTrack.onchange = () => changeDevice("live", 0, ableton.trackChoice());
+  fields.launcherOutput.onchange = fields.launcherChannel.onchange = () => {
+    fields.baseline.value = "";
+    feedback = null;
+    captured = null;
+    rememberMidiOptions();
+    drafts[activeRow].dirty = !!drafts[activeRow].assignment;
+    updateStatus();
+  };
   connectG2.onclick = () => readG2(true);
   disconnectG2.onclick = () => {
     if (send({ type: "g2_disconnect" })) {
@@ -569,24 +713,16 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
       updateStatus();
     }
   };
-  cancelConfirmation.onclick = () => {
-    const field = closeTrackConfirmation();
-    (field?.__customSelect?.trigger || field)?.focus();
+  dialog.oncancel = (event) => {
+    if (saveQueue) event.preventDefault();
   };
-  applyConfirmation.onclick = () => {
-    const action = trackConfirmation?.action;
-    trackConfirmation = null;
-    action?.();
-    updateStatus();
-  };
-  fields.g2Parameter.onchange = updateStatus;
   dialog.onclose = () => {
+    if (dialog.open) return;
     ableton.hide();
-    closeTrackConfirmation();
     learning = false;
     listen();
   };
-  for (const close of dialog.querySelectorAll("[data-close]")) close.onclick = () => dialog.close();
+  cancel.onclick = () => dialog.close();
   learn.onclick = () => {
     if (!playback.owner) {
       message.textContent = "Use MIDI Learn in the window that owns parameter output.";
@@ -607,6 +743,7 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
   };
   capture.onclick = () => {
     if (!observed || playback.status(editingPage, editingLane).automating) return;
+    drafts[activeRow].dirty = !!assigned;
     fields.baseline.value = observed.value;
     captured = observed;
     message.textContent = "Save to accept the observed value as the default.";
@@ -614,100 +751,116 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
   };
   refresh.onclick = () => {
     if (!assigned?.baseline) return;
+    drafts[activeRow].dirty = true;
     fields.baseline.value = assigned.baseline.value;
     message.textContent = "Check the device value, then save to confirm the default.";
     updateStatus();
   };
-  clear.onclick = () => {
-    if (send({ type: "set_parameter_assignment", page: editingPage, lane: editingLane, assignment: null })) {
-      message.textContent = "Saving…";
+  for (const field of [fields.baseline, fields.parameterName]) {
+    field.oninput = () => {
+      if (field === fields.baseline) captured = null;
+      drafts[activeRow].dirty = !!drafts[activeRow].assignment;
+    };
+  }
+
+  function assignmentMessage(row) {
+    const { page, lane, assignment } = row;
+    const { adapter } = devices.get(page).draft;
+    const data = { type: "set_parameter_assignment", page, lane, assignment };
+    if (!assignment) return data;
+    if (adapter === "g2") {
+      const { id, name, native } = assignment;
+      return { type: "g2_bind_lane", page, lane, id, name, topology: native.topology, native };
     }
-  };
-  fields.controller.onchange = () => {
-    if (feedback && selectedCC() !== draftCC) {
-      feedback = null;
-      syncInputListening();
+    if (adapter !== "midi") return data;
+    const launcherRoute = isLauncherParameterPage(page) ? row.route : undefined;
+    const route = launcherRoute ?? view().route(page);
+    if (launcherRoute && !launcherRoute.outId) {
+      throw new Error(`Select a MIDI output for lane ${page - LAUNCHER_PARAMETER_PAGE + 1}.`);
     }
-    observed = null;
-    captured = null;
-    fields.baseline.value = "";
+    const { cc, baseline } = assignment;
+    const specialConfirmed = SPECIAL_CONTROLLERS.has(cc) &&
+      ((row.original?.cc === cc && row.original.specialConfirmed) ||
+        window.confirm(`CC ${cc} has a special MIDI function. Use it for parameter locks?`));
+    if (SPECIAL_CONTROLLERS.has(cc) && !specialConfirmed) return null;
+    if (baseline && (route?.outId !== row.route.outId || route?.channel !== row.route.channel ||
+        midi()?.outputs.get(route.outId)?.state !== "connected")) {
+      throw new Error("Check the MIDI output and channel before confirming the default.");
+    }
+    return { ...data, assignment: { ...assignment, specialConfirmed }, launcherRoute,
+      confirmBaseline: !!baseline, expectedRoute: baseline ? route : undefined };
+  }
+
+  function validateDraftDestinations() {
+    const destinations = new Map();
+    for (const [index, row] of drafts.entries()) {
+      if (!row.assignment) continue;
+      const { adapter, slot, liveTrack } = devices.get(row.page).draft;
+      const route = isLauncherParameterPage(row.page) ? row.route : view().route(row.page);
+      if (adapter === "midi" && !route?.outId && isLauncherParameterPage(row.page)) continue;
+      const address = parameterAddressKey({ ...row.assignment, ...route, adapter, slot, liveTrack });
+      if (destinations.has(address)) {
+        throw new Error(`Lanes ${destinations.get(address)} and ${index + 1} use the same destination.`);
+      }
+      destinations.set(address, index + 1);
+    }
+  }
+
+  function sendNext() {
+    const next = saveQueue[0];
+    if (!next) {
+      saveQueue = null;
+      dialog.close();
+      return;
+    }
+    if (!send(next)) failSave("The sequencer disconnected. Reconnect and save the remaining changes.");
+  }
+
+  function finishChange() {
+    if (!saveQueue) return;
+    const completed = saveQueue.shift();
+    if (completed.type === "set_parameter_device") {
+      devices.get(completed.page).original = devices.get(completed.page).draft;
+      for (const row of drafts) {
+        if (row.page === completed.page) row.original = null;
+      }
+    } else {
+      const row = drafts.find(({ page, lane }) => page === completed.page && lane === completed.lane);
+      row.original = laneAt(row) || null;
+      row.dirty = false;
+    }
+    sendNext();
+  }
+
+  function failSave(error) {
+    saveQueue = null;
+    message.textContent = error;
     updateStatus();
-  };
-  fields.baseline.oninput = () => {
-    captured = null;
-    updateStatus();
-  };
+  }
+
   form.onsubmit = (event) => {
     event.preventDefault();
-    if (save.disabled) return;
-    const id = (editingDevice().adapter !== "live" && assigned?.id) || Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-");
-    if (editingDevice().adapter === "live") {
-      const selected = ableton.selected();
-      if (selected && send({ type: "set_parameter_assignment", page: editingPage, lane: editingLane,
-        assignment: { id, name: fields.parameterName.value || selected.name, native: selected.native }
-      })) message.textContent = "Saving…";
+    if (saveQueue) return;
+    rememberMidiOptions();
+    const deviceChanges = [...devices].filter(([, device]) => device.draft !== device.original)
+      .map(([page, { draft }]) => ({ type: "set_parameter_device", page, ...draft }));
+    let laneChanges;
+    try {
+      validateDraftDestinations();
+      laneChanges = drafts.filter((row) => row.dirty).map(assignmentMessage);
+    } catch (error) {
+      failSave(error.message);
       return;
     }
-    if (editingDevice().adapter === "g2") {
-      const selected = g2Options.get(fields.g2Parameter.value);
-      if (!selected || save.disabled) return;
-      const { patch, area, module, parameter } = selected;
-      if (send({ type: "g2_bind_lane", page: editingPage, lane: editingLane, id,
-        name: fields.parameterName.value, topology: patch.topology,
-        native: { area: area.id, module: module.id, parameter: parameter.index,
-          type: module.type ?? 0, min: parameter.min, max: parameter.max }
-      })) message.textContent = "Saving…";
-      return;
-    }
-    if (editingDevice().adapter === "g1") {
-      const selected = g1.selected();
-      if (!selected) return;
-      const { native, name, value } = selected;
-      if (send({ type: "set_parameter_assignment", page: editingPage, lane: editingLane,
-        assignment: { id, name: fields.parameterName.value || name, native, baseline: { value, at: Date.now() } }
-      })) message.textContent = "Saving…";
-      return;
-    }
-    const cc = selectedCC();
-    if (!isLockCC(cc)) {
-      message.textContent = "Select a MIDI CC.";
-      return;
-    }
-    const launcherRoute = isLauncherParameterPage(editingPage)
-      ? { outId: fields.launcherOutput.value, channel: Number(fields.launcherChannel.value) } : undefined;
-    const { outId, channel } = launcherRoute ?? view().route(editingPage) ?? {};
-    if (launcherRoute && !outId) {
-      message.textContent = "Select a MIDI output for this launcher lane.";
-      return;
-    }
-    const same = assigned?.cc === cc && assigned.outId === outId && assigned.channel === channel;
-    const specialConfirmed = SPECIAL_CONTROLLERS.has(cc) ?
-      !!(same && assigned.specialConfirmed) || window.confirm(`CC ${cc} has a special MIDI function. Use it for parameter locks?`) : false;
-    if (SPECIAL_CONTROLLERS.has(cc) && !specialConfirmed) return;
-    const value = fields.baseline.valueAsNumber;
-    const currentBaseline = same ? assigned.baseline : null;
-    const baseline = Number.isFinite(value) ? (currentBaseline?.value === value && !captured ? currentBaseline :
-      { value, source: captured ? "observed" : "manual", at: Date.now() }) : null;
-    const confirmBaseline = !!baseline;
-    if (confirmBaseline && !launcherRoute && (outId !== editingRoute.outId || channel !== editingRoute.channel)) {
-      message.textContent = "The track’s MIDI output changed. Reopen the editor to check its default.";
-      return;
-    }
-    if (confirmBaseline && midi()?.outputs.get(outId)?.state !== "connected") {
-      message.textContent = launcherRoute ? "Select a connected MIDI output to confirm the default." :
-        "Set a connected MIDI output on the track to confirm its default.";
-      return;
-    }
-    const assignment = {
-      cc, id, name: fields.parameterName.value, specialConfirmed, baseline,
-      ...feedback
-    };
+    if (laneChanges.includes(null)) return;
+    const clears = laneChanges.filter((change) => change.assignment === null);
+    const assignments = laneChanges.filter((change) => change.assignment !== null);
+    saveQueue = [...deviceChanges, ...clears, ...assignments];
     learning = false;
     syncInputListening();
-    if (send({
-      type: "set_parameter_assignment", page: editingPage, lane: editingLane, assignment,
-      launcherRoute, confirmBaseline, expectedRoute: confirmBaseline ? { outId, channel } : undefined
-    })) message.textContent = "Saving…";
+    message.textContent = saveQueue.length ? "Saving…" : "";
+    updateStatus();
+    sendNext();
   };
 
   return {
@@ -716,15 +869,9 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
     refreshG1: g1.read,
     resolveG1: g1.resolve,
     writeG1: g1.write,
-    deviceSaved() {
-      devicePending = false;
-      if (dialog.open) {
-        loadAssignment();
-        syncInputListening();
-        const { adapter, slot } = editingDevice();
-        if (adapter === "g2" && g2Authorized) readG2(false);
-        if (adapter === "g1") void g1.read();
-      }
+    deviceSaved: finishChange,
+    disconnected() {
+      if (saveQueue) failSave("The sequencer disconnected. Reconnect and verify the saved lanes.");
     },
     g2Patch(reply) {
       if (g2Pending?.requestId !== reply.requestId) return;
@@ -742,6 +889,10 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
         if (dialog.open) message.textContent = reply.error || "Could not read the selected Nord G2 slot.";
       }
       updateStatus();
+      const { adapter, slot: activeSlot } = editingDevice();
+      if (dialog.open && g2Authorized && adapter === "g2" && activeSlot !== slot && !g2Patches.has(activeSlot)) {
+        readG2(false);
+      }
     },
     g2SlotUpdate({ slot, patch }) {
       g2Authorized = true;
@@ -753,9 +904,6 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
       }
     },
     g2Disconnected() {
-      devicePending = false;
-      closeTrackConfirmation();
-      syncDeviceFields();
       finishG2Request();
       g2Authorized = false;
       g2Disconnecting = false;
@@ -771,19 +919,11 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
       updateStatus();
     },
     saved() {
-      if (dialog.open && message.textContent === "Saving…") {
-        loadAssignment();
-        dialog.close();
-      }
+      finishChange();
       render();
     },
     error(error) {
-      if (devicePending) {
-        devicePending = false;
-        syncDeviceFields();
-        updateStatus();
-      }
-      if (dialog.open) message.textContent = error;
+      if (dialog.open) failSave(error);
       else report(error);
     },
     receive(observation) {
@@ -799,10 +939,9 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
         return;
       }
       if (learning && !view().running) {
+        chooseParameter(activeRow, String(observation.cc));
         learning = false;
-        if (selectedCC() !== observation.cc || captured) fields.baseline.value = "";
         fields.controller.value = observation.cc;
-        draftCC = observation.cc;
         feedback = { inputId: observation.inputId, inputChannel: observation.channel, inputCC: observation.cc, echo: true };
         captured = null;
         syncInputListening();

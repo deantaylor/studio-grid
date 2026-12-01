@@ -1,20 +1,20 @@
 # Parameter locks
 
-Expand the strip with the chevron below the grid. The four circles select the lane you see. All assigned lanes on the playing track run together, including on steps without notes. Open **…**, choose the adapter under **Track**, then select a lane and its **MIDI CC** under **Lane**. All four Generic MIDI lanes share the track’s existing MIDI output and channel. After changing either setting on the track, confirm the lane defaults for the new destination.
+Expand the strip with the chevron below the grid. The four numbered squares select the lane you see. Assigned lanes are bright, the visible lane is highlighted, and empty lanes are dim. All assigned lanes run together. Open **…**, choose an adapter, and use the dropdown on each numbered row to assign a parameter. Use **×** to clear a row and **Save** to apply your edits. All four Generic MIDI lanes share the track’s existing MIDI output and channel. After changing either setting on the track, confirm the lane defaults for the new destination.
 
 Hold Cmd (Ctrl off macOS) and drag vertically on a column to set an absolute value. Cmd-click removes the lock. Right-click a column and choose **Slide** to glide from that lock to the next lock in the lane, including across a pattern loop. Locks use the track’s color, and light grey shows the saved default on unlocked steps. A slow fade marks the lock where a slide starts. The full light column is the playhead. A mark in the track’s color at the bottom indicates an explicit zero.
 
 ## Pattern Launcher
 
-Expand the same strip in the Pattern Launcher to edit four global lanes. Under **Launcher lane destination**, choose an adapter for each lane. Generic MIDI lanes have their own **MIDI out** and **Channel**. Nord and Ableton Live lanes use their usual parameter pickers.
+Expand the same strip in the Pattern Launcher to edit four global lanes. Select a lane number, then choose its adapter and destination above the rows. Generic MIDI lanes have their own **MIDI out** and **Channel**. Nord and Ableton Live lanes use their usual parameter pickers.
 
 All four lanes run together on a 16-step loop on the main transport. The loop continues when you switch views or launch a track pattern. An empty launcher step holds the last value. Stop restores the defaults of the parameters the sequencer changed. Lane destinations and locks are saved with the set.
 
 ## Defaults and MIDI Learn
 
-With playback stopped, click **MIDI Learn** and move a control that sends MIDI CC. Studio Grid records the first CC it hears along with its input port and channel. **Capture observed value** becomes available after learning. It copies that value into the default field for you to review.
+Select the lane number and expand **MIDI options**. With playback stopped, click **MIDI Learn** and move a control that sends MIDI CC. Studio Grid records the first CC it hears along with its input port and channel. **Capture observed value** becomes available after learning. It copies that value into the default field for you to review.
 
-For an Ableton control or another destination that sends no feedback, select its **MIDI CC** and enter its **Default**. During playback, click **Save**. The next unlocked note uses the new default, and active locks and slides continue. While stopped, **Save & Send** sends the value immediately through the track’s output and reports whether Web MIDI accepted the CC. With MIDI logging enabled, the console lists the output port, channel, CC, and value for each accepted CC send.
+For an Ableton control or another destination that sends no feedback, select its **MIDI CC** and enter its **Default**. During playback, click **Save**. The next unlocked note uses the new default, and active locks and slides continue. While stopped, **Save** sends the value immediately through the track’s output and reports whether Web MIDI accepted the CC. With MIDI logging enabled, the console lists the output port, channel, CC, and value for each accepted CC send.
 
 Incoming CC changes leave the default intact. A saved default needs confirmation in a new session. **Refresh default** fills the saved value for explicit confirmation against the device. Generic MIDI CC offers no standard query for an instrument’s current value.
 
@@ -22,9 +22,9 @@ On an unlocked note trigger, the lane restores its default if the value has chan
 
 ## Nord Modular G2
 
-Connect the G2’s editor USB port to the Mac. From a source checkout, run `npm run g2:build` with the Xcode command-line tools installed, then launch Studio Grid locally. Open **Settings → Adapters** and click **Connect G2** to grant Studio Grid access to the editor port. Open the parameter editor, choose **Nord G2** under **Track**, and select slot **A–D**. The four lanes share that slot for parameter playback. Notes continue to use the track’s MIDI output and channel.
+Connect the G2’s editor USB port to the Mac. From a source checkout, run `npm run g2:build` with the Xcode command-line tools installed, then launch Studio Grid locally. Open **Settings → Adapters** and click **Connect G2** to grant Studio Grid access to the editor port. Open the parameter editor, choose **Nord G2**, and select slot **A–D**. The four lanes share that slot for parameter playback. Notes continue to use the track’s MIDI output and channel.
 
-Select a lane and choose a **Parameter** by area and module in the dropdown. It lists Voice modules, FX modules, and Patch settings. USB playback can address parameters without assigned MIDI CCs. Module labels come from the patch where available. The picker disables parameters whose native ranges or active variation values are unavailable. Enter a lane name and click **Save**. **Clear assignment** frees the lane. Changing the track’s adapter or slot also clears its assignments after confirmation. Stored step locks stay in their lanes.
+Select a lane and choose a **Parameter** by area and module in the dropdown. It lists Voice modules, FX modules, and Patch settings. USB playback can address parameters without assigned MIDI CCs. Module labels come from the patch where available. The picker disables parameters whose native ranges or active variation values are unavailable. Click **Save** to apply your edits. Changing the adapter or slot clears the draft assignments for that destination. **Cancel** discards the draft. Stored step locks stay in their lanes.
 
 Studio Grid reads the selected slot automatically and keeps checking its active variation. You can connect, switch adapters or slots, and assign or clear lanes while the clock runs. Edits made on the G2 or through its editor update the lane’s default when Studio Grid can read them over USB. Locks and slides use the parameter’s native range and leave the default intact. Stop, clearing a lane, or switching its destination restores the latest default if the patch is still the same. Reassign a lane if the patch layout changed. The USB bridge can coalesce queued updates if it falls behind.
 
@@ -38,7 +38,7 @@ Use **Inspect patch** to view values across variations in the track’s slot. Se
 
 ## Nord Modular G1
 
-In **Settings → Adapters**, select both directions of the G1’s dedicated PC MIDI connection and click **Connect G1**. Grant MIDI SysEx access if prompted. Open the parameter editor, choose **Nord G1** under **Track**, and select the slot. Studio Grid reads the slot automatically. Under **Lane**, choose a parameter from the Poly Voice and Common Voice groups, name the lane, and save it. Edits received from the G1 update the lane’s default. Studio Grid also checks for changes that the device does not broadcast. With **G1-Emu PC Port**, these checks run during playback too. On physical G1 ports, automatic checks run while stopped. **Read current values** rereads the slot while stopped.
+In **Settings → Adapters**, select both directions of the G1’s dedicated PC MIDI connection and click **Connect G1**. Grant MIDI SysEx access if prompted. Open the parameter editor, choose **Nord G1**, and select the slot. Studio Grid reads the slot automatically. Use the lane dropdowns to choose parameters from the Poly Voice and Common Voice groups. Edits received from the G1 update the lane’s default. Studio Grid also checks for changes that the device does not broadcast. With **G1-Emu PC Port**, these checks run during playback too. On physical G1 ports, automatic checks run while stopped. The refresh icon rereads the slot while stopped.
 
 All four lanes can send parameter locks through the PC MIDI output. Notes use the track’s MIDI output and channel. Stop playback to restore modified parameters, or clear a lane to restore its default and remove the assignment. Studio Grid suspends writes when the patch context changes and reads the new patch before resuming eligible lanes.
 
@@ -53,7 +53,7 @@ Studio Grid prompts when a set has lanes assigned to a disconnected Nord. **Reco
 
 The experimental Max for Live device was withdrawn after a startup crash. [Bridge status](../../bridges/max-for-live/README.md)
 
-Enable the AbletonOSC control surface once in Live. Studio Grid detects it automatically on localhost and shows its status in **Settings → Adapters**. In the parameter setup modal, choose **Ableton Live**, select the **Live track** under **Track**, then select a device parameter for each lane. The browser supports top-level devices and saves the selections with the set.
+Enable the AbletonOSC control surface once in Live. Studio Grid detects it automatically on localhost and shows its status in **Settings → Adapters**. In the parameter setup modal, choose **Ableton Live**, select the **Live track**, then select a device parameter for each lane. The browser supports top-level devices and saves the selections with the set.
 
 The lane displays the native default and range. Lock values from 0 to 127 span that range. Studio Grid sends locks and slides through OSC and restores the current default on the next unlocked note or when you stop. Edits received from Live update the default. Live’s automation and parameter permissions can affect whether writes take effect.
 

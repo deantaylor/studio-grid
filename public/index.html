@@ -10,7 +10,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&display=swap" rel="stylesheet">
   <!-- Icon set -->
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/iconoir-icons/iconoir@main/css/iconoir.css" />
+  <link rel="stylesheet" href="./iconoir.css" />
   <link rel="stylesheet" href="./style.css" />
 </head>
 
@@ -223,7 +223,7 @@
               <div id="parameter-strip-clip">
                 <div id="parameter-strip-body">
                   <div id="parameter-lanes" aria-label="Visible parameter lane">
-                    <button id="parameter-configure" type="button" aria-label="Configure parameter lanes" title="Configure parameter lanes">…</button>
+                    <button id="parameter-configure" type="button" aria-label="Configure parameter lanes" title="Configure parameter lanes"><i class="iconoir-more-horiz" aria-hidden="true"></i></button>
                   </div>
                   <div id="parameter-steps" aria-label="Parameter steps"></div>
                 </div>
@@ -731,87 +731,76 @@
   <dialog id="parameter-settings" class="modal" aria-labelledby="parameter-settings-title">
     <form class="modal-body">
       <header class="modal-head">
-        <h4 id="parameter-settings-title">Parameter lanes</h4>
-        <button type="button" data-close aria-label="Close">×</button>
+        <h4 id="parameter-settings-title">Parameters</h4>
       </header>
-      <fieldset class="parameter-settings-section">
-        <legend class="label" data-parameter-destination>Track</legend>
-        <div class="modal-grid">
-          <label><span class="label-text">Adapter</span>
-            <div class="select-wrap">
-              <select name="adapter"><option value="midi">Generic MIDI</option><option value="g2">Nord G2</option><option value="g1">Nord G1</option></select>
-            </div>
-          </label>
-          <label data-g2-track hidden><span class="label-text">Slot</span>
-            <div class="select-wrap">
-              <select name="g2Slot"><option value="0">A</option><option value="1">B</option><option value="2">C</option><option value="3">D</option></select>
-            </div>
-          </label>
-          <label data-g1-track hidden><span class="label-text">Slot</span>
-            <div class="select-wrap">
-              <select name="g1Slot"><option value="0">A</option><option value="1">B</option><option value="2">C</option><option value="3">D</option></select>
-            </div>
-          </label>
-          <label data-live-track-field hidden><span class="label-text">Live track</span>
-            <div class="select-wrap"><select name="liveTrack"></select></div>
-          </label>
-          <label data-launcher-midi hidden><span class="label-text">MIDI out</span>
-            <div class="select-wrap"><select name="launcherOutput"></select></div>
-          </label>
-          <label data-launcher-midi hidden><span class="label-text">Channel</span>
-            <div class="select-wrap"><select name="launcherChannel"></select></div>
-          </label>
-        </div>
-        <div class="parameter-settings-tools">
-          <button type="button" class="btn" id="g2-open-browser" data-g2-track hidden>Inspect patch</button>
-          <button type="button" class="btn" data-live-refresh data-live-track-field hidden>Refresh Live tracks</button>
-        </div>
-        <div class="parameter-track-confirmation" data-track-confirmation hidden>
-          <p data-confirmation-message role="status"></p>
-          <div class="modal-actions">
-            <button type="button" class="btn ghost" data-confirmation-cancel>Cancel</button>
-            <button type="button" class="btn primary" data-confirmation-apply></button>
+      <label class="parameter-field">
+        <span class="label-text">Adapter</span>
+        <div class="select-wrap"><select name="adapter"></select></div>
+      </label>
+      <div class="parameter-destination" data-g2-track hidden>
+        <label class="parameter-field">
+          <span class="label-text">Slot</span>
+          <div class="select-wrap">
+            <select name="g2Slot"><option value="0">A</option><option value="1">B</option><option value="2">C</option><option value="3">D</option></select>
           </div>
-        </div>
-      </fieldset>
-      <fieldset class="parameter-settings-section">
-        <legend class="label">Lane</legend>
+        </label>
+        <button type="button" class="icon-btn" id="g2-open-browser" title="Inspect patch" aria-label="Inspect patch">
+          <i class="iconoir-search" aria-hidden="true"></i>
+        </button>
+      </div>
+      <div class="parameter-destination" data-g1-track hidden>
+        <label class="parameter-field">
+          <span class="label-text">Slot</span>
+          <div class="select-wrap">
+            <select name="g1Slot"><option value="0">A</option><option value="1">B</option><option value="2">C</option><option value="3">D</option></select>
+          </div>
+        </label>
+        <button type="button" class="icon-btn" data-g1-refresh title="Refresh Nord G1 slot" aria-label="Refresh Nord G1 slot">
+          <i class="iconoir-refresh" aria-hidden="true"></i>
+        </button>
+      </div>
+      <div class="parameter-destination" data-live-track-field hidden>
+        <label class="parameter-field">
+          <span class="label-text">Live track</span>
+          <div class="select-wrap"><select name="liveTrack"></select></div>
+        </label>
+        <button type="button" class="icon-btn" data-live-refresh title="Refresh Live tracks" aria-label="Refresh Live tracks">
+          <i class="iconoir-refresh" aria-hidden="true"></i>
+        </button>
+      </div>
+      <div class="parameter-destination" data-launcher-midi hidden>
+        <label class="parameter-field">
+          <span class="label-text">MIDI out</span>
+          <div class="select-wrap"><select name="launcherOutput"></select></div>
+        </label>
+        <label class="parameter-field">
+          <span class="label-text">Channel</span>
+          <div class="select-wrap"><select name="launcherChannel"></select></div>
+        </label>
+      </div>
+      <div class="parameter-assignment-list" aria-label="Parameter lanes"></div>
+      <div hidden>
+        <select name="g2Parameter"></select>
+        <select name="g1Parameter"></select>
+        <select name="liveParameter"></select>
+        <select name="controller"></select>
+      </div>
+      <details class="parameter-midi-options" data-generic-lane>
+        <summary>MIDI options</summary>
         <div class="modal-grid">
-          <label><span class="label-text">Parameter lane</span>
-            <div class="select-wrap">
-              <select name="lane"><option value="0">1</option><option value="1">2</option><option value="2">3</option><option value="3">4</option></select>
-            </div>
-          </label>
-          <label><span class="label-text">Name</span>
-            <input name="parameterName" type="text" maxlength="64">
-          </label>
-          <label class="g2-parameter-field" data-g2-lane hidden><span class="label-text">Parameter</span>
-            <div class="select-wrap"><select name="g2Parameter"></select></div>
-          </label>
-          <label class="g2-parameter-field" data-g1-lane hidden><span class="label-text">Parameter</span>
-            <div class="select-wrap"><select name="g1Parameter"></select></div>
-          </label>
-          <label class="g2-parameter-field" data-live-lane hidden><span class="label-text">Parameter</span>
-            <div class="select-wrap"><select name="liveParameter"></select></div>
-          </label>
-          <label data-generic-lane><span class="label-text">MIDI CC</span>
-            <div class="select-wrap"><select name="controller"></select></div>
-          </label>
-          <label data-generic-lane><span class="label-text">Default</span>
-            <input name="baseline" type="number" min="0" max="127">
-          </label>
+          <label><span class="label-text">Name</span><input name="parameterName" type="text" maxlength="64"></label>
+          <label><span class="label-text">Default</span><input name="baseline" type="number" min="0" max="127"></label>
         </div>
         <div class="parameter-settings-tools">
-          <button type="button" class="btn" data-learn data-generic-lane>MIDI Learn</button>
+          <button type="button" class="btn" data-learn>MIDI Learn</button>
           <button type="button" class="btn" data-capture hidden>Capture observed value</button>
-          <button type="button" class="btn" data-refresh data-generic-lane>Refresh default</button>
-          <button type="button" class="btn" data-g1-refresh data-g1-lane hidden>Read current values</button>
+          <button type="button" class="btn" data-refresh>Refresh default</button>
         </div>
-      </fieldset>
-      <p data-status></p>
+        <p data-midi-status></p>
+      </details>
+      <p data-status role="status"></p>
       <p data-message role="status"></p>
       <footer class="modal-actions">
-        <button class="btn danger" type="button" data-clear>Clear assignment</button>
         <button class="btn ghost" type="button" data-close>Cancel</button>
         <button class="btn primary" type="submit">Save</button>
       </footer>

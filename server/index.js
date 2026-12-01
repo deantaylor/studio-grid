@@ -95,7 +95,10 @@ const abletonPlayback = new AbletonPlayback({
       if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ type: "live_status", ...status }));
     }
     if (!status.version) {
-      for (const browser of liveBrowsers.values()) Object.assign(browser, { tracks: [], devices: [], readTrack: null });
+      for (const browser of liveBrowsers.values()) {
+        browser.tracks = [];
+        browser.devicesByTrack.clear();
+      }
     }
   },
   changed: () => broadcastParameterConfig()
@@ -114,15 +117,18 @@ async function handleLiveRequest(ws, data) {
   try {
     if (data.type === "live_list_tracks") {
       browser.tracks = await bridge.tracks();
-      browser.readTrack = null;
-      browser.devices = [];
+      for (const [index, catalog] of browser.devicesByTrack) {
+        if (!browser.tracks.some((track) => track.index === index && track.name === catalog.name)) {
+          browser.devicesByTrack.delete(index);
+        }
+      }
       reply({ tracks: browser.tracks });
-    } else if (browser.tracks.some(({ index }) => index === data.track)) {
-      browser.devices = await bridge.devices(data.track);
-      browser.readTrack = data.track;
-      reply({ devices: browser.devices });
     } else {
-      reply({ error: "Select a Live track before reading devices." });
+      const track = browser.tracks.find(({ index }) => index === data.track);
+      if (!track) return reply({ error: "Select a Live track before reading devices." });
+      const devices = await bridge.devices(track.index);
+      browser.devicesByTrack.set(track.index, { name: track.name, devices });
+      reply({ devices });
     }
   } catch (error) {
     reply({ error: error.message });
@@ -382,9 +388,9 @@ let lastParameterConfig = "";
 let nextParameterPreview = 0;
 const parameterPreviews = new Map();
 
-function finishParameterPreview(client, sent) {
-  const { cc, value, channel } = parameterPreviews.get(client);
-  parameterPreviews.delete(client);
+function finishParameterPreview(id, sent) {
+  const { client, cc, value, channel } = parameterPreviews.get(id);
+  parameterPreviews.delete(id);
   if (client.readyState === client.OPEN) {
     client.send(JSON.stringify({ type: "parameter_preview_result", sent, cc, value, channel }));
   }
@@ -393,7 +399,7 @@ function finishParameterPreview(client, sent) {
 function updateParameterOutputOwner() {
   const next = [...eventListeners].find((client) => client.readyState === client.OPEN) || null;
   if (parameterOutputOwner === next) return;
-  for (const client of parameterPreviews.keys()) finishParameterPreview(client, false);
+  for (const id of parameterPreviews.keys()) finishParameterPreview(id, false);
   parameterOutputOwner = next;
   next?.send(JSON.stringify({ type: "parameter_output_owner" }));
 }
@@ -662,7 +668,7 @@ wss.on("connection", (ws, request) => {
     const port = request.socket.localPort;
     if ([`http://localhost:${port}`, `http://127.0.0.1:${port}`, `http://[::1]:${port}`].includes(request.headers.origin)) {
       localNordClients.add(ws);
-      liveBrowsers.set(ws, { tracks: [], devices: [], readTrack: null });
+      liveBrowsers.set(ws, { tracks: [], devicesByTrack: new Map() });
       ws.send(JSON.stringify({ type: "live_status", version: abletonPlayback.version }));
       void abletonPlayback.poll(state.parameterConfig());
     }
@@ -674,7 +680,9 @@ wss.on("connection", (ws, request) => {
   ws.on("close", () => {
     liveBrowsers.delete(ws);
     if (nordG2Permission === ws) void disconnectNordG2();
-    parameterPreviews.delete(ws);
+    for (const [id, preview] of parameterPreviews) {
+      if (preview.client === ws) parameterPreviews.delete(id);
+    }
     eventListeners.delete(ws);
     updateParameterOutputOwner();
     niSurfaces.delete(ws);
@@ -1310,10 +1318,11 @@ function handleClientMessage(ws, data) {
         break;
       }
       if (track.parameterDevice.adapter === "live" && data.assignment !== null) {
-        const connection = liveBrowsers.get(ws);
+        const liveTrack = track.parameterDevice.liveTrack;
+        const catalog = liveBrowsers.get(ws)?.devicesByTrack.get(liveTrack?.index);
         const destination = data.assignment?.native;
-        const device = connection?.devices.find((entry) => entry.index === destination?.device && entry.name === destination?.deviceName);
-        if (connection?.readTrack !== track.parameterDevice.liveTrack?.index ||
+        const device = catalog?.devices.find((entry) => entry.index === destination?.device && entry.name === destination?.deviceName);
+        if (!abletonPlayback.version || catalog?.name !== liveTrack?.name ||
             !device?.parameters.some((entry) => entry.index === destination?.parameter && entry.name === destination?.parameterName)) {
           ws.send(JSON.stringify({ type: "parameter_error", error: "Choose a parameter from the selected Live track." }));
           break;
@@ -1337,21 +1346,17 @@ function handleClientMessage(ws, data) {
       const assignment = track.parameterLanes[data.lane];
       const verified = confirmBaseline && assignment?.baseline ? assignment.id : null;
       const preview = verified && !transport.running ? ++nextParameterPreview : null;
-      if (preview) parameterPreviews.set(ws, { id: preview, cc: assignment.cc, value: assignment.baseline.value, channel: route.channel });
+      if (preview) parameterPreviews.set(preview, { client: ws, cc: assignment.cc, value: assignment.baseline.value, channel: route.channel });
       broadcastParameterConfig(null, { verified, preview });
       if (track.parameterDevice.adapter === "live") void abletonPlayback.poll(state.parameterConfig());
       ws.send(JSON.stringify({ type: "parameter_saved" }));
-      if (preview && !parameterOutputOwner) finishParameterPreview(ws, false);
+      if (preview && !parameterOutputOwner) finishParameterPreview(preview, false);
       renderAndPush();
       break;
     }
     case "parameter_preview_result":
-      if (ws === parameterOutputOwner && typeof data.sent === "boolean") {
-        for (const [client, preview] of parameterPreviews) {
-          if (preview.id !== data.preview) continue;
-          finishParameterPreview(client, data.sent);
-          break;
-        }
+      if (ws === parameterOutputOwner && typeof data.sent === "boolean" && parameterPreviews.has(data.preview)) {
+        finishParameterPreview(data.preview, data.sent);
       }
       break;
     case "set_parameter_step": {

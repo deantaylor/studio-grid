@@ -499,7 +499,7 @@ function buildCustomSelect(select) {
   if (select.closest("dialog.modal")) {
     select.tabIndex = -1;
     select.setAttribute("aria-hidden", "true");
-    fieldLabel = select.closest("label")?.querySelector(".label-text")?.textContent.trim();
+    fieldLabel = select.getAttribute("aria-label") || select.closest("label")?.querySelector(".label-text")?.textContent.trim();
     const caret = document.createElement("i");
     caret.className = "iconoir-nav-arrow-down select-caret";
     caret.setAttribute("aria-hidden", "true");
@@ -1559,6 +1559,7 @@ function connectWS() {
     hardwareChainPreviewEnd = null;
     parameterPlayback.reset({ clearValidation: true });
     parameterPlayback.owner = false;
+    parameterUI?.disconnected();
     parameterUI?.g2Disconnected();
     abletonBrowser?.reset();
     setNiGridMirroring(false);
@@ -8964,6 +8965,7 @@ parameterUI = mountParameterUI({
   },
   playback: parameterPlayback,
   syncSelect: updateCustomSelect,
+  buildSelect: buildCustomSelect,
   ableton: abletonBrowser,
   midi: () => midiAccess,
   requestMidiAccessSysex,
