@@ -219,6 +219,10 @@ body {
   line-height: 12px;
 }
 
+.note-label {
+  font: 500 10px/12px "Inter", sans-serif;
+}
+
 #splash {
 
   user-select: none;  
@@ -397,8 +401,7 @@ body {
   pointer-events: none;
 }
 
-.icon-btn,
-.follow-btn {
+.icon-btn {
   --base: var(--panel);
   border: none;
   background: transparent;
@@ -414,13 +417,6 @@ body {
   width: 32px;
   height: 32px;
   padding: var(--spacing-8);
-}
-.follow-btn {
-  width: 32px;
-  height: 32px;
-  padding: var(--spacing-8);
-  background: transparent;
-  color: var(--muted);
 }
 .transport-btn {
   --base: var(--panel-strong);
@@ -472,17 +468,13 @@ body {
 .icon-btn [class^="iconoir-"],
 .icon-btn [class*=" iconoir-"],
 .transport [class^="iconoir-"],
-.transport [class*=" iconoir-"],
-.follow-btn [class^="iconoir-"],
-.follow-btn [class*=" iconoir-"] {
+.transport [class*=" iconoir-"] {
   font-size: 16px;
 }
 .icon-btn [class^="iconoir-"]::before,
 .icon-btn [class*=" iconoir-"]::before,
 .transport [class^="iconoir-"]::before,
-.transport [class*=" iconoir-"]::before,
-.follow-btn [class^="iconoir-"]::before,
-.follow-btn [class*=" iconoir-"]::before {
+.transport [class*=" iconoir-"]::before {
   width: 16px;
   height: 16px;
   display: inline-block;
@@ -492,8 +484,7 @@ body {
   stroke-width: 1.8px !important;
 }
 .icon-btn i,
-.transport-btn i,
-.follow-btn i {
+.transport-btn i {
   display: block;
   line-height: 1;
   transform: translateY(1px);
@@ -519,7 +510,6 @@ body {
   justify-content: center;
 }
 .icon-btn:hover,
-.follow-btn:hover,
 .icon-btn i:hover {
   background: var(--hover);
 }
@@ -664,11 +654,6 @@ body {
 
 .scale-pair { display: flex; gap: var(--spacing-4) }
 
-.follow-btn.active {
-  background: transparent;
-  color: var(--fg-cold);
-}
-
 .devices {
   padding: 0;
   margin: 0 auto var(--spacing-16);
@@ -721,6 +706,11 @@ body {
   margin: 0 auto;
   pointer-events: none;
 }
+.tabs button,
+.fill-btn {
+  font-weight: 600;
+  font-size: 12px;
+}
 .tabs button {
   --base: var(--panel-strong);
   padding: var(--spacing-8) var(--spacing-16);
@@ -730,8 +720,6 @@ body {
   min-width: 60px;
   height: 32px;
   border: none;
-  font-weight: 600;
-  font-size: 12px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1479,6 +1467,7 @@ canvas#grid.chain-dragging {
 }
 .pattern-controls-right {
   margin-left: auto;
+  gap: var(--spacing-24);
 }
 
 .device-panel .panel-row label input[type="color"] {
@@ -1511,12 +1500,29 @@ canvas#grid.chain-dragging {
   gap: var(--spacing-2);
   justify-content: center;
 }
-.bar-row {
+.bar-row,
+.bar-numbers {
   display: flex;
   gap: var(--spacing-2);
   align-items: center;
   justify-content: center;
 }
+.bar-row .follow-btn {
+  --base: var(--panel-strong);
+  border-radius: var(--radius-sm);
+  color: var(--muted);
+  width: 16px;
+  min-width: 16px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.bar-row .follow-btn[aria-pressed="true"] { color: var(--fg); }
+.bar-row .follow-btn:disabled { opacity: 0.4; }
+.bar-row .follow-btn i::before { width: 10px; height: 10px; }
+
 .bar-row .bar-btn {
   min-width: 32px;
   height: 32px;
@@ -2507,3 +2513,77 @@ dialog.modal [data-status]:empty { display: none; }
 }
 .g2-parameter-values:empty,
 #g2-browser p[role="status"]:empty { display: none; }
+
+.fill-btn {
+  --base: var(--surface-hover);
+  color: var(--fg);
+  width: 96px;
+  border-radius: var(--radius-md);
+  touch-action: none;
+  cursor: pointer;
+}
+
+.fill-btn[aria-pressed="true"] {
+  --base: var(--fg);
+  color: var(--muted);
+}
+
+#trig-editor {
+  max-height: calc(100dvh - 24px);
+  overflow: auto;
+}
+
+#trig-editor fieldset {
+  display: grid;
+  gap: var(--spacing-8);
+  margin: 0;
+  border: 1px solid var(--panel-strong);
+}
+
+#trig-editor [hidden], #parameter-step-menu[hidden], #parameter-step-menu [hidden] { display: none; }
+
+#trig-editor fieldset label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--spacing-8);
+}
+
+#trig-editor input[type="number"] { width: 7ch; }
+#trig-editor [data-cycle]:not([hidden]) { display: grid; gap: var(--spacing-4); }
+
+.trig-cycle-row {
+  display: grid;
+  grid-template-columns: 1.5em minmax(0, 1fr);
+  align-items: center;
+}
+
+.trig-cycle-row > div {
+  display: grid;
+  grid-template-columns: repeat(8, minmax(0, 1fr));
+  gap: var(--spacing-4);
+}
+
+.trig-cycle-row .icon-btn {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  padding: 0;
+}
+
+.trig-cycle-row .icon-btn[aria-pressed="true"] {
+  color: var(--fg);
+  background: var(--panel-strong);
+  box-shadow: inset 0 0 0 1px currentColor;
+}
+.trig-pitch-toggle { align-self: flex-start; }
+.parameter-step.trig-conditioned::after {
+  content: "";
+  position: absolute;
+  width: 5px;
+  height: 5px;
+  top: 3px;
+  right: 3px;
+  background: currentColor;
+  transform: rotate(45deg);
+}

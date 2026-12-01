@@ -358,6 +358,18 @@ function updateNiGridPublisher() {
 const serial = new SerialOSCBridge({ prefix: "sgrid" });
 const state = new SGridState();
 state.requestRender = () => renderAndPush();
+const fillHolds = new Set();
+let fillLatched = false;
+
+function broadcastFill(ws = null) {
+  const active = fillLatched || fillHolds.size > 0;
+  const changed = state.fill !== active;
+  state.fill = active;
+  const message = { type: "fill_state", active, latched: fillLatched };
+  if (ws) ws.send(JSON.stringify(message));
+  else broadcast(message);
+  if (changed && transport.running) renderAndPush();
+}
 state.requestTrackActivity = () => {
   if (trackActivityQueued) return;
   trackActivityQueued = true;
@@ -675,9 +687,11 @@ wss.on("connection", (ws, request) => {
   }
   ws.send(JSON.stringify({ type: "hello", message: "sgrid web" }));
   broadcastState(ws);
+  broadcastFill(ws);
   broadcastParameterConfig(ws);
   broadcastLedUIFrame(ws);
   ws.on("close", () => {
+    if (fillHolds.delete(ws)) broadcastFill();
     liveBrowsers.delete(ws);
     if (nordG2Permission === ws) void disconnectNordG2();
     for (const [id, preview] of parameterPreviews) {
@@ -1358,6 +1372,18 @@ function handleClientMessage(ws, data) {
       if (ws === parameterOutputOwner && typeof data.sent === "boolean" && parameterPreviews.has(data.preview)) {
         finishParameterPreview(data.preview, data.sent);
       }
+      break;
+    case "set_trig":
+      if (state.setTrig(data.page, data.pattern, data.step, data.trig)) renderAndPush();
+      break;
+    case "fill_hold":
+      if (data.active === true) fillHolds.add(ws);
+      else fillHolds.delete(ws);
+      broadcastFill();
+      break;
+    case "fill_latch":
+      fillLatched = !fillLatched;
+      broadcastFill();
       break;
     case "set_parameter_step": {
       const edit = {};
@@ -2199,7 +2225,13 @@ function broadcastNoteChainCreated({ startX, endX, degree, octave }) {
 
 function getNoteChainFrame() {
   const opts = { uiMode: fullScaleMode };
-  return { ...noteChainView(), spans: state.noteChainSpans(opts), activeCells: state.noteViewActiveCells(opts) };
+  const view = noteChainView();
+  return {
+    ...view,
+    spans: state.noteChainSpans(opts),
+    activeCells: state.noteViewActiveCells(opts),
+    activeTrigs: transport.running ? state.activeTrigSteps(view.page, view.pattern, view.bar) : []
+  };
 }
 
 function getGridPlayhead() {

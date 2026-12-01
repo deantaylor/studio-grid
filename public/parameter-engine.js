@@ -93,7 +93,7 @@ export class ParameterEngine {
     return this.write(id, state.baseline, "restore", timestamp);
   }
 
-  visit(id, { step, length, hasNote, position, positionAfter, steps }) {
+  visit(id, { step, length, hasNote, position, positionAfter, steps, trigs }) {
     const state = this.parameters.get(id);
     if (!state || state.baseline == null || state.suspended) return;
     const source = steps[step];
@@ -108,6 +108,11 @@ export class ParameterEngine {
     if (!source.slide) return;
     const distance = nextParameterLockDistance(steps, step, length);
     if (!distance || state.suspended) return;
+    const target = trigs?.[(step + distance) % length];
+    // An interpolated value is output before the target trig is visited.
+    // Wait for that visit if the destination lock can be skipped.
+    if (target && target.condition !== "none" &&
+        (target.condition !== "probability" || target.probability < 100)) return;
     const end = positionAfter(distance);
     if (end > position) {
       state.slide = { start: position, end, from: source.lock, to: steps[(step + distance) % length].lock };

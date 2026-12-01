@@ -12,13 +12,28 @@ function fillRatio(lane, value) {
   return (value - min) / (max - min || 1);
 }
 
-export function mountParameterUI({ view, playback, ableton, midi, requestMidiAccessSysex, g1Changed, nearStep, listen, send, resize, report, syncSelect, buildSelect }) {
+export function mountParameterUI({ view, playback, ableton, midi, requestMidiAccessSysex, g1Changed, nearStep, listen, send, editTrig, resize, report, syncSelect, buildSelect }) {
   const strip = document.getElementById("parameter-strip");
   const toggle = document.getElementById("parameter-toggle");
   const reveal = document.getElementById("parameter-strip-reveal");
   const selectors = document.getElementById("parameter-lanes");
   const columns = document.getElementById("parameter-steps");
   const menu = document.getElementById("parameter-step-menu");
+  const slideMenu = menu.querySelector("[data-slide]");
+  const conditionsMenu = menu.querySelector("[data-conditions]");
+  function openStepMenu(button, index) {
+    const target = targetAt(index);
+    const track = playback.tracks[target.page];
+    const step = track?.steps[target.pattern]?.[target.lane]?.[target.step];
+    const hasLock = track?.steps[target.pattern]?.some((lane) => lane[target.step]?.lock != null);
+    context = { target, slide: !step?.slide };
+    slideMenu.textContent = step?.slide ? "Remove Slide" : "Slide";
+    conditionsMenu.hidden = !hasLock;
+    menu.style.left = `${button.offsetLeft}px`;
+    menu.hidden = false;
+    slideMenu.focus();
+  }
+
   const dialog = document.getElementById("parameter-settings");
   const form = dialog.querySelector("form");
   const fields = form.elements;
@@ -206,13 +221,7 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
     button.oncontextmenu = (event) => {
       event.preventDefault();
       event.stopPropagation();
-      const target = targetAt(index);
-      const step = playback.tracks[target.page]?.steps[target.pattern]?.[target.lane]?.[target.step];
-      context = { target, slide: !step?.slide };
-      menu.textContent = step?.slide ? "Remove Slide" : "Slide";
-      menu.style.left = `${button.offsetLeft}px`;
-      menu.hidden = false;
-      menu.focus();
+      openStepMenu(button, index);
     };
     button.onkeydown = (event) => {
       event.stopPropagation();
@@ -231,12 +240,16 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
     return button;
   });
 
-  menu.onclick = () => {
+  slideMenu.onclick = () => {
     if (context) edit(context.target, { slide: context.slide });
     menu.hidden = true;
   };
+  conditionsMenu.onclick = () => {
+    if (context) editTrig(context.target);
+    menu.hidden = true;
+  };
   document.addEventListener("pointerdown", (event) => {
-    if (event.target !== menu) menu.hidden = true;
+    if (!menu.contains(event.target)) menu.hidden = true;
   });
   menu.onkeydown = (event) => {
     if (event.key === "Escape") menu.hidden = true;
@@ -306,10 +319,12 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
       const disabled = abs >= length;
       if (button.disabled !== disabled) button.disabled = disabled;
       const sliding = locked && !!step.slide && !disabled;
+      const conditional = locked && !!track?.trigs?.[pattern]?.[abs];
+      button.classList.toggle("trig-conditioned", conditional);
       button.classList.toggle("sliding", sliding);
       button.classList.toggle("playing", !disabled && index === playheadColumn);
       const value = locked ? parameterValue(lane, step.lock) : baseline;
-      const title = `Step ${abs + 1}, ${locked ? `lock ${value}` : baselineLabel}${sliding ? ", slide" : ""}`;
+      const title = `Step ${abs + 1}, ${locked ? `lock ${value}` : baselineLabel}${sliding ? ", slide" : ""}${conditional ? ", conditional" : ""}`;
       if (button.title !== title) {
         button.title = title;
         button.setAttribute("aria-label", title);

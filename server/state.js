@@ -3,6 +3,7 @@ import {
   ccAddressKey, isLauncherParameterPage, LAUNCHER_PARAMETER_LENGTH, LAUNCHER_PARAMETER_PAGE,
   normalizeAssignment, PARAMETER_LANE_COUNT
 } from "../public/parameter-midi.js";
+import { evaluateTrig, normalizeTrig, previewTrigIndicator } from "./trig-conditions.js";
 import { hasParameterSteps, laneSteps } from "./parameter-locks.js";
 
 // Base pitch for degree 0, octave 0 (C3). Raised one octave.
@@ -140,9 +141,12 @@ export class SGridState {
     this.externalGatePadMs = 12; // extra pad to avoid external clock overlaps in DAWs
     this.gatePadMs = 0;
     this.tickCount = 0;
+    this.fill = false;
     this.keyHolds = new Map(); // key -> {start, wasOn}
     this.pageTicks = Array(9).fill(0); // total ticks per page (16ths)
     this.pageTickPos = Array(9).fill(-1); // last processed step per page
+    this.trigPlayback = [];
+    this.launcherTrigTicks = 0;
     this.skipNextMDNote = {};
     this.mdSlideFactor = 0.6;
     this.mdSlideCurve = 1.0;
@@ -345,6 +349,9 @@ export class SGridState {
     this.playheads[0] = 0;
     this.pageTicks = Array(9).fill(0);
     this.pageTickPos = Array(9).fill(-1);
+    this.skipNextNote = {};
+    this.trigPlayback = [];
+    this.launcherTrigTicks = 0;
     this.skipNextMDNote = {};
     this.mdGlideValue = Array(9).fill(null);
     // this.pendingMuteTick = Array(9).fill(null); // legacy mute scheduling
@@ -638,7 +645,7 @@ export class SGridState {
       route: { outId: "", channel: 1 },
       active_pattern: 1,
       sequencerStopped: false,
-      patterns: [null, { length_steps: LAUNCHER_PARAMETER_LENGTH, time_scale: 1, parameterSteps: [{}] }]
+      patterns: [null, { length_steps: LAUNCHER_PARAMETER_LENGTH, time_scale: 1, parameterSteps: [{}], steps: [] }]
     }));
   }
 
@@ -872,6 +879,90 @@ export class SGridState {
     const result = laneSteps([{ [step]: { ...steps[step], ...edit } }])[0][step];
     if (result) steps[step] = result;
     else delete steps[step];
+    if (!this.hasTrig(pat, step) && pat.steps[step]) delete pat.steps[step].trig;
+  }
+
+  hasTrig(pattern, step) {
+    return !!pattern?.steps[step]?.on || !!pattern?.parameterSteps.some((lane) => lane[step]?.lock != null);
+  }
+
+  setTrig(page, pattern, step, value) {
+    const pat = this.parameterTrack(page)?.patterns[pattern];
+    if (!pat || !Number.isInteger(pattern) || !Number.isInteger(step) || step < 0 ||
+        step >= pat.length_steps || !this.hasTrig(pat, step)) return false;
+    const trig = normalizeTrig(value);
+    if (trig) (pat.steps[step] ??= {}).trig = trig;
+    else if (pat.steps[step]) delete pat.steps[step].trig;
+    return true;
+  }
+
+  trigRules(pattern) {
+    const rules = {};
+    pattern.steps.forEach((step, index) => {
+      if (step?.trig) rules[index] = step.trig;
+    });
+    return Object.keys(rules).length ? rules : null;
+  }
+
+  visitTrig(page, pattern, step, offset, cycleTicks, last = false) {
+    const playback = this.trigPlayback[page] ??= { iteration: 1, offset, reference: false };
+    if (offset > playback.offset && offset % cycleTicks === 0) playback.iteration++;
+    playback.offset = offset;
+    const trig = pattern.steps[step]?.trig;
+    if (!trig || !this.hasTrig(pattern, step)) return { passed: true, transpose: 0 };
+    const result = evaluateTrig(trig, {
+      iteration: playback.iteration,
+      last,
+      pre: playback.reference,
+      nei: this.trigPlayback[page - 1]?.reference ?? false,
+      fill: this.fill
+    });
+    if (result.reference !== undefined) playback.reference = result.reference;
+    return result;
+  }
+
+  recordTrigIndicator(page, pattern, step, offset, cycleTicks, rule, result) {
+    const playback = this.trigPlayback[page];
+    const cycle = Math.floor(offset / cycleTicks);
+    const bar = Math.floor(step / 16);
+    const indicator = playback.indicator;
+    if (indicator?.pattern !== pattern || indicator.bar !== bar || indicator.cycle !== cycle) {
+      playback.indicator = { pattern, bar, cycle, iteration: playback.iteration, fired: new Map() };
+    }
+    playback.indicator.step = step;
+    if (rule && (rule.condition === "none" ? result.transpose !== 0 : result.passed)) {
+      playback.indicator.fired.set(step, rule);
+    } else {
+      playback.indicator.fired.delete(step);
+    }
+  }
+
+  activeTrigSteps(page, pattern, bar) {
+    const track = this.pages[page];
+    const pat = track?.patterns[pattern];
+    const indicator = this.trigPlayback[page]?.indicator;
+    if (!indicator || indicator.pattern !== pat || indicator.bar !== bar || track.sequencerStopped) return [];
+    const active = [];
+    const scale = Math.max(1, Math.round(pat.time_scale || 1));
+    const cycleTicks = pat.length_steps * scale;
+    const clockTick = (this.tickCount + 1023) % 1024;
+    const trackTick = this.pageTicks[page] - 1;
+    const last = this.isLastTrigIteration(page, clockTick, trackTick, cycleTicks);
+    const changeIn = track.pending_pattern ? 16 - clockTick % 16 : Infinity;
+    const start = bar * 16;
+    const end = Math.min(start + 16, pat.length_steps);
+    for (let step = start; step < end; step++) {
+      const rule = pat.steps[step]?.trig;
+      if (!rule) continue;
+      if (step <= indicator.step) {
+        if (indicator.fired.get(step) === rule) active.push(step);
+        continue;
+      }
+      const offset = indicator.cycle * cycleTicks + step * scale;
+      if (offset - trackTick < changeIn
+          && previewTrigIndicator(rule, { iteration: indicator.iteration, last, fill: this.fill })) active.push(step);
+    }
+    return active;
   }
 
   parameterConfig() {
@@ -887,7 +978,8 @@ export class SGridState {
         stopped: track.sequencerStopped,
         length: track.patterns[track.active_pattern]?.length_steps,
         scale: track.patterns[track.active_pattern]?.time_scale,
-        steps: track.patterns.map((pat) => hasParameterSteps(pat) ? pat.parameterSteps : null)
+        steps: track.patterns.map((pat) => hasParameterSteps(pat) ? pat.parameterSteps : null),
+        trigs: track.patterns.map((pat) => pat && this.trigRules(pat))
       })),
       reserved: this.reservedParameterAddresses()
     };
@@ -1241,6 +1333,7 @@ export class SGridState {
           ...(hasParameterSteps(pat) && { parameterSteps: laneSteps(pat.parameterSteps) }),
           steps: pat.steps.map((s) => ({
             on: !!s.on,
+            ...(s.trig && { trig: normalizeTrig(s.trig) }),
             degree: s.degree || 0,
             octave: s.octave || 0,
             micro: this.clampMicro(s.micro || 0),
@@ -1288,7 +1381,8 @@ export class SGridState {
         parameterDevice: structuredClone(track.parameterDevice),
         parameterLanes: structuredClone(track.parameterLanes),
         route: { ...track.route },
-        steps: laneSteps(track.patterns[1].parameterSteps)
+        steps: laneSteps(track.patterns[1].parameterSteps),
+        ...(this.trigRules(track.patterns[1]) && { trigs: this.trigRules(track.patterns[1]) })
       })),
       scale: this.scale,
       sequencerTypes: this.pages.map((p, idx) => (idx === 0 ? null : p?.sequencerType || "mono")),
@@ -1390,6 +1484,7 @@ export class SGridState {
         page.mdTrack = clamp(Math.round(pageSnap.mdTrack || page.mdTrack || 1), 1, 16);
         if (Array.isArray(pageSnap.drumNotes)) page.drumNotes = pageSnap.drumNotes.slice(0, 8).map((n) => clamp(Number(n) || 0, 0, 127));
         page.active_pattern = 1;
+        page.pending_pattern = null;
         if (Array.isArray(pageSnap.patterns)) {
           for (let pi = 1; pi <= 8; pi++) {
             const patSnap = pageSnap.patterns[pi];
@@ -1416,6 +1511,7 @@ export class SGridState {
                 const mdSlide = !!ss.mdSlide || (seqType === "mdtonal" && slide);
                 pat.steps[si] = {
                   on: !!ss.on,
+                  ...(ss.trig && { trig: normalizeTrig(ss.trig) }),
                   degree: clamp(ss.degree || 0, 0, 6),
                   octave: clamp(ss.octave || 0, -3, 4),
                   micro: this.normalizeMicroValue(ss.micro || 0, { legacy: legacyMicro }),
@@ -1455,8 +1551,11 @@ export class SGridState {
         }
         const [steps] = laneSteps(saved.steps, 0, LAUNCHER_PARAMETER_LENGTH);
         track.patterns[1].parameterSteps[0] = steps;
+        for (const step of Object.keys(steps)) this.setTrig(page, 1, Number(step), saved.trigs?.[step]);
       });
     }
+    this.trigPlayback = [];
+    this.launcherTrigTicks = 0;
     return true;
   }
 
@@ -2687,6 +2786,7 @@ export class SGridState {
     return {
       exists: !!step,
       on: isNoteOn,
+      trig: step?.trig,
       octaveOrigin,
       octaveAnchor: octaveOrigin === rowInfo.octaveOffset,
       octave: this.getNoteOctave(step, degree),
@@ -3287,8 +3387,8 @@ export class SGridState {
       this.pendingPatternTick[pageIdx] = null;
       return;
     }
-    // if stopped (no ticks yet), swap immediately so user can edit
-    if (this.tickCount === 0) {
+    // If stopped (no ticks yet), swap immediately so the user can edit.
+    if (this.tickCount === 0 && this.launcherTrigTicks === 0) {
       page.active_pattern = n;
       page.pending_pattern = null;
       this.pendingPatternTick[pageIdx] = null;
@@ -3296,6 +3396,7 @@ export class SGridState {
       this.playheads[pageIdx] = 0;
       this.pageTicks[pageIdx] = 0;
       this.pageTickPos[pageIdx] = -1;
+      this.resetTrackTrigPlayback(pageIdx);
     } else {
       page.pending_pattern = n; // queue until pattern end
       this.pendingPatternTick[pageIdx] = this.computeNextGlobalBarTick();
@@ -3419,6 +3520,7 @@ export class SGridState {
     step.chain = false;
     step.mdSlide = false;
     step.on = false;
+    if (!this.hasTrig(pat, abs)) delete step.trig;
     step.degree = 0;
     step.octave = 0;
     step.micro = 0;
@@ -3468,6 +3570,7 @@ export class SGridState {
       parameterAddresses: pg.parameterLanes.map((lane) => lane && this.parameterLaneAddress(page, lane)),
       steps: pat.steps.map((s) => ({
         on: !!s.on,
+        ...(s.trig && { trig: normalizeTrig(s.trig) }),
         degree: s.degree || 0,
         octave: s.octave || 0,
         micro: this.clampMicro(s.micro || 0),
@@ -3505,6 +3608,7 @@ export class SGridState {
       if (!s) continue;
       pat.steps[i] = {
         on: !!s.on,
+        ...(s.trig && { trig: normalizeTrig(s.trig) }),
         degree: clamp(s.degree || 0, 0, 6),
         octave: clamp(s.octave || 0, -3, 4),
         micro: this.clampMicro(s.micro || 0),
@@ -3569,6 +3673,7 @@ export class SGridState {
       }
       pat.steps[start + i] = {
         on: !!s.on,
+        ...(s.trig && { trig: normalizeTrig(s.trig) }),
         degree: clamp(s.degree || 0, 0, 6),
         octave: clamp(s.octave || 0, -3, 4),
         micro: this.clampMicro(s.micro || 0),
@@ -3766,6 +3871,109 @@ export class SGridState {
     return changed;
   }
 
+  resetTrackTrigPlayback(page) {
+    delete this.trigPlayback[page];
+    delete this.skipNextNote?.[page];
+    delete this.skipNextMDNote[page];
+    this.mdGlideValue[page] = null;
+  }
+
+  isLastTrigIteration(page, clockTick, trackTick, cycleTicks) {
+    // The global bar can cut the track's final local iteration short.
+    return !!this.pages[page].pending_pattern && 16 - clockTick % 16 <= cycleTicks - trackTick % cycleTicks;
+  }
+
+  trigNoteDegrees(step, type) {
+    return (type === "poly" || type === "drum") && step.notes?.length ? step.notes : [step.degree || 0];
+  }
+
+  emitConditionalStep(midiEvents, { page, pattern, step, result, baseTick, swing,
+    duration, early = false, alreadyScheduled = false }) {
+    if (!result.passed || !step?.on) return;
+    const track = this.pages[page];
+    const type = track.sequencerType || "mono";
+    const channel = clamp(this.midi[page]?.channel || 1, 1, 16);
+    const mode = this.scale?.mode || "major";
+    const transpose = (track.transpose || 0) + result.transpose;
+    for (const degree of this.trigNoteDegrees(step, type)) {
+      const offset = swing + this.getNoteMicroOffset(step, degree, type);
+      if ((early && offset >= 0) || (alreadyScheduled && offset < 0)) continue;
+      const tick = baseTick + (early ? offset : Math.max(0, offset));
+      if (type === "cc") {
+        midiEvents.push({
+          type: "midi_cc", page, tick, chan: channel, delayMs: 0,
+          cc: clamp(Math.round(track.ccNumber ?? DEFAULT_CC), 0, 127),
+          value: clamp(Math.round(step.cc ?? 0), 0, 127)
+        });
+        continue;
+      }
+      const octave = this.getNoteOctave(step, degree);
+      const accent = type === "poly" || type === "drum" ? !!step.accented?.includes(degree) : !!step.accent;
+      let pitch;
+      let chan = channel;
+      let durMs = this.gateDurationMs(duration);
+      if (type === "mdtonal") {
+        const { ccChannel, ccNumber, noteNumber, noteChannel } = this.mdTrackConfig(page);
+        const value = this.mdCCFromDegree(degree, transpose, octave, !!result.transpose);
+        if (value == null) continue;
+        midiEvents.push({ type: "midi_cc", page, tick, cc: ccNumber, value, delayMs: 0, chan: ccChannel });
+        this.mdGlideValue[page] = value;
+        pitch = noteNumber;
+        chan = noteChannel;
+        durMs = this.gateDurationMs(duration * 0.5);
+      } else {
+        pitch = type === "drum" ? this.getDrumPitch(track, degree, octave) + result.transpose
+          : this.calcPitch(pattern.root || 0, mode, degree, octave) + transpose;
+      }
+      this.pushMidiNote(midiEvents, {
+        type: "midi_note", page, tick, pitch: result.transpose ? clamp(pitch, 0, 127) : pitch,
+        vel: accent ? 120 : 96, durMs, delayMs: 0, chan, accent, td3Slide: false
+      });
+    }
+  }
+
+  queueEarlyConditionalTrigs(midiEvents, parameterVisits, clockTick, baseTick, swingTicks, externalStepMs) {
+    // Look ahead only for trigs whose first note falls before the next
+    // boundary. The cached result also gates any notes due at that boundary.
+    const upcoming = [];
+    for (let page = 1; page <= 8; page++) {
+      const track = this.pages[page];
+      if (!track || track.sequencerStopped || (track.pending_pattern && clockTick % 16 === 0)) continue;
+      const stopTick = this.pendingStopTick[page];
+      if (track.pendingStop === true && (stopTick == null ? clockTick % 16 === 0 : clockTick >= stopTick)) continue;
+      const pattern = track.patterns[track.active_pattern];
+      const length = Math.max(1, pattern.length_steps);
+      const scale = Math.max(1, Math.round(pattern.time_scale || 1));
+      const offset = this.pageTicks[page];
+      if (offset % scale !== 0) continue;
+      const pos = (offset / scale) % length;
+      const step = pattern.steps[pos];
+      if (!step?.trig || !step.on) continue;
+      const type = track.sequencerType || "mono";
+      const swing = pos % 2 ? swingTicks : 0;
+      const earliest = swing + Math.min(...this.trigNoteDegrees(step, type)
+        .map((degree) => this.getNoteMicroOffset(step, degree, type)));
+      if (earliest < 0) upcoming.push({ page, track, pattern, length, scale, offset, pos, step, swing, earliest });
+    }
+    upcoming.sort((a, b) => a.earliest - b.earliest || a.page - b.page);
+    for (const { page, track, pattern, length, scale, offset, pos, step, swing, earliest } of upcoming) {
+      const cycleTicks = length * scale;
+      const last = this.isLastTrigIteration(page, clockTick, offset, cycleTicks);
+      const result = this.visitTrig(page, pattern, pos, offset, cycleTicks, last);
+      this.trigPlayback[page].early = { pattern, offset, pos, rule: step.trig, step: structuredClone(step), result };
+      if (!result.passed) continue;
+      const duration = externalStepMs ? externalStepMs * scale : this.stepDurationMs(scale);
+      this.emitConditionalStep(midiEvents, { page, pattern, step, result, baseTick, swing, duration, early: true });
+      if (track.parameterLanes.some(Boolean)) {
+        parameterVisits.push({
+          type: "parameter_step", page, pattern: track.active_pattern, step: pos, length,
+          hasNote: track.sequencerType !== "cc", tick: baseTick + earliest, baseTick,
+          stepTicks: TICKS_PER_STEP_INT * scale, swingTicks
+        });
+      }
+    }
+  }
+
   tick(follow = false, externalStepMs = null, transportTick = null) {
     const barChanges = [];
     const barPlayheadChanges = [];
@@ -3784,14 +3992,7 @@ export class SGridState {
     const swingTicks = Math.round(TICKS_PER_STEP_INT * swingAmount);
     const launcherStep = currentTick % LAUNCHER_PARAMETER_LENGTH;
     this.playheads[0] = launcherStep;
-    this.launcherParameters.forEach((track, index) => {
-      if (!track.parameterLanes[0]) return;
-      parameterVisits.push({
-        type: "parameter_step", page: LAUNCHER_PARAMETER_PAGE + index, pattern: 1,
-        step: launcherStep, length: LAUNCHER_PARAMETER_LENGTH, hasNote: false,
-        tick: baseTick + (launcherStep % 2 ? swingTicks : 0), baseTick, stepTicks: TICKS_PER_STEP_INT, swingTicks
-      });
-    });
+    if (this.launcherTrigTicks === 0) this.launcherTrigTicks = currentTick;
     for (let p = 1; p <= 8; p++) {
       const page = this.pages[p];
       if (!page) continue;
@@ -3800,17 +4001,15 @@ export class SGridState {
       if (page.pending_pattern && (isGlobalBarBoundary || (this.pendingPatternTick[p] != null && currentTick >= this.pendingPatternTick[p]))) {
         const nextPat = page.patterns[page.pending_pattern];
         if (nextPat) {
-          const prevIdx = page.active_pattern;
           page.active_pattern = page.pending_pattern;
           parameterContextChanged = true;
           page.pending_pattern = null;
           this.pendingPatternTick[p] = null;
           page.patterns[page.active_pattern].barView = 0;
-          const prevPat = page.patterns[prevIdx];
-          // if (prevPat) prevPat.muted = false; // legacy mute cleanup
           this.playheads[p] = 0;
           this.pageTicks[p] = 0;
           this.pageTickPos[p] = -1;
+          this.resetTrackTrigPlayback(p);
           patternSwitches.push({ page: p, active: page.active_pattern });
           barChanges.push({ page: p, pattern: page.active_pattern, bar: 0 });
         }
@@ -3832,12 +4031,13 @@ export class SGridState {
               this.pageTicks[p] = 0;
               this.pageTickPos[p] = -1;
               this.playheads[p] = 0;
+              this.resetTrackTrigPlayback(p);
             }
           }
         }
       }
 
-      let pat = page.patterns[page.active_pattern];
+      const pat = page.patterns[page.active_pattern];
       if (!pat) continue;
       if (page.sequencerStopped) {
         continue; // skip processing while stopped; playhead stays parked
@@ -3849,55 +4049,67 @@ export class SGridState {
       const prevPos = this.pageTickPos[p] ?? -1;
       const canWrapSlide = prevPos === (len - 1);
       this.pageTicks[p] = currentTicks + 1;
+      const stepChanged = prevPos !== stepPos;
+      const singleStepLoop = len === 1 && currentTicks % scaleFactor === 0;
+      const programmedStep = pat.steps[stepPos];
+      if (!stepChanged && !singleStepLoop) continue;
+      const playback = this.trigPlayback[p];
+      const early = playback?.early?.pattern === pat && playback.early.offset === currentTicks
+        && playback.early.pos === stepPos
+        ? playback.early : null;
+      if (playback?.early) delete playback.early;
+      const conditional = !!(programmedStep?.trig || early);
+      const cycleTicks = len * scaleFactor;
+      const last = this.isLastTrigIteration(p, currentTick, currentTicks, cycleTicks);
+      const result = early?.result ?? this.visitTrig(p, pat, stepPos, currentTicks, cycleTicks, last);
+      this.recordTrigIndicator(p, pat, stepPos, currentTicks, cycleTicks, early?.rule ?? programmedStep?.trig, result);
       let parameterVisit;
-      if ((prevPos !== stepPos || (len === 1 && currentTicks % scaleFactor === 0)) && page.parameterLanes.some(Boolean)) {
+      if (result.passed && !early && page.parameterLanes.some(Boolean)) {
         parameterVisit = {
           type: "parameter_step", page: p, pattern: page.active_pattern, step: stepPos, length: len,
-          hasNote: prevPos !== stepPos && page.sequencerType !== "cc" && !!pat.steps[stepPos]?.on,
+          hasNote: (stepChanged || conditional) && page.sequencerType !== "cc" && !!programmedStep?.on,
           tick: baseTick + (stepPos % 2 ? swingTicks : 0), baseTick, stepTicks: TICKS_PER_STEP_INT * scaleFactor,
           swingTicks, firstStepTicks: (scaleFactor - currentTicks % scaleFactor) * TICKS_PER_STEP_INT
         };
         parameterVisits.push(parameterVisit);
       }
-      if (prevPos === stepPos) {
-        continue; // no new step to process this tick at this scale
-      }
+      if (!stepChanged && !conditional) continue;
       const currentBar = Math.floor(stepPos / 16);
       const prevBar = prevPos >= 0 ? Math.floor(prevPos / 16) : null;
       if (prevBar == null || currentBar !== prevBar) {
         barPlayheadChanges.push({ page: p, pattern: page.active_pattern, bar: currentBar });
       }
-      // skip a step if it was merged by a previous slide-to-same-note (mono only)
-      const skipCurrentStep = this.skipNextNote && this.skipNextNote[p] === stepPos;
-      if (skipCurrentStep) {
-        delete this.skipNextNote[p];
-        this.pageTickPos[p] = stepPos;
-        this.playheads[p] = stepPos;
-      }
       this.pageTickPos[p] = stepPos;
       this.playheads[p] = stepPos;
       const pos = stepPos;
-      const step = pat.steps[pos];
-      const nextStep = pat.steps[(pos + 1) % len];
-      const prevStep = pat.steps[(pos - 1 + len) % len];
+      const next = pat.steps[(pos + 1) % len];
+      const previous = pat.steps[(pos - 1 + len) % len];
+      // A conditional boundary starts its own note. An earlier gate or glide
+      // cannot play or consume a trig before the condition has been evaluated.
+      const nextStep = !next?.trig && next;
+      const prevStep = !previous?.trig && !conditional && previous;
+      const step = next?.trig
+        ? { ...programmedStep, slide: false, mdSlide: false, chain: false, tie: false, noteSlides: {} }
+        : programmedStep;
       const seqTypePlay = page.sequencerType || "mono";
-      const skipMdNote = (seqTypePlay === "mdtonal" && this.skipNextMDNote && this.skipNextMDNote[p] === pos);
-      if (parameterVisit && (skipCurrentStep || skipMdNote)) parameterVisit.hasNote = false;
-      if (skipMdNote) {
-        delete this.skipNextMDNote[p];
-      }
+      const skipCurrentStep = this.skipNextNote?.[p] === pos;
+      const skipMdNote = seqTypePlay === "mdtonal" && this.skipNextMDNote[p] === pos;
+      if (parameterVisit && (skipCurrentStep || skipMdNote) && !conditional) parameterVisit.hasNote = false;
+      if (skipCurrentStep) delete this.skipNextNote[p];
+      if (skipMdNote) delete this.skipNextMDNote[p];
       const baseDur = externalStepMs ? (externalStepMs * scaleFactor) : this.stepDurationMs(scaleFactor);
       const swingOffsetTicks = pos % 2 === 1 ? swingTicks : 0;
       const chan = clamp(this.midi[p]?.channel || 1, 1, 16);
-      // Legacy mute path kept for reference:
-      // if (page.muted) {
-      //   // advance playhead but skip emitting notes
-      // } else if (seqTypePlay === "mdtonal") { ... }
-      if (!skipCurrentStep) {
+      if (conditional) {
+        this.emitConditionalStep(midiEvents, {
+          page: p, pattern: pat, step: early?.step ?? programmedStep, result, baseTick, swing: swingOffsetTicks,
+          duration: baseDur, alreadyScheduled: !!early
+        });
+      } else if (!skipCurrentStep) {
         if (seqTypePlay === "mdtonal") {
           if (step?.on) {
             const trackCfg = this.mdTrackConfig(p);
-            const pageTranspose = this.pages[p]?.transpose || 0;
+            const pageTranspose = page.transpose || 0;
             const value = this.mdCCFromDegree(step.degree || 0, pageTranspose, step.octave || 0);
             const microOffset = this.getNoteMicroOffset(step, step.degree || 0, seqTypePlay);
             const eventTick = baseTick + swingOffsetTicks + microOffset;
@@ -3994,12 +4206,12 @@ export class SGridState {
               // DO NOT CHANGE LOGIC: TD-3 slide playback behavior depends on this exact block.
               const pageTranspose = this.pages[p].transpose || 0;
               const pitchCur = this.calcPitch(pat.root || 0, mode, step.degree || 0, step.octave || 0) + pageTranspose;
-              const lastStep = pos === 0 ? pat.steps[len - 1] : null;
+              const lastStep = pos === 0 ? prevStep : null;
               const wrapSlidesHere = pos === 0 && canWrapSlide && lastStep?.on && lastStep.slide
                 && (this.calcPitch(pat.root || 0, mode, lastStep.degree || 0, lastStep.octave || 0) + pageTranspose) === pitchCur;
               const prevSlidesHere = (pos > 0 && prevStep?.on && (prevStep?.slide || prevStep?.chain)) || wrapSlidesHere;
               const isSlideStart = step.slide || step.chain;
-              const chainLen = step.chain ? this.slideChainLength(pat, pos, { seqType: "mono" }) : (step.slide ? 2 : 1);
+              const chainLen = step.chain ? this.slideChainLength(pat, pos, { seqType: "mono", stopAtTrig: true }) : (step.slide ? 2 : 1);
               const noteVel = step.accent ? 120 : 96;
               const microOffset = this.getNoteMicroOffset(step, step.degree || 0, seqTypePlay);
               const eventTick = baseTick + swingOffsetTicks + microOffset;
@@ -4106,7 +4318,7 @@ export class SGridState {
             degrees.forEach((deg) => {
               if (seqTypePlay === "poly") {
                 const octave = this.getNoteOctave(step, deg);
-                const lastStep = pos === 0 ? pat.steps[len - 1] : null;
+                const lastStep = pos === 0 ? prevStep : null;
                 const wrapSlidesHere = pos === 0 && canWrapSlide && lastStep?.on && this.hasPolyNoteSlide(lastStep, deg)
                   && Array.isArray(lastStep.notes) && lastStep.notes.includes(deg)
                   && this.getNoteOctave(lastStep, deg) === octave;
@@ -4123,7 +4335,7 @@ export class SGridState {
                 const eventTick = baseTick + swingOffsetTicks + microOffset;
                 const emit = microOffset >= 0;
                 const hasChain = this.hasPolyNoteSlide(step, deg);
-                const chainLen = hasChain ? this.slideChainLength(pat, pos, { seqType: "poly", degree: deg }) : 1;
+                const chainLen = hasChain ? this.slideChainLength(pat, pos, { seqType: "poly", degree: deg, stopAtTrig: true }) : 1;
                 const chainDurMs = baseDur * Math.max(1, chainLen);
                 const durMs = hasChain
                   ? Math.max(1, Math.round(chainDurMs - this.noteOffEpsilonMs))
@@ -4181,10 +4393,14 @@ export class SGridState {
         }
       }
       const nextPos = (pos + 1) % len;
-      const nextStepObj = pat.steps[nextPos];
+      const upcoming = pat.steps[nextPos];
+      const following = pat.steps[(nextPos + 1) % len];
+      const nextStepObj = !upcoming?.trig && following?.trig
+        ? { ...upcoming, slide: false, mdSlide: false, chain: false, tie: false, noteSlides: {} }
+        : upcoming;
       const nextSwingOffsetTicks = nextPos % 2 === 1 ? swingTicks : 0;
       const nextBaseTick = baseTick + TICKS_PER_STEP_INT;
-      if (nextStepObj?.on) {
+      if (nextStepObj?.on && !nextStepObj.trig) {
         if (seqTypePlay === "mdtonal") {
           if (!(this.skipNextMDNote && this.skipNextMDNote[p] === nextPos)) {
             const trackCfg = this.mdTrackConfig(p);
@@ -4266,7 +4482,7 @@ export class SGridState {
               && (this.calcPitch(pat.root || 0, mode, step.degree || 0, step.octave || 0) + pageTranspose) === pitchCur;
             const prevSlidesHere = (nextPos > 0 && step?.on && (step?.slide || step?.chain)) || wrapSlidesHere;
             const isSlideStart = nextStepObj.slide || nextStepObj.chain;
-            const chainLen = nextStepObj.chain ? this.slideChainLength(pat, nextPos, { seqType: "mono" }) : (nextStepObj.slide ? 2 : 1);
+            const chainLen = nextStepObj.chain ? this.slideChainLength(pat, nextPos, { seqType: "mono", stopAtTrig: true }) : (nextStepObj.slide ? 2 : 1);
             const noteVel = nextStepObj.accent ? 120 : 96;
             const microOffset = this.getNoteMicroOffset(nextStepObj, nextStepObj.degree || 0, seqTypePlay);
             if (microOffset < 0 && !(this.skipNextNote && this.skipNextNote[p] === nextPos)) {
@@ -4379,7 +4595,7 @@ export class SGridState {
                 const pageTranspose = this.pages[p].transpose || 0;
                 const pitch = this.calcPitch(pat.root || 0, mode, deg || 0, octave) + pageTranspose;
                 const hasChain = this.hasPolyNoteSlide(nextStepObj, deg);
-                const chainLen = hasChain ? this.slideChainLength(pat, nextPos, { seqType: "poly", degree: deg }) : 1;
+                const chainLen = hasChain ? this.slideChainLength(pat, nextPos, { seqType: "poly", degree: deg, stopAtTrig: true }) : 1;
                 const chainDurMs = baseDur * Math.max(1, chainLen);
                 const durMs = hasChain
                   ? Math.max(1, Math.round(chainDurMs - this.noteOffEpsilonMs))
@@ -4431,6 +4647,21 @@ export class SGridState {
       }
       // pattern/mute changes handled before step processing for tighter LED alignment
     }
+    this.launcherParameters.forEach((track, index) => {
+      if (!track.parameterLanes[0]) return;
+      const page = LAUNCHER_PARAMETER_PAGE + index;
+      const pat = track.patterns[1];
+      const result = this.visitTrig(page, pat, launcherStep, this.launcherTrigTicks, LAUNCHER_PARAMETER_LENGTH);
+      if (!result.passed) return;
+      parameterVisits.push({
+        type: "parameter_step", page, pattern: 1,
+        step: launcherStep, length: LAUNCHER_PARAMETER_LENGTH, hasNote: false,
+        tick: baseTick + (launcherStep % 2 ? swingTicks : 0), baseTick, stepTicks: TICKS_PER_STEP_INT, swingTicks
+      });
+    });
+    this.queueEarlyConditionalTrigs(midiEvents, parameterVisits, (currentTick + 1) % 1024,
+      baseTick + TICKS_PER_STEP_INT, swingTicks, externalStepMs);
+    this.launcherTrigTicks++;
     this.tickCount = (this.tickCount + 1) % 1024;
     if (follow) {
       barChanges.push(...this.applyFollowToPlayhead());
@@ -4456,14 +4687,14 @@ export class SGridState {
     return changes;
   }
 
-  mdCCFromDegree(degree, transpose = 0, octave = 0) {
+  mdCCFromDegree(degree, transpose = 0, octave = 0, clampPitch = false) {
     const deg = clamp(Math.round(degree || 0), 0, 6);
     const mode = (this.scale && this.scale.mode) || "major";
     const pitch = this.calcPitch(0, mode, deg, octave || 0) + (transpose || 0) - 12; // transpose down one octave, plus page transpose
     const midi = Math.round(pitch || 0);
     // map pitch 25 (C#1) .. 88 (E6) to even CC values 0..126
-    if (midi < 25 || midi > 88) return null;
-    return (midi - 25) * 2;
+    if (!clampPitch && (midi < 25 || midi > 88)) return null;
+    return (clamp(midi, 25, 88) - 25) * 2;
   }
 
   mdTrackConfig(page) {
@@ -4675,6 +4906,7 @@ export class SGridState {
     let idx = startIdx;
     while (span < len) {
       const cur = pat.steps[idx];
+      if (opts.stopAtTrig && pat.steps[idx + 1]?.trig) break;
       if (seqType === "mono") {
         if (!cur?.chain) break;
         const nextIdx = idx + 1;
@@ -4731,6 +4963,8 @@ export class SGridState {
   applyMoveOrCopyToStep(step, move, targetDeg, nextOct, opts = {}) {
     if (!step) return;
     const isPoly = move.info.seqType === "poly" || move.info.seqType === "drum";
+    if (move.info.trig) step.trig = normalizeTrig(move.info.trig);
+    else if (!isPoly && step.on) delete step.trig;
     if (isPoly) delete step.octaveOrigins?.[targetDeg];
     else delete step.octaveOrigins;
     if (move.info.octaveOrigin != null) {

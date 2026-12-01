@@ -8,7 +8,7 @@
   <title>studio:grid</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
   <!-- Icon set -->
   <link rel="stylesheet" href="./iconoir.css" />
   <link rel="stylesheet" href="./style.css" />
@@ -69,7 +69,7 @@
           </div>
         </div>
         <div class="top-actions">
-          <button id="new-set" class="icon-btn" title="New set"><i class="iconoir-empty-page"
+          <button id="new-set" class="icon-btn" title="New set"><i class="iconoir-media-video-plus"
               aria-hidden="true"></i></button>
           <button id="import" class="icon-btn" title="Load set"><i class="iconoir-upload" aria-hidden="true"></i></button>
           <button id="export" class="icon-btn" title="Save set"><i class="iconoir-floppy-disk"
@@ -183,6 +183,7 @@
                 </div>
               </label>
             </div>
+            <div id="launcher-fill-slot" class="hidden"></div>
           </div>
           <div class="grid-wrap">
             <div class="drum-notes" id="drum-notes">
@@ -205,7 +206,7 @@
                 aria-label="Drum row 7 note" />
             </div>
             <div class="scale-notes hidden" id="scale-notes" aria-hidden="true"></div>
-            <canvas id="grid" width="640" height="320"></canvas>
+            <canvas id="grid" class="note-label" width="640" height="320"></canvas>
             <div id="note-scrollbar" class="note-scrollbar hidden" role="scrollbar" tabindex="0"
               aria-label="Note rows" aria-controls="grid" aria-orientation="vertical"
               aria-valuemin="-14" aria-valuemax="14" aria-valuenow="0">
@@ -229,7 +230,10 @@
                 </div>
               </div>
             </div>
-            <button id="parameter-step-menu" type="button" hidden>Slide</button>
+            <div id="parameter-step-menu" class="context-menu" hidden>
+              <button type="button" data-slide>Slide</button>
+              <button type="button" data-conditions>Conditions…</button>
+            </div>
           </section>
           <div class="pattern-toolbar">
             <div id="pattern-row" class="pattern-tabs"></div>
@@ -278,11 +282,16 @@
               <div class="pattern-controls-right">
                 <div class="bar-row-wrap" id="bar-row-label">
                   <label><span class="label-text">Bar</span></label>
-                  <div class="bar-row" id="bar-row"></div>
+                  <div class="bar-row">
+                    <div class="bar-numbers" id="bar-row"></div>
+                    <button id="follow-btn" class="follow-btn" type="button" title="Follow playhead"
+                      aria-label="Follow playhead" aria-pressed="false">
+                      <i class="iconoir-play-solid" aria-hidden="true"></i>
+                    </button>
+                  </div>
                 </div>
-                <button id="follow-btn" class="icon-btn follow-btn" type="button" title="Follow playhead">
-                  <i class="iconoir-arrow-right-circle" aria-hidden="true"></i>
-                </button>
+                <button id="fill-btn" type="button" class="fill-btn" aria-pressed="false"
+                  title="Click to latch Fill, or hold for momentary Fill">FILL</button>
               </div>
             </div>
           </div>
@@ -699,6 +708,7 @@
 
     <!-- Note context menu -->
     <div id="note-menu" class="context-menu hidden">
+      <button id="note-menu-conditions">Conditions…</button>
       <button id="note-menu-accent">Accent</button>
       <button id="note-menu-slide">Slide</button>
       <button id="note-menu-chain">Create Chain</button>
@@ -707,6 +717,43 @@
 
     <pre id="log" class="hidden"></pre>
   </div>
+  <dialog id="trig-editor" class="modal" aria-labelledby="trig-editor-title">
+    <form class="modal-body">
+      <header class="modal-head"><h4 id="trig-editor-title">Trig conditions</h4></header>
+      <fieldset data-gate>
+        <legend>Execution</legend>
+        <label>Condition <select aria-label="Execution condition"></select></label>
+        <div data-cycle hidden>
+          <div class="trig-cycle-row" role="group" aria-label="Iteration A">
+            <span aria-hidden="true">A</span><div data-cycle-a></div>
+          </div>
+          <div class="trig-cycle-row" role="group" aria-label="Cycle length B">
+            <span aria-hidden="true">B</span><div data-cycle-b></div>
+          </div>
+        </div>
+        <label data-probability hidden>Probability (%) <input type="number" required value="100" min="0" max="100"></label>
+      </fieldset>
+      <label class="trig-pitch-toggle"><input type="checkbox" name="pitchEnabled"> Pitch condition</label>
+      <fieldset data-pitch hidden>
+        <legend>Pitch change</legend>
+        <label>Condition <select aria-label="Pitch change condition"></select></label>
+        <div data-cycle hidden>
+          <div class="trig-cycle-row" role="group" aria-label="Iteration A">
+            <span aria-hidden="true">A</span><div data-cycle-a></div>
+          </div>
+          <div class="trig-cycle-row" role="group" aria-label="Cycle length B">
+            <span aria-hidden="true">B</span><div data-cycle-b></div>
+          </div>
+        </div>
+        <label data-probability hidden>Probability (%) <input type="number" required value="100" min="0" max="100"></label>
+        <label>Semitones (+/−) <input name="semitones" type="number" required value="12" min="-127" max="127"></label>
+      </fieldset>
+      <footer class="modal-actions">
+        <button type="button" class="btn ghost" data-cancel>Cancel</button>
+        <button type="submit" class="btn primary">Apply</button>
+      </footer>
+    </form>
+  </dialog>
   <dialog id="adapter-reconnect" class="modal" aria-labelledby="adapter-reconnect-title">
     <div class="modal-body">
       <header class="modal-head"><h4 id="adapter-reconnect-title">Reconnect adapters</h4></header>

@@ -10,7 +10,7 @@ const laneKey = (page, lane) => `${page}/${lane}`;
 const baselineKey = (lane) => JSON.stringify([lane.id, parameterAddressKey(lane), lane.baseline]);
 const feedbackKey = (lane) => JSON.stringify([lane.inputId, lane.inputChannel, lane.inputCC]);
 const traversalKey = (track, swing) => JSON.stringify([
-  track?.pattern, track?.length, track?.scale, swing, track?.steps[track.pattern]
+  track?.pattern, track?.length, track?.scale, swing, track?.steps[track.pattern], track?.trigs?.[track.pattern]
 ]);
 
 // The renderer already owns MIDI ports and clock resolution. Keep that wiring
@@ -218,7 +218,7 @@ export class ParameterPlayback {
     track.lanes.forEach((lane, index) => {
       if (!lane) return;
       this.engine.visit(laneKey(page, index), {
-        step, length, hasNote, position: tick, positionAfter, steps: track.steps[pattern]?.[index] || {}
+        step, length, hasNote, position: tick, positionAfter, trigs: track.trigs?.[pattern], steps: track.steps[pattern]?.[index] || {}
       });
     });
   }

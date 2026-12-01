@@ -1,3 +1,4 @@
+import { mountFill, mountTrigEditor, trigKeyLabel } from "./trig-ui.js";
 import { AudioEventScheduler } from "./scheduler.js";
 import { ParameterPlayback } from "./parameter-playback.js";
 import { mountParameterUI } from "./parameter-ui.js";
@@ -44,7 +45,6 @@ const CANVAS_WIDTH = WIDTH * CELL_SIZE + (WIDTH - 1) * CELL_GAP;
 const CANVAS_HEIGHT = HEIGHT * CELL_SIZE + (HEIGHT - 1) * CELL_GAP;
 const BASE_WINDOW_WIDTH = 1080;
 const BASE_WINDOW_HEIGHT = 690;
-const LABEL_FONT = "400 8px 'Inter', sans-serif";
 const DEVICE_COLOR_TOKENS = ["--dev-1", "--dev-2", "--dev-3", "--dev-4", "--dev-5", "--dev-6", "--dev-7", "--dev-8"];
 let deviceColorPalette = [];
 const BASE_DEFAULT_DEVICE_COLOR = getCssVar("--dev-3") || getCssVar("--dev-1") || resolveCssColorVar("--fg");
@@ -221,6 +221,10 @@ let midiSettings = Array.from({ length: 9 }, () => ({ outId: "", channel: 1 }));
 let lastTabsRenderKey = "";
 
 const canvas = document.getElementById("grid");
+const noteLabelStyle = getComputedStyle(canvas);
+const noteLabelFont = `${noteLabelStyle.fontWeight} ${noteLabelStyle.fontSize} ${noteLabelStyle.fontFamily}`;
+const noteLabelLineHeight = parseFloat(noteLabelStyle.lineHeight);
+document.fonts.load(noteLabelFont).then(renderFrameIfReady, () => {});
 let niGridMirrorEnabled = false;
 let niGridMirrorCanvas;
 let niGridMirrorTimer;
@@ -538,6 +542,9 @@ const scaleNotesWrap = document.getElementById("scale-notes");
 const deviceToolbar = document.querySelector(".device-toolbar");
 const patternToolbar = document.querySelector(".pattern-toolbar");
 const followBtn = document.getElementById("follow-btn");
+const fillBtn = document.getElementById("fill-btn");
+const patternFillSlot = fillBtn.parentElement;
+const launcherFillSlot = document.getElementById("launcher-fill-slot");
 const copyPatternBtn = document.getElementById("copy-pattern-btn");
 const copyBarBtn = document.getElementById("copy-bar-btn");
 const pasteBtn = document.getElementById("paste-btn");
@@ -990,7 +997,6 @@ let isomorphicLayout = { base: 48, stepX: 1, stepY: 3 };
 const BLANK_FRAME = new Array(WIDTH * HEIGHT).fill(0);
 let launcherFrame = BLANK_FRAME;
 let suppressFrameUntilNext = Array(9).fill(false);
-let overlays = Array.from({ length: 9 }, () => []);
 const octaveAnchors = Array.from({ length: 9 }, () => new Set());
 let transposes = Array.from({ length: 9 }, () => 0);
 const NOTE_VIEW_ROW_SHIFT_MIN = -14;
@@ -999,43 +1005,6 @@ const NOTE_SCROLLBAR_THUMB_FRACTION = 1 / 5;
 let noteViewOffsets = Array.from({ length: 9 }, () => 0);
 const noteViewPitches = Array.from({ length: 9 }, () => []);
 let noteScrollbarDrag = null;
-
-function applyOctaveOverlaysSnapshot(snapshot) {
-  if (!Array.isArray(snapshot)) return;
-  const prevOverlays = overlays;
-  if (!ENABLE_OCTAVE_SHIFTING) {
-    overlays = Array.from({ length: 9 }, (_, idx) => {
-      const micros = Array.isArray(prevOverlays?.[idx])
-        ? prevOverlays[idx].filter((o) => o?.kind === "micro")
-        : [];
-      return micros;
-    });
-    return;
-  }
-  overlays = Array.from({ length: 9 }, (_, idx) => {
-    const list = Array.isArray(snapshot[idx]) ? snapshot[idx] : [];
-    return list
-      .filter((o) => Number.isFinite(o?.x) && Number.isFinite(o?.y) && Number.isFinite(o?.octave))
-      .map((o) => {
-        return {
-          x: o.x,
-          y: o.y,
-          kind: "octave",
-          text: o.octave > 0 ? `+${o.octave}` : `${o.octave}`
-        };
-      });
-  }).map((octs, idx) => {
-    const micros = Array.isArray(prevOverlays?.[idx])
-      ? prevOverlays[idx].filter((o) => o?.kind === "micro")
-      : [];
-    return octs.concat(micros);
-  });
-}
-
-function clearNumericOverlays(pageIdx) {
-  if (!overlays[pageIdx]) return;
-  overlays[pageIdx] = overlays[pageIdx].filter((o) => !/^[-+]?\d/.test(o.text));
-}
 
 function resetOctaveOverlayUI() {
   if (octaveAnchorPress) clearTimeout(octaveAnchorPress.timer);
@@ -1079,6 +1048,8 @@ const NON_DIRTY_WS_TYPES = new Set([
   "get_steps_state",
   "begin_note_press",
   "finish_note_press",
+  "fill_hold",
+  "fill_latch",
   "preview_shorten_chain",
   "copy_bar",
   "copy_pattern",
@@ -1498,6 +1469,24 @@ function buildScaleSelectors() {
   }
 }
 
+const sendTrigControl = (message) => {
+  if (ws?.readyState !== WebSocket.OPEN) return false;
+  ws.send(JSON.stringify(message));
+  return true;
+};
+const updateFillUI = mountFill(sendTrigControl);
+
+function readTrig(page, pattern, step) {
+  return parameterConfig?.tracks[page]?.trigs?.[pattern]?.[step];
+}
+
+const openTrigEditor = mountTrigEditor({ read: readTrig, send: sendTrigControl });
+
+function editTrig(target) {
+  const pitched = !isLauncherParameterPage(target.page) && sequencerTypes[target.page] !== "cc";
+  openTrigEditor(target, { pitched });
+}
+
 function connectWS() {
   ws = new WebSocket(WS_URL);
   const rawSend = ws.send.bind(ws);
@@ -1629,9 +1618,6 @@ function connectWS() {
       }
       if (msg.deviceHasData) deviceHasData = msg.deviceHasData;
       if (msg.deviceStopped) deviceStopped = msg.deviceStopped;
-      if (Array.isArray(msg.octaveOverlays)) {
-        applyOctaveOverlaysSnapshot(msg.octaveOverlays);
-      }
       if (patternControlActive || (!msg.patternControlMode && targetPage === currentPage)) {
         renderFrame(frames[currentPage]);
       }
@@ -1732,9 +1718,6 @@ function connectWS() {
           return Math.max(1, Math.min(16, Math.round(val)));
         });
       }
-      if (Array.isArray(msg.octaveOverlays)) {
-        applyOctaveOverlaysSnapshot(msg.octaveOverlays);
-      }
       if (typeof msg.currentPage === "number") {
         serverCurrentPage = msg.currentPage;
         if (Array.isArray(msg.noteViewPitches)) noteViewPitches[serverCurrentPage] = msg.noteViewPitches;
@@ -1769,9 +1752,6 @@ function connectWS() {
         queueUndoSnapshot({ force: true, replace: true });
       }
     } else if (msg.type === "page_change") {
-      if (Array.isArray(msg.octaveOverlays)) {
-        applyOctaveOverlaysSnapshot(msg.octaveOverlays);
-      }
       if (typeof msg.page === "number") {
         serverCurrentPage = msg.page;
       }
@@ -1798,12 +1778,6 @@ function connectWS() {
       updateSwing(swing, { broadcast: false });
     } else if (msg.type === "octave_overlay") {
       handleOctaveOverlayMessage(msg);
-    } else if (msg.type === "micro_overlay") {
-      handleMicroOverlayMessage(msg);
-    } else if (msg.type === "accent_overlay") {
-      handleAccentOverlayMessage(msg);
-    } else if (msg.type === "slide_overlay") {
-      handleSlideOverlayMessage(msg);
     } else if (msg.type === "grid_note_edited") {
       if (receivedStateOnce) {
         setDirty(true);
@@ -1937,10 +1911,6 @@ function connectWS() {
           applyPatternScaleUI();
           renderBarRow();
         }
-        if (Array.isArray(msg.octaveOverlays)) {
-          applyOctaveOverlaysSnapshot(msg.octaveOverlays);
-          if (msg.page === currentPage) renderFrame(frames[currentPage]);
-        }
         renderDeviceTabProgressFrame();
       }
     } else if (msg.type === "pattern_length") {
@@ -1968,10 +1938,6 @@ function connectWS() {
         barViews[msg.page][msg.pattern] = msg.bar;
         if (msg.page === currentPage) renderBarRow();
       }
-      if (Array.isArray(msg.octaveOverlays)) {
-        applyOctaveOverlaysSnapshot(msg.octaveOverlays);
-        if (msg.page === currentPage) renderFrame(frames[currentPage]);
-      }
     } else if (msg.type === "pattern_control") {
       setPatternLauncherActive(!!msg.enabled);
       if (!patternControlActive) {
@@ -1982,9 +1948,6 @@ function connectWS() {
       applyPatternLauncherTypeUI();
       renderTabs();
       renderDeviceTabProgressFrame();
-      if (Array.isArray(msg.octaveOverlays)) {
-        applyOctaveOverlaysSnapshot(msg.octaveOverlays);
-      }
       renderFrame(frames[currentPage]);
     } else if (msg.type === "pattern_control_latch") {
       patternControlLatch = !!msg.enabled;
@@ -2091,6 +2054,8 @@ function connectWS() {
       setDirty(true);
       queueUndoSnapshot();
       parameterUI?.deviceSaved();
+    } else if (msg.type === "fill_state") {
+      updateFillUI(msg);
     } else if (msg.type === "parameter_config") {
       parameterConfig = msg.config;
       const sent = configureParameterPlayback(parameterConfig, msg);
@@ -2100,7 +2065,7 @@ function connectWS() {
         ws.send(JSON.stringify({ type: "parameter_preview_result", preview: msg.preview, sent }));
       }
       refreshParameterInputs();
-      parameterUI?.render();
+      renderFrame(frames[currentPage]);
       parameterUI?.updateStatus();
       showUnavailableLiveTarget();
     } else if (msg.type === "parameter_output_owner") {
@@ -3023,90 +2988,79 @@ function renderFrame(frame) {
 
   drawNoteChains(shortening, fgColor);
 
-  // overlays
-  const now = Date.now();
-  const currentOverlays = overlays[currentPage] || [];
-  const octaveEnabled = ENABLE_OCTAVE_SHIFTING;
-  // keep numeric octave overlays persistent only when octave shifting is enabled; micro overlays expire
-  const filtered = currentOverlays.filter((o) => {
-    const isNumeric = /^[-+]?\d/.test(o.text);
-    const isOctaveOverlay = o.kind === "octave";
-    const drawY = getOverlayDrawY(o);
-    if (drawY < 0 || drawY >= HEIGHT) return false;
-    if (!octaveEnabled && (isOctaveOverlay || (isNumeric && o.kind !== "micro"))) return false;
-    if (Number.isFinite(o.expiresAt) && now > o.expiresAt) return false;
-    const level = displayFrame[drawY * WIDTH + o.x] || 0;
-    if (o.kind === "micro") return true;
-    if (!isNumeric && level <= 0) return false;
-    if (isNumeric) return octaveEnabled;
-    return (now - (o.ts || now)) < 1500;
-  });
-  overlays[currentPage] = filtered;
-  const combinedOverlays = new Map();
-  const singleOverlays = [];
-  overlays[currentPage].forEach((o) => {
-    const drawY = getOverlayDrawY(o);
-    const isNumeric = octaveEnabled && /^[-+]?\d/.test(o.text);
-    const isMicro = o.kind === "micro";
-    if (isMicro || isNumeric) {
-      const key = `${o.x}:${drawY}`;
-      const entry = combinedOverlays.get(key) || {
-        x: o.x,
-        microText: null,
-        octaveText: null,
-        microDrawY: null,
-        octaveDrawY: null
-      };
-      if (isMicro) {
-        entry.microText = o.text;
-        entry.microDrawY = drawY;
-      } else {
-        entry.octaveText = o.text;
-        entry.octaveDrawY = drawY;
-      }
-      combinedOverlays.set(key, entry);
-      return;
-    }
-    singleOverlays.push({ x: o.x, drawY, text: o.text, useSurface: false });
-  });
-  const overlayRenderList = [];
-  combinedOverlays.forEach((entry) => {
-    const microText = entry.microText;
-    const octaveText = entry.octaveText;
-    const microVal = Number(microText ?? 0);
-    const octaveVal = Number(octaveText ?? 0);
-    if (!octaveEnabled) {
-      if (microText == null || microVal === 0) return;
-      const drawY = entry.microDrawY;
-      if (!Number.isFinite(drawY)) return;
-      overlayRenderList.push({ x: entry.x, drawY, text: microText, useSurface: true });
-      return;
-    }
-    if (microVal === 0 && octaveVal === 0) return;
-    const text = microVal && octaveVal ? `${microText} | ${octaveText}` : (microVal ? microText : octaveText);
-    const drawY = Number.isFinite(entry.octaveDrawY) ? entry.octaveDrawY : entry.microDrawY;
-    if (!Number.isFinite(drawY)) return;
-    overlayRenderList.push({ x: entry.x, drawY, text, useSurface: true });
-  });
-  overlayRenderList.push(...singleOverlays);
-  overlayRenderList.forEach((o) => {
-    if (isShortenedChainCell(shortening, o.x, o.drawY)) return;
-    ctx.save();
-    const px = o.x * (CELL_SIZE + CELL_GAP);
-    const py = o.drawY * (CELL_SIZE + CELL_GAP);
-    ctx.translate(px, py);
-    ctx.fillStyle = o.useSurface
-      ? (getCssVar("--surface") || getCssVar("--label"))
-      : (getCssVar("--label") || getCssVar("--muted"));
-    ctx.font = LABEL_FONT;
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-    ctx.fillText(o.text, CELL_SIZE / 2, CELL_SIZE / 2);
-    ctx.restore();
-  });
-
   drawGridPlayhead(displayFrame, keyPalette, bar);
+  drawTrigKeyLabels(displayFrame, keyPalette, patIdx, bar, len, shortening);
   queueNiGridFrame();
+}
+
+const trigInkByPalette = new WeakMap();
+
+function trigInkColors(palette) {
+  if (!trigInkByPalette.has(palette)) {
+    // Resolve color-mix and other CSS color formats to the same sRGB pixels used by the key canvas.
+    const sample = document.createElement("canvas");
+    sample.width = palette.length;
+    sample.height = 1;
+    const context = sample.getContext("2d");
+    palette.forEach((color, index) => {
+      context.fillStyle = color;
+      context.fillRect(index, 0, 1, 1);
+    });
+    const pixels = context.getImageData(0, 0, sample.width, 1).data;
+    const colors = palette.map((_, index) => {
+      const [r, g, b] = pixels.subarray(index * 4, index * 4 + 3);
+      return contrastForColor(`rgb(${r}, ${g}, ${b})`);
+    });
+    trigInkByPalette.set(palette, colors);
+  }
+  return trigInkByPalette.get(palette);
+}
+
+function drawTrigKeyLabels(frame, palette, pattern, bar, length, shortening) {
+  const rules = parameterConfig?.tracks[currentPage]?.trigs?.[pattern];
+  if (!rules || !isCurrentNoteChainView(noteChainFrame)) return;
+  const active = new Set(running ? noteChainFrame.activeTrigs : []);
+  const playhead = visibleGridPlayheadColumn(bar);
+  const textColors = trigInkColors(palette);
+  ctx.save();
+  ctx.font = noteLabelFont;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.lineWidth = 1;
+  for (const cell of noteChainFrame.activeCells || []) {
+    const x = cell % WIDTH;
+    const y = Math.floor(cell / WIDTH);
+    const step = bar * WIDTH + x;
+    const rule = rules[step];
+    if (!rule || step >= length || isShortenedChainCell(shortening, x, y)) continue;
+    const fired = active.has(step);
+    const { text, inverted } = trigKeyLabel(rule);
+    const left = x * (CELL_SIZE + CELL_GAP);
+    const top = y * (CELL_SIZE + CELL_GAP);
+    const center = left + CELL_SIZE / 2;
+    const level = clampLedLevel(x === playhead ? gridPlayheadLevel() : frame[cell]);
+    ctx.fillStyle = ctx.strokeStyle = textColors[level];
+    const labelTop = top + (CELL_SIZE - noteLabelLineHeight) / 2;
+    // Canvas uses a font-metric baseline. Offset it to match the Figma line box.
+    if (text) ctx.fillText(text, center, labelTop + noteLabelLineHeight / 2 + 1.5, CELL_SIZE - 8);
+    if (inverted) {
+      const width = Math.min(CELL_SIZE - 8, Math.ceil(ctx.measureText(text).width));
+      ctx.fillRect(center - width / 2, labelTop - 1, width, 1);
+    }
+    const dotX = left + CELL_SIZE - 6;
+    const dotY = top + 5;
+    if (rule.pitch) {
+      ctx.beginPath();
+      ctx.arc(dotX, dotY, 1.5, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    if (fired) {
+      ctx.beginPath();
+      ctx.arc(dotX, dotY, rule.pitch ? 0.6 : 2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  ctx.restore();
 }
 
 function visibleGridPlayheadColumn(bar) {
@@ -5518,7 +5472,6 @@ function renderBarRow() {
       btn.onclick = () => {
         if (!barViews[currentPage]) barViews[currentPage] = [];
         barViews[currentPage][patIdx] = i;
-        clearNumericOverlays(currentPage);
         resetOctaveOverlayUI();
         if (followEnabled) {
           followEnabled = false;
@@ -5695,6 +5648,9 @@ function applyPatternLauncherTypeUI() {
   seqTypeWrap.classList.toggle("hidden", showLauncher);
   patternLauncherType.classList.toggle("hidden", !showLauncher);
   if (patternToolbar) patternToolbar.classList.toggle("hidden", showLauncher);
+  launcherFillSlot.classList.toggle("hidden", !showLauncher);
+  const fillSlot = showLauncher ? launcherFillSlot : patternFillSlot;
+  if (fillBtn.parentElement !== fillSlot) fillSlot.append(fillBtn);
   if (scaleNotesWrap) {
     const showScaleNotes = type === "mono" || type === "poly" || type === "mdtonal" || type === "cc";
     scaleNotesWrap.classList.toggle("hidden", showLauncher || !showScaleNotes);
@@ -5852,11 +5808,6 @@ function applyMDTonalUI() {
 function handleCanvasContextMenu(clientX, clientY) {
   if (patternControlActive) return;
   const { inBounds, x, y } = getGridHit(clientX, clientY);
-  const seqType = sequencerTypes[currentPage] || "mono";
-  if (seqType === "cc") {
-    closeNoteMenu();
-    return;
-  }
   if (!inBounds) {
     closeNoteMenu();
     return;
@@ -7165,35 +7116,9 @@ if (seqTypeSel) {
   });
 }
 
-function addMicroOverlay(page, x, y, microOffset, delta, octave, opts = {}) {
-  const pageIdx = Number.isFinite(page) ? page : currentPage;
-  if (!overlays[pageIdx]) overlays[pageIdx] = [];
-  const rawVal = Number.isFinite(microOffset) ? microOffset : (Number.isFinite(delta) ? delta : 0);
-  const showZero = !!opts.showZero;
-  if (!rawVal && !showZero) {
-    overlays[pageIdx] = overlays[pageIdx].filter((o) => !(o.kind === "micro" && o.x === x && getOverlayRawY(o) === y));
-    if (pageIdx === currentPage) renderFrame(frames[currentPage]);
-    return;
-  }
-  const text = rawVal > 0 ? `+${rawVal}` : `${rawVal}`;
-  const ts = Date.now();
-  overlays[pageIdx] = overlays[pageIdx].filter((o) => !(o.kind === "micro" && o.x === x && getOverlayRawY(o) === y));
-  overlays[pageIdx].push({
-    x,
-    y,
-    rawY: y,
-    text,
-    ts,
-    kind: "micro",
-    octave: Number.isFinite(octave) ? octave : undefined
-  });
-  if (pageIdx === currentPage) renderFrame(frames[currentPage]);
-}
-
 function handleOctaveOverlayMessage(msg) {
   const page = Number.isFinite(msg.page) ? msg.page : currentPage;
   if (msg.clearAll) {
-    overlays[page] = [];
     octaveAnchors[page].clear();
     if (page === currentPage) renderFrame(frames[page]);
   }
@@ -7211,38 +7136,6 @@ function handleOctaveOverlayMessage(msg) {
   }
 }
 
-function handleMicroOverlayMessage(msg) {
-  const pageIdx = Number.isFinite(msg.page) ? msg.page : currentPage;
-  const rawY = Number.isFinite(msg.rawY) ? msg.rawY : unmapOverlayY(msg.y, 0, fullScaleMode);
-  addMicroOverlay(pageIdx, msg.x, rawY, msg.microOffset, msg.delta, msg.octave, { showZero: !!msg.showZero });
-}
-
-function handleAccentOverlayMessage(msg) {
-  addAccentOverlay(msg.page, msg.x, msg.y, msg.accent);
-}
-
-function handleSlideOverlayMessage(msg) {
-  addSlideOverlay(msg.page, msg.x, msg.y, msg.slide);
-}
-
-function addAccentOverlay(page, x, y, accent) {
-  const pageIdx = Number.isFinite(page) ? page : currentPage;
-  if (!overlays[pageIdx]) overlays[pageIdx] = [];
-  // remove any existing accent overlay but do not show a popup
-  overlays[pageIdx] = overlays[pageIdx].filter((o) => !(o.x === x && o.y === y && o.text === "A"));
-// if (accent) overlays[pageIdx].push({ x, y, text: "A", ts: Date.now() }); //remove accent overlay display for now
-  if (pageIdx === currentPage) renderFrame(frames[currentPage]);
-}
-
-function addSlideOverlay(page, x, y, slide) {
-  const pageIdx = Number.isFinite(page) ? page : currentPage;
-  if (!overlays[pageIdx]) overlays[pageIdx] = [];
-  // remove any existing slide overlay but do not show a popup
-  overlays[pageIdx] = overlays[pageIdx].filter((o) => !(o.x === x && o.y === y && o.text === "S"));
-// if (slide) overlays[pageIdx].push({ x, y, text: "S", ts: Date.now() }); //remove slide overlay display for now
-  if (pageIdx === currentPage) renderFrame(frames[currentPage]);
-} 
-
 function handleStepStateMessage(msg) {
   if (typeof msg.page === "number" && msg.page !== currentPage) return;
   // Context menu path
@@ -7256,6 +7149,7 @@ function handleStepStateMessage(msg) {
       noteMenuTarget = {
         x: msg.x,
         y: msg.y,
+        view: currentNoteChainView(),
         accent: !!msg.accent,
         slide: !!msg.slide,
         canSlide: !!msg.canSlide,
@@ -7278,16 +7172,6 @@ function handleStepStateMessage(msg) {
       return;
     }
     showOctaveControls({ ...hover, octaveAnchor: msg.octaveAnchor });
-    if (msg.octaveAnchor) return;
-    handleMicroOverlayMessage({
-      page: msg.page,
-      x: msg.x,
-      y: msg.y,
-      microOffset: msg.microOffset,
-      delta: 0,
-      octave: msg.octave,
-      showZero: true
-    });
   }
 }
 
@@ -7561,7 +7445,6 @@ function setPattern(val) {
   currentPattern = pat;
   pendingPatterns[currentPage] = null;
   if (patternSelect) patternSelect.value = String(pat);
-  clearNumericOverlays(currentPage);
   resetOctaveOverlayUI();
   ws?.readyState === WebSocket.OPEN && ws.send(JSON.stringify({ type: "set_pattern", pattern: pat }));
   applyPatternSelectUI();
@@ -7593,7 +7476,7 @@ if (patternScaleToggle) {
 
 function applyFollowUI() {
   if (!followBtn) return;
-  followBtn.classList.toggle("active", followEnabled);
+  followBtn.setAttribute("aria-pressed", String(followEnabled));
 }
 
 function applyAutoFillUI() {
@@ -7775,35 +7658,6 @@ function getStepRows() {
 function getEffectiveStepRows() {
   if ((sequencerTypes[currentPage] || "mono") === "cc") return DEFAULT_STEP_ROWS;
   return getStepRows();
-}
-
-function mapOverlayY(y, octave, useFullScale) {
-  if (!useFullScale) return y;
-  if (y === 6 && Number(octave) >= 1) return 0;
-  return y + 1;
-}
-
-function unmapOverlayY(y, octave, useFullScale) {
-  if (!useFullScale) return y;
-  if (y === 0) return 6;
-  return Math.max(0, Math.min(6, y - 1));
-}
-
-function getOverlayRawY(overlay) {
-  return Number.isFinite(overlay?.rawY) ? overlay.rawY : overlay.y;
-}
-
-function getOverlayDrawY(overlay) {
-  if (overlay?.kind === "octave") return overlay.y;
-  const rawY = getOverlayRawY(overlay);
-  if (!Number.isFinite(rawY)) return overlay?.y ?? 0;
-  if (Number.isFinite(overlay?.octave)) {
-    return mapOverlayY(rawY, overlay.octave, fullScaleMode);
-  }
-  if (overlay?.kind === "micro" && fullScaleMode) {
-    return mapOverlayY(rawY, 0, fullScaleMode);
-  }
-  return rawY;
 }
 
 function setFullScaleMode(next) {
@@ -8902,6 +8756,13 @@ if (menuPatternLengthCustom) {
     openRenameModalForPatternLength();
   };
 }
+document.getElementById("note-menu-conditions").onclick = () => {
+  if (noteMenuTarget && isCurrentNoteChainView(noteMenuTarget.view)) {
+    const { page, pattern, bar } = noteMenuTarget.view;
+    editTrig({ page, pattern, step: bar * WIDTH + noteMenuTarget.x });
+  }
+  closeNoteMenu();
+};
 if (noteMenuAccent) {
   noteMenuAccent.onclick = () => {
     if (!noteMenuTarget || !noteMenuTarget.canAccent) return closeNoteMenu();
@@ -8964,6 +8825,7 @@ parameterUI = mountParameterUI({
     };
   },
   playback: parameterPlayback,
+  editTrig,
   syncSelect: updateCustomSelect,
   buildSelect: buildCustomSelect,
   ableton: abletonBrowser,
