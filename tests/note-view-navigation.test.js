@@ -164,10 +164,10 @@ test("NI note actions edit the held poly note through repeated octave changes", 
   assert.equal(state.getNoteOctave(step, 4), 0);
   assert.equal(state.editHeldNote("accent"), null);
 
-  state.handleGridKey(4, 7, 1, options);
+  state.handleGridKey(4, 0, 1, options);
   await setTimeout(175);
-  assert.equal(state.getHeldNoteEdit()?.hold.octaveAnchor, true);
+  assert.equal(state.getHeldNoteEdit()?.options.sourceOctave, 1);
   assert.equal(state.editHeldNote("slide")?.slide, true);
-  state.handleGridKey(4, 7, 0, options);
+  state.handleGridKey(4, 0, 0, options);
   assert.deepEqual(step.noteSlides, { 0: true });
 });
