@@ -1821,7 +1821,7 @@ export class SGridState {
     const now = Date.now();
     const startsAt = now + 32;
     const bar = pat.barView || 0;
-    const sweepMs = Math.min(480, 120 + 25 * (endX - startX + 1));
+    const sweepMs = Math.min(410, 100 + 22 * (endX - startX + 1));
     const sweeps = (this.noteChainSweeps.get(pat) || []).filter((sweep) =>
       sweep.endsAt > now && !(sweep.bar === bar && sweep.degree === degree && sweep.octave === octave
         && sweep.startX <= endX && startX <= sweep.endX)
@@ -1968,10 +1968,14 @@ export class SGridState {
 
     if (heldInfo?.octaveAnchor && heldInfo.pattern !== pat) return null;
 
+    const indicatorCol = this.heldStep ? octaveIndicatorColumn(this.heldStep.x) : null;
+    const indicatorShift = OCTAVE_ROW_TO_SHIFT[y];
+    const octaveKeyPressed = s === 1 && heldInfo?.editMode && pat && x === indicatorCol
+      && indicatorShift != null && this.isOctaveShiftingEnabled();
     if (s === 1 && !patternLauncher && heldInfo?.editMode && heldInfo.pattern === pat && heldInfo.uiMode === uiMode
         && !heldInfo.octaveAnchor && this.keyHolds.size === 1 && this.heldStep.bar === (pat?.barView || 0)) {
       if (heldInfo.action === "chain") return null;
-      if (!heldInfo.actionDone && this.heldStep.y === y && x > this.heldStep.x) {
+      if (!octaveKeyPressed && !heldInfo.actionDone && this.heldStep.y === y && x > this.heldStep.x) {
         const events = this.applySlideChainGesture(x, y, { uiMode });
         if (events) {
           clearTimeout(this.holdTimers.get(heldKey));
@@ -1986,9 +1990,7 @@ export class SGridState {
       }
     }
 
-    const indicatorCol = this.heldStep ? octaveIndicatorColumn(this.heldStep.x) : null;
-    const indicatorShift = OCTAVE_ROW_TO_SHIFT[y];
-    if (this.isOctaveShiftingEnabled() && indicatorCol != null && indicatorShift != null && x === indicatorCol && s === 1 && heldInfo?.editMode && this.heldStep && pat) {
+    if (octaveKeyPressed) {
       const heldRowInfo = this.getRowInfo(this.heldStep.y, { uiMode });
       const targetDegree = heldRowInfo?.degree ?? 0;
       const seqType = page?.sequencerType || "mono";

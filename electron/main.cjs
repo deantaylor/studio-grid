@@ -22,7 +22,9 @@ let isQuitting = false;
 let allowQuit = false;
 let rendererDirty = false;
 let cleaningUp = false;
-const niSettings = createNiSettings(app);
+const niSettings = createNiSettings(app, (status) => {
+  for (const window of BrowserWindow.getAllWindows()) window.webContents.send("ni-bridge-status", status);
+});
 const niServerUrl = () => `ws://127.0.0.1:${chosenPort}`;
 let playbackBlocker = null;
 let pauseLedOutput = () => {};
@@ -375,6 +377,9 @@ ipcMain.on("dirty-changed", (_event, payload) => {
 ipcMain.handle("get-ni-bridge-setting", () => niSettings.status());
 ipcMain.handle("set-ni-bridge-setting", (_event, enabled) =>
   cleaningUp ? niSettings.status() : niSettings.setEnabled(niServerUrl(), enabled)
+);
+ipcMain.handle("set-ni-bridge-preview", (_event, visible) =>
+  cleaningUp ? niSettings.status() : niSettings.setShowDisplays(niServerUrl(), visible)
 );
 
 ipcMain.handle("save-set", async (_event, payload) => {

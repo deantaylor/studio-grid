@@ -30,9 +30,9 @@
             <div class="tempo-block" id="tempo-block">
               <span class="label label-text" id="tempo-label-top">Tempo</span>
               <div class="select-wrap tempo-clock-select hidden" id="clock-source-top-wrap">
-                <select id="clock-source-top" aria-label="Clock source">
-                  <option value="internal">Internal</option>
-                  <option value="external">External</option>
+                <select id="clock-source-top" aria-label="Detected clock source" disabled>
+                  <option value="internal">Internal (auto)</option>
+                  <option value="external">External (auto)</option>
                 </select>
                 <i class="iconoir-nav-arrow-down select-caret" aria-hidden="true"></i>
               </div>
@@ -290,29 +290,31 @@
       </main>
     </div>
 
-    <div id="settings-modal" class="modal hidden">
+    <div id="settings-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="settings-title">
       <div class="modal-body">
         <div class="settings-layout">
           <aside class="settings-sidebar">
             <div class="settings-sidebar-head">
-              <h4>Settings</h4>
+              <h4 id="settings-title">Settings</h4>
               <button id="settings-close" aria-label="Close">×</button>
             </div>
             <nav class="settings-tabs" role="tablist" aria-label="Settings sections">
-              <button type="button" class="settings-tab is-active" role="tab" aria-selected="true"
+              <button type="button" id="settings-tab-workflow" class="settings-tab is-active" role="tab" aria-selected="true"
                 aria-controls="settings-panel-workflow" data-tab="settings-panel-workflow">General</button>
-              <button type="button" class="settings-tab" role="tab" aria-selected="false"
+              <button type="button" id="settings-tab-interface" class="settings-tab" role="tab" aria-selected="false"
                 aria-controls="settings-panel-interface" data-tab="settings-panel-interface">Interface</button>
-              <button type="button" class="settings-tab" role="tab" aria-selected="false"
+              <button type="button" id="settings-tab-midi" class="settings-tab" role="tab" aria-selected="false"
                 aria-controls="settings-panel-midi" data-tab="settings-panel-midi">MIDI</button>
-              <button type="button" class="settings-tab" role="tab" aria-selected="false"
+              <button type="button" id="settings-tab-adapters" class="settings-tab" role="tab" aria-selected="false"
                 aria-controls="settings-panel-adapters" data-tab="settings-panel-adapters">Adapters</button>
+              <button type="button" id="settings-tab-ni" class="settings-tab" role="tab" aria-selected="false"
+                aria-controls="settings-panel-ni" data-tab="settings-panel-ni">NI Bridge</button>
             </nav>
             <button type="button" id="settings-restore-default" class="btn settings-link-btn">Restore Config</button>
           </aside>
           <div class="settings-content">
             <div class="settings-panels">
-              <section id="settings-panel-workflow" class="settings-panel is-active" role="tabpanel">
+              <section id="settings-panel-workflow" class="settings-panel is-active" role="tabpanel" aria-labelledby="settings-tab-workflow">
                 <h4>General</h4>
                 <label class="switch-option">
                   <input type="checkbox" id="auto-fill" checked />
@@ -338,11 +340,6 @@
                   <input type="checkbox" id="rotate-monome" />
                   <span class="label-text">Rotate Monome 180°</span>
                 </label>
-                <label class="switch-option hidden" id="ni-bridge-setting">
-                  <input type="checkbox" id="ni-bridge-enabled" aria-describedby="ni-bridge-error" />
-                  <span class="label-text">Native Instruments bridge</span>
-                </label>
-                <p id="ni-bridge-error" class="settings-error hidden" role="status"></p>
                 <label><span class="label-text">Gate length</span>
                   <div class="select-wrap">
                     <select id="gate-length">
@@ -355,7 +352,7 @@
                   </div>
                 </label>
               </section>
-              <section id="settings-panel-interface" class="settings-panel" role="tabpanel">
+              <section id="settings-panel-interface" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-interface">
                 <h4>Interface</h4>
                 <label><span class="label-text">UI Scale</span>
                   <div class="select-wrap">
@@ -386,14 +383,22 @@
                     <button type="button" class="toggle-btn" id="colors-solid" data-value="solid">Solid</button>
                   </div>
                 </div>
+                <label class="switch-option">
+                  <input type="checkbox" id="track-color-keys" />
+                  <span class="label-text">Match grid keys to track color</span>
+                </label>
+                <label class="switch-option">
+                  <input type="checkbox" id="rainbow-chain-sweep" checked />
+                  <span class="label-text">Rainbow chain sweep</span>
+                </label>
               </section>
-              <section id="settings-panel-midi" class="settings-panel" role="tabpanel">
+              <section id="settings-panel-midi" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-midi">
                 <h4>MIDI</h4>
                 <label><span class="label-text">Clock</span>
                   <div class="select-wrap">
-                    <select id="clock-source">
-                      <option value="internal">Internal</option>
-                      <option value="external">External</option>
+                    <select id="clock-source" aria-label="Detected clock source" disabled>
+                      <option value="internal">Internal (auto)</option>
+                      <option value="external">External (auto)</option>
                     </select>
                     <i class="iconoir-nav-arrow-down select-caret" aria-hidden="true"></i>
                   </div>
@@ -415,7 +420,7 @@
                   </div>
                 </label>
               </section>
-              <section id="settings-panel-adapters" class="settings-panel" role="tabpanel">
+              <section id="settings-panel-adapters" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-adapters">
                 <h4>Adapters</h4>
                 <fieldset class="adapter-card">
                   <legend>Nord G1</legend>
@@ -443,6 +448,22 @@
                   <legend>Ableton Live</legend>
                   <p data-live-connection role="status"></p>
                 </fieldset>
+              </section>
+              <section id="settings-panel-ni" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-ni">
+                <h4>NI Bridge</h4>
+                <p id="ni-bridge-unavailable" class="settings-description hidden">Available in the macOS desktop app.</p>
+                <label class="switch-option hidden" id="ni-bridge-setting">
+                  <input type="checkbox" id="ni-bridge-enabled" aria-describedby="ni-bridge-error" />
+                  <span class="label-text">Enable NI bridge</span>
+                </label>
+                <label class="switch-option hidden" id="ni-bridge-preview-setting">
+                  <input type="checkbox" id="ni-bridge-preview" aria-describedby="ni-bridge-preview-description" />
+                  <span class="settings-field-text">
+                    <span class="label-text">Show displays on screen</span>
+                    <span class="settings-description" id="ni-bridge-preview-description">Mirror the controller displays in a separate window.</span>
+                  </span>
+                </label>
+                <p id="ni-bridge-error" class="settings-error hidden" role="status"></p>
               </section>
             </div>
             <div class="modal-actions settings-actions">

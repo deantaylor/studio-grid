@@ -131,7 +131,7 @@ test("Monome LEDs sweep left to right, peak, and blend back into the chain wave"
   const partial = levels(state.renderMonomeFrame(start + 100));
   assert.equal(partial[0], 15);
   assert.deepEqual(partial.slice(2), [0, 0]);
-  assert.deepEqual(levels(state.renderMonomeFrame(start + 280)), [15, 15, 15, 15]);
+  assert.deepEqual(levels(state.renderMonomeFrame(start + 235)), [15, 15, 15, 15]);
   const fadeAt = start + 410;
   const base = levels(state.renderLED(fadeAt));
   const fading = levels(state.renderMonomeFrame(fadeAt));

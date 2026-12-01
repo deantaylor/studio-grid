@@ -10,8 +10,7 @@ let nordG2Browser;
 let abletonBrowser;
 let draftParameterInput = "";
 let parameterLearnArmed = false;
-let externalParameterStopped = false;
-let gridPlayhead = null;
+let launcherPlayhead = null;
 let midiParameterStepTime;
 let parameterConfig;
 const parameterInputs = new Map();
@@ -50,6 +49,7 @@ const DEVICE_COLOR_TOKENS = ["--dev-1", "--dev-2", "--dev-3", "--dev-4", "--dev-
 let deviceColorPalette = [];
 const BASE_DEFAULT_DEVICE_COLOR = getCssVar("--dev-3") || getCssVar("--dev-1") || resolveCssColorVar("--fg");
 let ledPalette = [];
+let trackLedPalette = null;
 const DEFAULT_STEP_ROWS = 7;
 // LED brightness levels (0-16)
 const STEP_ON = 8;
@@ -127,11 +127,24 @@ function resolveCssColorVar(name) {
 
 function refreshLedPalette() {
   ledPalette = Array.from({ length: 17 }, (_, i) => resolveCssColor(ledVar(i)));
+  trackLedPalette = null;
 }
 
-function getLedColor(level) {
+function getGridKeyPalette() {
   if (!ledPalette.length) refreshLedPalette();
-  return ledPalette[clampLedLevel(level)];
+  if (!colorGridKeysByTrack || patternControlActive) return ledPalette;
+
+  const color = getDeviceDisplayColor(currentPage);
+  if (!color) return ledPalette;
+  if (trackLedPalette?.color !== color) {
+    const colors = ledPalette.map((neutral, level) => {
+      if (level === 0) return neutral;
+      if (level === 16) return color;
+      return resolveCssColor(`color-mix(in oklch, ${color} ${level * 6}%, var(--surface))`);
+    });
+    trackLedPalette = { color, colors };
+  }
+  return trackLedPalette.colors;
 }
 
 function refreshDevicePalette() {
@@ -208,6 +221,11 @@ let midiSettings = Array.from({ length: 9 }, () => ({ outId: "", channel: 1 }));
 let lastTabsRenderKey = "";
 
 const canvas = document.getElementById("grid");
+let niGridMirrorEnabled = false;
+let niGridMirrorCanvas;
+let niGridMirrorTimer;
+let pendingNiGridView;
+let lastNiGridFrame;
 const noteScrollbar = document.getElementById("note-scrollbar");
 const noteScrollbarThumb = document.getElementById("note-scrollbar-thumb");
 const noteScrollbarStripes = document.getElementById("note-scrollbar-stripes");
@@ -261,6 +279,7 @@ const settingsRestoreCfg = document.getElementById("settings-restore-default");
 const settingsConfirm = document.getElementById("settings-confirm");
 const settingsTabs = Array.from(document.querySelectorAll(".settings-tab"));
 const settingsPanels = Array.from(document.querySelectorAll(".settings-panel"));
+const settingsPanelScroller = settingsModal.querySelector(".settings-panels");
 let settingsActiveTabId = "settings-panel-workflow";
 const showLogToggle = document.getElementById("show-log");
 const autoFillToggle = document.getElementById("auto-fill");
@@ -269,9 +288,16 @@ const patternControlLatchToggle = document.getElementById("pattern-control-latch
 const showMonomeControlsToggle = document.getElementById("show-monome-controls");
 const niBridgeSetting = document.getElementById("ni-bridge-setting");
 const niBridgeToggle = document.getElementById("ni-bridge-enabled");
+const niBridgePreviewSetting = document.getElementById("ni-bridge-preview-setting");
+const niBridgePreviewToggle = document.getElementById("ni-bridge-preview");
+const niBridgeUnavailable = document.getElementById("ni-bridge-unavailable");
 const niBridgeError = document.getElementById("ni-bridge-error");
+let niBridgeStatus = { supported: false, enabled: false, showDisplays: false, error: "" };
+let niBridgeUpdating = false;
 const rotateMonomeToggle = document.getElementById("rotate-monome");
 const gateLedBoostToggle = document.getElementById("gate-led-boost");
+const rainbowChainSweepToggle = document.getElementById("rainbow-chain-sweep");
+const trackColorKeysToggle = document.getElementById("track-color-keys");
 const monomeControlsWrap = document.getElementById("monome-controls-wrap");
 const mdBaseSweepInput = document.getElementById("md-base-sweep");
 const monoSlidePadInput = document.getElementById("mono-slide-pad");
@@ -785,6 +811,8 @@ let multiColorDefault = true;
 let defaultUsesMainWhite = false;
 let whiteMode = document.documentElement.dataset.white || "warm";
 let colorMode = document.documentElement.dataset.colors || "pastel";
+let rainbowChainSweep = true;
+let colorGridKeysByTrack = false;
 
 // context menu for device tabs
 const deviceMenu = document.getElementById("device-menu");
@@ -849,6 +877,7 @@ let dragPaintVisited = new Set();
 let gridPointerActive = false;
 let gridPointerId = null;
 let gridHoverHit = null;
+let rightGridPress = null;
 let pendingGridNote = null;
 let hardwareChainPreviewEnd = null;
 let suppressChainContextMenu = false;
@@ -955,6 +984,7 @@ let noteChainFlashes = [];
 let noteChainRaf = null;
 const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 let frameReady = Array(9).fill(false);
+const gridPlayheads = Array(9).fill(null);
 let isomorphicModes = Array(9).fill(false);
 let isomorphicLayout = { base: 48, stepX: 1, stepY: 3 };
 const BLANK_FRAME = new Array(WIDTH * HEIGHT).fill(0);
@@ -1022,9 +1052,9 @@ function resetOctaveOverlayUI() {
 let scale = { root: 0, mode: "major" };
 let deviceNames = Array.from({ length: 9 }, (_, i) => (i === 0 ? null : `${i}`));
 let deviceNotes = Array.from({ length: 9 }, (_, i) => (i === 0 ? null : ""));
-let clockSource = "external"; // default to external clock
+let clockSource = "internal";
 let clockInputs = [];
-let clockInputId = "IAC Driver Bus 2";
+let clockInputId = "";
 let clockOutEnabled = false;
 let clockOutPortId = "";
 let deviceColors = Array(9).fill(defaultDeviceColor);
@@ -1040,6 +1070,7 @@ const NON_DIRTY_WS_TYPES = new Set([
   "subscribe_events",
   "register_ni_ui",
   "ni_midi_outputs",
+  "ni_grid_frame",
   "ni_ui_toast",
   "midi_log",
   "transport",
@@ -1057,7 +1088,6 @@ const NON_DIRTY_WS_TYPES = new Set([
   "td3_export_sysex",
   "td3_import_preview",
   "td3_import_payload_preview",
-  "set_external_arm",
   "set_follow",
   "set_auto_fill",
   "set_base_division",
@@ -1130,6 +1160,11 @@ let internalClockTimer = null;
 let internalNextTick = 0;
 let internalStartTimeSec = 0;
 let externalTick = 0;
+const monitoredClockInputs = new Set();
+let lastMidiClockAt = null;
+let midiClockWatchdog = null;
+let externalStopped = false;
+let pendingClockSource = null;
 let externalTickTimes = new Map();
 let lastExternalTickMs = null;
 let externalIntervalEstMs = null;
@@ -1147,7 +1182,6 @@ let deviceTabProgressCssHeight = 0;
 const deviceTabHoldTimers = new Map();
 const deviceTabHoldFired = new Set();
 const DEVICE_TAB_HOLD_MS = 300;
-let externalArmed = false;
 const activeNotes = new Map();
 const lastScheduledNoteOff = new Map();
 let uiScale = 1; //default Scale UI
@@ -1209,7 +1243,6 @@ const clockDebug = CLOCK_DEBUG ? {
 } : null;
 let midiLogAnnounced = false;
 const lastSentState = {
-  clockSource: null,
   clockInputId: null,
   clockOutEnabled: null,
   clockOutPortId: null,
@@ -1227,7 +1260,6 @@ const lastSentState = {
 };
 
 function resetLastSentState() {
-  lastSentState.clockSource = null;
   lastSentState.clockInputId = null;
   lastSentState.clockOutEnabled = null;
   lastSentState.clockOutPortId = null;
@@ -1283,16 +1315,14 @@ function resolveClockInputId(value) {
   return match ? match.id : value;
 }
 
-function sendClockSourceIfChanged(source) {
+function sendClockSource(source, { preserveTransport = false } = {}) {
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
-  if (lastSentState.clockSource === source) return;
-  lastSentState.clockSource = source;
-  ws.send(JSON.stringify({ type: "set_clock_source", source }));
+  pendingClockSource = source;
+  ws.send(JSON.stringify({ type: "set_clock_source", source, preserveTransport }));
 }
 
 function sendClockInputIfChanged(id) {
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
-  if (!id) return;
   if (lastSentState.clockInputId === id) return;
   lastSentState.clockInputId = id;
   ws.send(JSON.stringify({ type: "set_clock_input", id, name: id }));
@@ -1490,6 +1520,10 @@ function connectWS() {
     if (wsStatus) wsStatus.textContent = "WS: connected";
     log("WS connected");
     resetLastSentState();
+    if (hasActiveMidiClock()) {
+      sendClockSource("external");
+      if (running) sendClockTransport("start", externalTick);
+    }
     ws.send(JSON.stringify({ type: "subscribe_events" }));
     ws.send(JSON.stringify({ type: "register_ni_ui", desktop: !!window.electronAPI }));
     sendNiMidiOutputs();
@@ -1527,6 +1561,8 @@ function connectWS() {
     parameterPlayback.owner = false;
     parameterUI?.g2Disconnected();
     abletonBrowser?.reset();
+    setNiGridMirroring(false);
+    pendingClockSource = null;
     if (wsStatus) wsStatus.textContent = "WS: closed";
     applyTrackActivity(0);
     log("WS closed; retrying");
@@ -1571,9 +1607,11 @@ function connectWS() {
       pendingTd3SysexExport = null;
     } else if (msg.type === "track_activity") {
       applyTrackActivity(msg.mask);
+    } else if (msg.type === "ni_grid_mirror") {
+      setNiGridMirroring(msg.enabled === true);
     } else if (msg.type === "led_frame") {
       const incoming = msg.frame;
-      gridPlayhead = msg.playhead;
+      launcherPlayhead = msg.launcherPlayhead;
       let targetPage = serverCurrentPage;
       if (!Number.isFinite(targetPage) || targetPage < 1 || targetPage > 8) {
         targetPage = currentPage;
@@ -1582,6 +1620,7 @@ function connectWS() {
         if (Array.isArray(incoming)) launcherFrame = incoming;
       } else if (Array.isArray(incoming)) {
         frames[targetPage] = incoming.slice();
+        gridPlayheads[targetPage] = msg.gridPlayhead;
         noteChainFrame = msg.noteChains;
         octaveAnchors[targetPage] = new Set(msg.octaveAnchors || []);
         frameReady[targetPage] = true;
@@ -1676,11 +1715,15 @@ function connectWS() {
         gateLedBoost = msg.gateLedBoost;
         applyGateLedBoostUI();
       }
-      if (msg.clockSource) clockSource = msg.clockSource;
+      if (msg.clockSource && !pendingClockSource) clockSource = msg.clockSource;
       if (typeof msg.clockOut === "boolean") clockOutEnabled = msg.clockOut;
       if (msg.clockOutDevice) clockOutPortId = msg.clockOutDevice;
       if (msg.ledLevels) ledLevels = { ...ledLevels, ...msg.ledLevels };
-      if (msg.clockInput) clockInputId = msg.clockInput;
+      if (typeof msg.clockInput === "string") clockInputId = msg.clockInput;
+      if (clockSource === "internal" && running) {
+        internalTickPeriodSec = 60 / (tempo * PPQN_EXT);
+        internalStartTimeSec = getNowSec() - transportTickExt * internalTickPeriodSec;
+      }
       if (msg.mdTracks) {
         mdTracks = msg.mdTracks.map((t, idx) => {
           if (idx === 0) return null;
@@ -1844,14 +1887,14 @@ function connectWS() {
     } else if (msg.type === "pattern_poly_status") {
       handlePatternPolyStatus(msg);
     } else if (msg.type === "clock_source") {
+      if (pendingClockSource && msg.source !== pendingClockSource) return;
       clockSource = msg.source || clockSource;
+      if (clockSource === "external") stopInternalClockLoop();
       applyClockSourceUI();
     } else if (msg.type === "clock_inputs") {
-      if (Array.isArray(msg.inputs) && msg.inputs.length) {
-        clockInputs = msg.inputs;
-        if (msg.selected) clockInputId = msg.selected;
-        populateClockInputs();
-      }
+      if (typeof msg.selected === "string") clockInputId = msg.selected;
+      populateClockInputs();
+      refreshClockInputListeners();
     } else if (msg.type === "clock_out") {
       clockOutEnabled = !!msg.enabled;
       applyClockOutUI();
@@ -1860,11 +1903,14 @@ function connectWS() {
       applyClockOutUI();
     } else if (msg.type === "clock_status") {
       const status = msg.data || {};
+      if (pendingClockSource && status.clockSource !== pendingClockSource) return;
+      pendingClockSource = null;
       if (typeof status.running === "boolean" && status.running !== running) setRunningState(status.running);
       const clockChanged = (status.clockSource && status.clockSource !== clockSource)
-        || (status.clockInput && status.clockInput !== clockInputId);
+        || (typeof status.clockInput === "string" && status.clockInput !== clockInputId);
       if (status.clockSource) clockSource = status.clockSource;
-      if (status.clockInput) clockInputId = status.clockInput;
+      if (clockSource === "external") stopInternalClockLoop();
+      if (typeof status.clockInput === "string") clockInputId = status.clockInput;
       if (Number.isFinite(status.tick)) setTransportTickExt(status.tick);
       if (clockChanged) applyClockSourceUI();
     } else if (msg.type === "pattern_status") {
@@ -2112,12 +2158,8 @@ async function initMIDI() {
   }
 }
 
-function refreshMIDIDevices(event) {
+function refreshMIDIDevices() {
   if (!midiSel) return;
-  if (clockSource === "external" && event?.port === midiClockIn && midiClockIn?.state === "disconnected") {
-    externalParameterStopped = true;
-    parameterPlayback.reset();
-  }
   const prevSelectedId = midiSel.value || (midiOut && midiOut.id) || "";
   const prevClockOutId = clockOutPortId;
   if (prevSelectedId && midiAccess?.outputs && !midiAccess.outputs.get(prevSelectedId)) {
@@ -2150,12 +2192,8 @@ function refreshMIDIDevices(event) {
   clockInputs = ins;
   const resolvedClockInputId = resolveClockInputId(clockInputId);
   if (resolvedClockInputId) clockInputId = resolvedClockInputId;
-  if (!clockInputId && ins.length) clockInputId = ins[0].id;
   populateClockInputs();
-  // attach to selected clock input if using external clock
-  if (clockSource === "external" && clockInputId) {
-    attachClockInput(clockInputId);
-  }
+  refreshClockInputListeners();
   if (clockOutPortSel) {
     const candidateOut = (prevClockOutId && midiAccess?.outputs.get(prevClockOutId)) ? prevClockOutId : "";
     if (candidateOut) {
@@ -2196,7 +2234,6 @@ function refreshMIDIDevices(event) {
   refreshParameterInputs();
   parameterUI?.updateStatus();
   parameterUI?.render();
-  // keep user-selected clock source; do not auto-force external here
 }
 
 function handleParameterMIDI(event) {
@@ -2232,33 +2269,26 @@ function sendNiMidiOutputs() {
 }
 
 function start() {
-  if (clockSource === "external") {
-    if (!externalArmed) {
-      externalArmed = true;
-      externalParameterStopped = false;
-      ws?.readyState === WebSocket.OPEN && ws.send(JSON.stringify({ type: "set_external_arm", enabled: true }));
-      log("External clock armed");
-    } else {
-      externalArmed = false;
-      externalParameterStopped = true;
-      parameterPlayback.reset();
-      ws?.readyState === WebSocket.OPEN && ws.send(JSON.stringify({ type: "set_external_arm", enabled: false }));
-      log("External clock disarmed");
-    }
+  if (hasActiveMidiClock()) {
+    externalStopped = false;
+    externalStartSent = false;
     return;
   }
+  if (clockSource === "external") releaseMidiClock();
   startInternalTransport();
 }
 function stop() {
   if (clockSource === "external") {
-    externalArmed = false;
-    externalParameterStopped = true;
-    parameterPlayback.reset();
-    ws?.readyState === WebSocket.OPEN && ws.send(JSON.stringify({ type: "set_external_arm", enabled: false }));
-    log("External clock disarmed");
+    stopExternalTransport();
     return;
   }
   stopInternalTransport();
+}
+
+function sendClockTransport(action, tick) {
+  if (ws?.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ type: "transport", source: clockSource, action, tick }));
+  }
 }
 
 function startInternalTransport() {
@@ -2269,8 +2299,7 @@ function startInternalTransport() {
   setTransportTickExt(0);
   scheduler?.clear();
   setRunningState(true);
-  ws?.readyState === WebSocket.OPEN &&
-    ws.send(JSON.stringify({ type: "transport", action: "start", tick: 0 }));
+  sendClockTransport("start", 0);
   if (clockOutEnabled) sendMidiClockTransport("start");
   startInternalClockLoop();
 }
@@ -2280,8 +2309,7 @@ function stopInternalTransport() {
   setRunningState(false);
   setTransportTickExt(0);
   scheduler?.clear();
-  ws?.readyState === WebSocket.OPEN &&
-    ws.send(JSON.stringify({ type: "transport", action: "stop" }));
+  sendClockTransport("stop");
   if (clockOutEnabled) sendMidiClockTransport("stop");
   panicAll();
 }
@@ -2309,6 +2337,7 @@ function setRunningState(isRunning) {
 }
 
 function toggleTransport() {
+  if (midiClockIn && !hasActiveMidiClock()) releaseMidiClock();
   if (running) {
     stop();
   } else {
@@ -2430,7 +2459,7 @@ function ensureScheduler() {
   scheduler = new AudioEventScheduler(() => getNowSec(), { lookaheadMs: 15, scheduleAheadMs: 150 });
   scheduler.setTickTimeResolver(resolveTickTime);
   scheduler.start(scheduleMidiEvent, () => {
-    if (!running || (clockSource === "external" && externalParameterStopped)) return;
+    if (!running) return;
     const position = getInterpolatedTransportTickInt();
     parameterPlayback.sample(clockSource === "external" ? Math.min(position, extToIntTick(externalTick)) : position);
     parameterUI?.updateStatus();
@@ -2460,7 +2489,7 @@ function handleInternalTick(tick, tickTimeSec) {
   setTransportTickExt(tick);
   if (tick % TICKS_PER_STEP_EXT === 0) {
     ws?.readyState === WebSocket.OPEN &&
-      ws.send(JSON.stringify({ type: "clockTicks", ticks: [{
+      ws.send(JSON.stringify({ type: "clockTicks", source: "internal", ticks: [{
         tick, intervalMs: internalTickPeriodSec * 1000, atMs: performance.timeOrigin + audioTimeToPerfMs(tickTimeSec)
       }] }));
   }
@@ -2549,7 +2578,7 @@ function linkParameterStepNotes(events) {
 
 function scheduleMidiEvent(evt, targetTimeSec) {
   if (evt.type === "parameter_step") {
-    if (running && !(clockSource === "external" && externalParameterStopped)) {
+    if (running) {
       const step = evt.noteStep;
       if (step) {
         if (step.midiTime == null) {
@@ -2719,11 +2748,13 @@ function sendMIDICC(page, cc, value, delayMs, chan) {
   sendMIDISafe(out, [status, ccNum, ccVal], ts);
 }
 
+function getClockOutput() {
+  return (clockOutPortId && midiAccess?.outputs.get(clockOutPortId)) || getMidiOutForPage(currentPage);
+}
+
 function sendMidiClockPulse(timestampMs) {
   if (!clockOutEnabled) return;
-  const out =
-    (clockOutPortId && midiAccess?.outputs.get(clockOutPortId)) ||
-    ((midiSettings[currentPage] || {}).outId && midiAccess?.outputs.get(midiSettings[currentPage].outId));
+  const out = getClockOutput();
   if (!out) return;
   const ts = Number.isFinite(timestampMs) ? timestampMs : window.performance.now();
   sendMIDISafe(out, [0xf8], ts);
@@ -2731,9 +2762,7 @@ function sendMidiClockPulse(timestampMs) {
 
 function sendMidiClockTransport(kind) {
   if (!clockOutEnabled) return;
-  const out =
-    (clockOutPortId && midiAccess?.outputs.get(clockOutPortId)) ||
-    ((midiSettings[currentPage] || {}).outId && midiAccess?.outputs.get(midiSettings[currentPage].outId));
+  const out = getClockOutput();
   if (!out) return;
   const status = kind === "start" ? 0xfa : (kind === "stop" ? 0xfc : null);
   if (status == null) return;
@@ -2803,7 +2832,7 @@ function isShortenedChainCell(preview, x, y) {
   return preview && y === preview.span.y && x > preview.endX && x <= preview.span.endX;
 }
 
-function drawNoteChains(shortening) {
+function drawNoteChains(shortening, strokeColor) {
   const now = performance.now();
   const fadeMs = 360;
   noteChainFlashes = noteChainFlashes.filter((flash) => {
@@ -2817,8 +2846,6 @@ function drawNoteChains(shortening) {
   const stride = CELL_SIZE + CELL_GAP;
   let animating = false;
   ctx.save();
-  ctx.fillStyle = "#fff";
-  ctx.strokeStyle = "#fff";
   ctx.lineWidth = 1;
   for (const span of spans) {
     const { startX, y } = span;
@@ -2827,24 +2854,45 @@ function drawNoteChains(shortening) {
     const px = startX * stride;
     const py = y * stride;
     const width = (endX - startX) * stride + CELL_SIZE;
+    const left = Math.max(1, px - 3);
+    const top = Math.max(1, py - 3);
+    const right = Math.min(CANVAS_WIDTH - 1, px + width + 3);
+    const bottom = Math.min(CANVAS_HEIGHT - 1, py + CELL_SIZE + 3);
     const flash = noteChainFlashes.findLast((entry) =>
       entry.y === y && startX <= entry.startX && endX >= entry.endX
     );
-    let strokeAlpha = 0.28;
+    let strokeAlpha = 0.42;
+    let strokePaint = strokeColor;
+    let strokeEdge = right;
     if (flash) {
       flash.startedAt ??= now;
-      flash.sweepMs ??= Math.min(480, 120 + 25 * (flash.endX - flash.startX + 1));
+      flash.sweepMs ??= Math.min(410, 100 + 22 * (flash.endX - flash.startX + 1));
       animating = true;
       const elapsed = now - flash.startedAt;
       const travel = Math.min(1, elapsed / flash.sweepMs);
       const fade = Math.max(0, 1 - Math.max(0, elapsed - flash.sweepMs - 70) / fadeMs) ** 2;
       const flashWidth = (flash.endX - flash.startX) * stride + CELL_SIZE;
-      const edge = flash.startX * stride + flashWidth * travel;
-      strokeAlpha += 0.26 * travel * fade;
+      const flashX = flash.startX * stride;
+      const edge = flashX + flashWidth * travel;
+      const strokeStart = left + flashX - px;
+      strokeEdge = strokeStart + (right - strokeStart) * travel;
+      strokeAlpha += 0.18 * travel * fade;
+      let sweepPaint = "#fff";
+      if (rainbowChainSweep && travel < 1 && deviceColorPalette.length >= 8) {
+        const gradient = ctx.createLinearGradient(flashX, py, flashX + flashWidth, py);
+        const tint = 0.42 * (1 - travel ** 4);
+        const stops = [0, 2, 3, 4, 5, 6, 7];
+        stops.forEach((index, i) => {
+          gradient.addColorStop(i / (stops.length - 1), mixColors(deviceColorPalette[index], "#fff", tint));
+        });
+        sweepPaint = gradient;
+      }
+      strokePaint = travel < 1 ? sweepPaint : mixColors("#fff", strokeColor, fade);
       ctx.save();
       ctx.globalAlpha = (0.72 + 0.28 * travel) * fade;
+      ctx.fillStyle = sweepPaint;
       ctx.beginPath();
-      ctx.rect(flash.startX * stride, py, flashWidth * travel, CELL_SIZE);
+      ctx.rect(flashX, py, flashWidth * travel, CELL_SIZE);
       ctx.clip();
       ctx.beginPath();
       for (let x = flash.startX; x <= flash.endX && x * stride < edge; x++) {
@@ -2853,15 +2901,19 @@ function drawNoteChains(shortening) {
       ctx.fill();
       ctx.restore();
     }
-    const left = Math.max(1, px - 3);
-    const top = Math.max(1, py - 3);
-    const right = Math.min(CANVAS_WIDTH - 1, px + width + 3);
-    const bottom = Math.min(CANVAS_HEIGHT - 1, py + CELL_SIZE + 3);
+    if (strokeEdge <= left) continue;
+    ctx.save();
+    if (strokeEdge < right) {
+      ctx.beginPath();
+      ctx.rect(left - 1, top - 1, strokeEdge - left + 1, bottom - top + 2);
+      ctx.clip();
+    }
     ctx.globalAlpha = strokeAlpha;
+    ctx.strokeStyle = strokePaint;
     ctx.beginPath();
     ctx.roundRect(left, top, right - left, bottom - top, 5);
     ctx.stroke();
-    ctx.globalAlpha = 1;
+    ctx.restore();
   }
   ctx.restore();
   if (animating && noteChainRaf == null) {
@@ -2895,13 +2947,14 @@ function renderFrame(frame) {
   }
   if (!patternControlActive && !Array.isArray(frame)) frames[currentPage] = safeFrame;
   const shortening = chainShorteningPreview();
+  const keyPalette = getGridKeyPalette();
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   displayFrame.forEach((level, idx) => {
     const x = idx % WIDTH;
     const y = Math.floor(idx / WIDTH);
     const px = x * (CELL_SIZE + CELL_GAP);
     const py = y * (CELL_SIZE + CELL_GAP);
-    ctx.fillStyle = getLedColor(isShortenedChainCell(shortening, x, y) ? 0 : level);
+    ctx.fillStyle = keyPalette[isShortenedChainCell(shortening, x, y) ? 0 : clampLedLevel(level)];
     if (typeof ctx.roundRect === "function") {
       ctx.beginPath();
       ctx.roundRect(px, py, CELL_SIZE, CELL_SIZE, 2);
@@ -2910,7 +2963,10 @@ function renderFrame(frame) {
       ctx.fillRect(px, py, CELL_SIZE, CELL_SIZE);
     }
   });
-  if (patternControlActive) return;
+  if (patternControlActive) {
+    queueNiGridFrame();
+    return;
+  }
 
   const selection = selectionByPage[currentPage];
   const surfaceColor = resolveCssColorVar("--surface") || resolveCssColorVar("--panel-strong") || resolveCssColorVar("--bg");
@@ -2964,7 +3020,7 @@ function renderFrame(frame) {
     ctx.restore();
   }
 
-  drawNoteChains(shortening);
+  drawNoteChains(shortening, fgColor);
 
   // overlays
   const now = Date.now();
@@ -3047,6 +3103,74 @@ function renderFrame(frame) {
     ctx.fillText(o.text, CELL_SIZE / 2, CELL_SIZE / 2);
     ctx.restore();
   });
+
+  drawGridPlayhead(displayFrame, keyPalette, bar);
+  queueNiGridFrame();
+}
+
+function visibleGridPlayheadColumn(bar) {
+  const playhead = gridPlayheads[currentPage];
+  if (!frameReady[currentPage] || !ledLevels.playhead || !Number.isInteger(playhead) || Math.floor(playhead / WIDTH) !== bar) return null;
+  return playhead % WIDTH;
+}
+
+function gridPlayheadLevel() {
+  const level = clampLedLevel(ledLevels.playhead);
+  return isomorphicModes[currentPage] ? Math.round(level * 0.25) : level;
+}
+
+function drawGridPlayhead(displayFrame, keyPalette, bar) {
+  const column = visibleGridPlayheadColumn(bar);
+  if (column === null) return;
+  const playheadLevel = gridPlayheadLevel();
+  const px = column * (CELL_SIZE + CELL_GAP);
+  const isomorphic = isomorphicModes[currentPage];
+  for (let y = 0; y < getEffectiveStepRows(); y++) {
+    const level = isomorphic ? Math.max(displayFrame[y * WIDTH + column] || 0, playheadLevel) : playheadLevel;
+    const py = y * (CELL_SIZE + CELL_GAP);
+    ctx.fillStyle = keyPalette[clampLedLevel(level)];
+    ctx.beginPath();
+    ctx.roundRect(px, py, CELL_SIZE, CELL_SIZE, 2);
+    ctx.fill();
+  }
+}
+
+function setNiGridMirroring(enabled) {
+  niGridMirrorEnabled = enabled;
+  clearTimeout(niGridMirrorTimer);
+  niGridMirrorTimer = null;
+  lastNiGridFrame = null;
+  if (enabled) renderFrameIfReady();
+}
+
+function queueNiGridFrame() {
+  if (!niGridMirrorEnabled || (!patternControlActive && !frameReady[currentPage])) return;
+  const view = currentNoteChainView();
+  if (!patternControlActive && !Object.entries(view).every(([key, value]) => noteChainFrame?.[key] === value)) return;
+  pendingNiGridView = { view, launcher: patternControlActive };
+  if (niGridMirrorTimer != null) return;
+  niGridMirrorTimer = setTimeout(() => {
+    niGridMirrorTimer = null;
+    if (ws?.readyState !== WebSocket.OPEN) return;
+    const { view, launcher } = pendingNiGridView;
+    if (launcher !== patternControlActive || !Object.entries(currentNoteChainView()).every(([key, value]) => view[key] === value)) return;
+    if (ws.bufferedAmount > 16384) {
+      queueNiGridFrame();
+      return;
+    }
+    if (!niGridMirrorCanvas) {
+      niGridMirrorCanvas = document.createElement("canvas");
+      niGridMirrorCanvas.width = 464;
+      niGridMirrorCanvas.height = Math.round(464 * CANVAS_HEIGHT / CANVAS_WIDTH);
+    }
+    const target = niGridMirrorCanvas.getContext("2d");
+    target.clearRect(0, 0, niGridMirrorCanvas.width, niGridMirrorCanvas.height);
+    target.drawImage(canvas, 0, 0, niGridMirrorCanvas.width, niGridMirrorCanvas.height);
+    const message = JSON.stringify({ type: "ni_grid_frame", view, launcher, image: niGridMirrorCanvas.toDataURL() });
+    if (message === lastNiGridFrame) return;
+    ws.send(message);
+    lastNiGridFrame = message;
+  }, 1000 / 30);
 }
 
 function renderFrameIfReady() {
@@ -3209,16 +3333,7 @@ document.addEventListener("click", (event) => {
   clockSourceTopWrap.classList.add("hidden");
 });
 
-function handleClockSourceChange(prev, next) {
-  if (prev === next) return;
-  if (prev === "internal") stopInternalClockLoop();
-  if (running) {
-    ws?.readyState === WebSocket.OPEN && ws.send(JSON.stringify({ type: "transport", action: "stop" }));
-    setRunningState(false);
-    if (clockOutEnabled) sendMidiClockTransport("stop");
-  }
-  setTransportTickExt(0);
-  externalTick = 0;
+function resetExternalTiming() {
   externalTickTimes = new Map();
   lastExternalTickMs = null;
   externalIntervalEstMs = null;
@@ -3229,61 +3344,35 @@ function handleClockSourceChange(prev, next) {
   autoStartPending = false;
   autoStartFirstMs = 0;
   autoStartTicks = 0;
-  externalArmed = false;
-  ws?.readyState === WebSocket.OPEN && ws.send(JSON.stringify({ type: "set_external_arm", enabled: false }));
+}
+
+function updateClockSource(next, { preserveTransport = false } = {}) {
+  if (clockSource === next) return;
+  const nextTick = preserveTransport ? Math.max(internalNextTick, transportTickExt + 1) : 0;
+  stopInternalClockLoop();
+  if (!preserveTransport && running) {
+    setRunningState(false);
+    if (clockOutEnabled) sendMidiClockTransport("stop");
+  }
+  resetExternalTiming();
+  externalTick = nextTick;
+  externalStopped = false;
+  setTransportTickExt(nextTick);
   scheduler?.clear();
   panicAll();
-}
-
-function updateClockSource(next) {
-  const prev = clockSource;
-  if (prev === next) return;
   clockSource = next;
-  handleClockSourceChange(prev, next);
-  sendClockSourceIfChanged(next);
-  if (prev === "external" && next === "internal") {
-    lockTempoPrecision({ broadcast: true });
-  }
+  sendClockSource(next, { preserveTransport });
+  if (next === "internal") lockTempoPrecision({ broadcast: true });
   applyClockSourceUI();
-  if (clockSource === "external" && clockInputSel && clockInputSel.value) {
-    const resolved = resolveClockInputId(clockInputSel.value);
-    if (resolved) {
-      clockInputId = resolved;
-      sendClockInputIfChanged(clockInputId);
-      attachClockInput(clockInputId);
-    }
-  }
-  if (clockSource !== "external") {
-    externalArmed = false;
-    ws?.readyState === WebSocket.OPEN && ws.send(JSON.stringify({ type: "set_external_arm", enabled: false }));
-  }
-}
-
-if (clockToggleBtn) {
-  clockToggleBtn.onclick = () => {
-    const next = clockSource === "external" ? "internal" : "external";
-    updateClockSource(next);
-  };
-}
-if (clockSourceSel) {
-  clockSourceSel.onchange = () => {
-    updateClockSource(clockSourceSel.value);
-  };
-}
-if (clockSourceTopSel) {
-  clockSourceTopSel.onchange = () => {
-    updateClockSource(clockSourceTopSel.value);
-    if (clockSourceTopWrap) clockSourceTopWrap.classList.add("hidden");
-  };
 }
 
 if (clockInputSel) {
   clockInputSel.onchange = () => {
     const next = resolveClockInputId(clockInputSel.value);
-    if (!next || next === clockInputId) return;
+    if (next === clockInputId) return;
     clockInputId = next;
     sendClockInputIfChanged(clockInputId);
-    if (clockSource === "external") attachClockInput(clockInputId);
+    refreshClockInputListeners();
   };
 }
 
@@ -3296,11 +3385,7 @@ function applyClockSourceUI() {
     clockToggleBtn.textContent = clockSource === "external" ? "Ext" : "Int";
     clockToggleBtn.classList.toggle("active", clockSource === "external");
   }
-  if (clockSource === "external" && clockInputId) {
-    attachClockInput(clockInputId);
-  } else {
-    detachClockInput();
-  }
+  refreshClockInputListeners();
   tempoDisplayMode = clockSource === "external" ? "display" : "input";
   const tempoWrap = tempoInput?.closest(".tempo-block");
   if (tempoInput && tempoWrap) {
@@ -3325,141 +3410,117 @@ function applyClockSourceUI() {
 
 function populateClockInputs() {
   if (!clockInputSel) return;
-  clockInputSel.innerHTML = "";
-  if (!clockInputs.length) {
-    const opt = new Option("No MIDI inputs", "");
-    opt.disabled = true;
-    opt.selected = true;
-    clockInputSel.append(opt);
-    return;
-  }
-  clockInputs.forEach((entry, idx) => {
-    const name = entry.name || entry;
-    const id = entry.id || entry;
-    const opt = new Option(name, id);
-    clockInputSel.append(opt);
-    if (!clockInputId && idx === 0) clockInputId = id;
-  });
-  const resolvedClockInputId = resolveClockInputId(clockInputId);
-  if (resolvedClockInputId) clockInputId = resolvedClockInputId;
-  if (clockInputId) clockInputSel.value = clockInputId;
-  log(`Clock inputs: ${clockInputs.map((i) => i.name || i).join(", ") || "none"}`);
-}
-function attachClockInput(id) {
-  if (!midiAccess) return;
-  const byId = midiAccess.inputs.get(id);
-  const byName = Array.from(midiAccess.inputs.values()).find((inp) => inp.name === id);
-  const target = byId || byName || null;
-  if (midiClockIn && midiClockIn !== target) {
-    midiClockIn.onmidimessage = null;
-  }
-  midiClockIn = target;
-  if (!midiClockIn) {
-    log("No MIDI clock input available");
-    return;
-  }
-  midiClockIn.onmidimessage = handleClockMessage;
-  log(`Listening for MIDI clock on ${midiClockIn.name}`);
+  clockInputSel.replaceChildren(new Option(clockInputs.length ? "Any MIDI input" : "No MIDI inputs", ""));
+  for (const { name, id } of clockInputs) clockInputSel.append(new Option(name, id));
+  clockInputSel.value = clockInputs.some(({ id }) => id === resolveClockInputId(clockInputId))
+    ? resolveClockInputId(clockInputId)
+    : "";
 }
 
-function detachClockInput() {
-  if (midiClockIn) midiClockIn.onmidimessage = null;
+function refreshClockInputListeners() {
+  const inputs = Array.from(midiAccess?.inputs.values() || []).filter((input) => input.state !== "disconnected");
+  const selected = inputs.find((input) => input.id === clockInputId || input.name === clockInputId);
+  const targets = new Set(selected ? [selected] : inputs);
+  for (const input of monitoredClockInputs) {
+    if (targets.has(input)) continue;
+    input.removeEventListener("midimessage", handleClockMessage);
+    monitoredClockInputs.delete(input);
+  }
+  for (const input of targets) {
+    if (monitoredClockInputs.has(input)) continue;
+    monitoredClockInputs.add(input);
+    input.addEventListener("midimessage", handleClockMessage);
+    if (input.connection === "closed") input.open().catch(() => log(`Could not open MIDI input: ${input.name}`));
+  }
+  if (midiClockIn && !targets.has(midiClockIn)) releaseMidiClock();
+}
+
+const MIDI_CLOCK_TIMEOUT_MS = 750;
+
+function hasActiveMidiClock() {
+  return lastMidiClockAt != null && performance.now() - lastMidiClockAt < MIDI_CLOCK_TIMEOUT_MS;
+}
+
+function releaseMidiClock() {
+  clearTimeout(midiClockWatchdog);
+  midiClockWatchdog = null;
+  lastMidiClockAt = null;
   midiClockIn = null;
-  externalTick = 0;
-  externalTickTimes = new Map();
-  lastExternalTickMs = null;
-  externalIntervalEstMs = null;
-  externalPredictedTickMs = null;
-  lastSentExternalTick = -1;
-  externalStartSent = false;
-  autoStartPending = false;
-  autoStartFirstMs = 0;
-  autoStartTicks = 0;
+  updateClockSource("internal");
+}
+
+function checkMidiClock() {
+  const remaining = MIDI_CLOCK_TIMEOUT_MS - (performance.now() - lastMidiClockAt);
+  if (remaining > 0) midiClockWatchdog = setTimeout(checkMidiClock, remaining);
+  else releaseMidiClock();
+}
+
+function stopExternalTransport() {
+  setRunningState(false);
+  resetExternalTiming();
+  externalStopped = true;
+  scheduler?.clear();
+  sendClockTransport("stop");
+  if (clockOutEnabled) sendMidiClockTransport("stop");
+  panicAll();
 }
 
 function handleClockMessage(evt) {
-  if (clockSource !== "external") return;
   const [status, data1, data2] = evt.data || [];
+  const hasClock = status === 0xf8 || status === 0xfa || status === 0xfb;
+  if (!hasClock && status !== 0xfc && status !== 0xf2) return;
+  const input = evt.currentTarget;
+  const output = clockOutEnabled ? getClockOutput() : null;
+  if (output && (input.id === output.id || (input.name === output.name && input.manufacturer === output.manufacturer))) return;
+  if (midiClockIn && !hasActiveMidiClock()) releaseMidiClock();
+  if (midiClockIn && midiClockIn !== input) return;
+  if (hasClock) {
+    midiClockIn = input;
+    lastMidiClockAt = performance.now();
+    if (midiClockWatchdog == null) midiClockWatchdog = setTimeout(checkMidiClock, MIDI_CLOCK_TIMEOUT_MS);
+    updateClockSource("external", { preserveTransport: running && status !== 0xfa });
+  } else if (clockSource !== "external" || midiClockIn !== input) {
+    return;
+  }
+
   if (status === 0xfa) {
-    externalParameterStopped = false;
     parameterPlayback.reset();
     ensureScheduler();
+    resetExternalTiming();
     externalTick = 0;
-    externalTickTimes = new Map();
-    lastExternalTickMs = null;
-    externalIntervalEstMs = null;
-    externalPredictedTickMs = null;
-    externalWarmupTicks = 0;
-    lastSentExternalTick = -1;
+    externalStopped = false;
     externalStartSent = true;
-    autoStartPending = false;
-    autoStartFirstMs = 0;
-    autoStartTicks = 0;
-    autoStartPending = false;
-    autoStartFirstMs = 0;
-    autoStartTicks = 0;
     setTransportTickExt(0);
     scheduler?.clear();
     setRunningState(true);
-    ws?.readyState === WebSocket.OPEN &&
-      ws.send(JSON.stringify({ type: "transport", action: "start", tick: 0 }));
+    sendClockTransport("start", 0);
     if (clockOutEnabled) sendMidiClockTransport("start");
-    log(`MIDI Start from ${midiClockIn?.name || "clock in"}`);
     return;
   }
-  if (status === 0xfc || status === 0xfd) {
-    externalParameterStopped = true;
-    setRunningState(false);
-    scheduler?.clear();
-    externalTickTimes = new Map();
-    lastExternalTickMs = null;
-    externalIntervalEstMs = null;
-    externalPredictedTickMs = null;
-    externalWarmupTicks = 0;
-    lastSentExternalTick = -1;
-    externalStartSent = false;
-    autoStartPending = false;
-    autoStartFirstMs = 0;
-    autoStartTicks = 0;
-    autoStartPending = false;
-    autoStartFirstMs = 0;
-    autoStartTicks = 0;
-    ws?.readyState === WebSocket.OPEN &&
-      ws.send(JSON.stringify({ type: "transport", action: "stop" }));
-    if (clockOutEnabled) sendMidiClockTransport("stop");
-    panicAll();
-    log(`MIDI Stop from ${midiClockIn?.name || "clock in"}`);
+  if (status === 0xfc) {
+    stopExternalTransport();
     return;
   }
   if (status === 0xfb) {
-    externalParameterStopped = false;
+    externalStopped = false;
+    externalStartSent = true;
     setRunningState(true);
-    ws?.readyState === WebSocket.OPEN &&
-      ws.send(JSON.stringify({ type: "transport", action: "continue", tick: transportTickExt }));
+    sendClockTransport("continue", externalTick);
     if (clockOutEnabled) sendMidiClockTransport("start");
-    log(`MIDI Continue from ${midiClockIn?.name || "clock in"}`);
     return;
   }
   if (status === 0xf2) {
     parameterPlayback.reset();
-    const spp = ((data2 || 0) << 7) | (data1 || 0);
-    const tick = spp * TICKS_PER_STEP_EXT;
+    const tick = (((data2 || 0) << 7) | (data1 || 0)) * TICKS_PER_STEP_EXT;
     setTransportTickExt(tick);
     externalTick = tick;
     lastSentExternalTick = tick - 1;
     externalPredictedTickMs = null;
     externalWarmupTicks = 0;
     autoStartPending = false;
-    autoStartFirstMs = 0;
-    autoStartTicks = 0;
-    autoStartPending = false;
-    autoStartFirstMs = 0;
-    autoStartTicks = 0;
-    ws?.readyState === WebSocket.OPEN &&
-      ws.send(JSON.stringify({ type: "transport", action: "continue", tick }));
+    if (running) sendClockTransport("continue", tick);
     return;
   }
-  if (status !== 0xf8) return; // not a clock tick
   ensureScheduler();
   const nowMs = Number.isFinite(evt.timeStamp) ? evt.timeStamp : performance.now();
   if (!audioTimeOriginMs) audioTimeOriginMs = nowMs;
@@ -3502,7 +3563,7 @@ function handleClockMessage(evt) {
     maybeReportClockDebug(nowMs);
   }
 
-  setTransportTickExt(externalTick);
+  if (!externalStopped) setTransportTickExt(externalTick);
   if (externalTick <= lastSentExternalTick) {
     externalTick += 1;
     return;
@@ -3516,7 +3577,7 @@ function handleClockMessage(evt) {
     });
   }
 
-  if (!running) {
+  if (!running && !externalStopped) {
     if (!autoStartPending && !externalStartSent) {
       autoStartPending = true;
       autoStartFirstMs = nowMs;
@@ -3531,23 +3592,25 @@ function handleClockMessage(evt) {
         externalStartSent = true;
         scheduler?.clear();
         setRunningState(true);
-        ws?.readyState === WebSocket.OPEN &&
-          ws.send(JSON.stringify({ type: "transport", action: "start", tick: externalTick }));
+        sendClockTransport("start", externalTick);
         if (clockOutEnabled) sendMidiClockTransport("start");
       }
     }
   }
 
   // Send smoothed timing to avoid per-tick jitter feeding back into the server clock model.
-  ws?.readyState === WebSocket.OPEN &&
+  running && ws?.readyState === WebSocket.OPEN &&
     ws.send(JSON.stringify({
       type: "clockTicks",
+      source: "external",
       ticks: [{ tick: externalTick, intervalMs, atMs: performance.timeOrigin + (externalPredictedTickMs ?? nowMs) }]
     }));
 
   if (clockOutEnabled) sendMidiClockPulse(nowMs);
-  lastSentExternalTick = externalTick;
-  externalTick += 1;
+  if (!externalStopped) {
+    lastSentExternalTick = externalTick;
+    externalTick += 1;
+  }
 
   if (Number.isFinite(intervalMs)) {
     const bpmEstimate = 60000 / (intervalMs * PPQN_EXT);
@@ -4133,6 +4196,8 @@ function syncSettingsInputs() {
   applyMonomeControlsUI();
   applyMonomeRotation(monomeRotation);
   if (gateLedBoostToggle) gateLedBoostToggle.checked = !!gateLedBoost;
+  if (rainbowChainSweepToggle) rainbowChainSweepToggle.checked = rainbowChainSweep;
+  trackColorKeysToggle.checked = colorGridKeysByTrack;
   if (mdBaseSweepInput) mdBaseSweepInput.value = mdBaseSweep;
   if (monoSlidePadInput) monoSlidePadInput.value = Math.round((monoSlidePad || 0) * 100);
   if (baseNoteLenSel) applyBaseNoteLenUI();
@@ -4150,27 +4215,12 @@ function applySettingsFromInputs() {
   if (settingsTempoInput) updateTempo(settingsTempoInput.value);
   if (uiScaleSel) applyUiScale(uiScaleSel.value);
 
-  if (clockSourceSel) {
-    const prev = clockSource;
-    const next = clockSourceSel.value === "external" ? "external" : "internal";
-    const changed = prev !== next;
-    if (changed) {
-      clockSource = next;
-      handleClockSourceChange(prev, next);
-      if (prev === "external" && next === "internal") {
-        lockTempoPrecision({ broadcast: true });
-      }
-    }
-    if (changed) sendClockSourceIfChanged(clockSource);
-    applyClockSourceUI();
-  }
-
   if (clockInputSel) {
     const next = resolveClockInputId(clockInputSel.value);
-    if (next && next !== clockInputId) {
+    if (next !== clockInputId) {
       clockInputId = next;
       sendClockInputIfChanged(clockInputId);
-      if (clockSource === "external") attachClockInput(clockInputId);
+      refreshClockInputListeners();
     }
   }
 
@@ -4285,27 +4335,43 @@ function applySettingsFromInputs() {
 }
 
 function showNiBridgeSetting(status) {
+  niBridgeStatus = status;
   niBridgeSetting.classList.toggle("hidden", !status.supported);
+  niBridgePreviewSetting.classList.toggle("hidden", !status.supported);
+  niBridgeUnavailable.classList.toggle("hidden", status.supported);
   niBridgeToggle.checked = status.enabled;
+  niBridgeToggle.disabled = niBridgeUpdating || !status.supported;
+  niBridgePreviewToggle.checked = status.showDisplays;
+  niBridgePreviewToggle.disabled = niBridgeUpdating || !status.supported || !status.enabled;
   niBridgeError.textContent = status.error;
   niBridgeError.classList.toggle("hidden", !status.error);
 }
 
-if (window.electronAPI?.getNiBridgeSetting && niBridgeToggle) {
-  niBridgeToggle.onchange = async () => {
-    const requested = niBridgeToggle.checked;
-    niBridgeToggle.disabled = true;
-    try {
-      showNiBridgeSetting(await window.electronAPI.setNiBridgeSetting(requested));
-    } catch {
-      showNiBridgeSetting({ supported: true, enabled: !requested, error: "The Native Instruments setting could not be changed." });
-    } finally {
-      niBridgeToggle.disabled = false;
-    }
-  };
+async function updateNiBridgeSetting(setter, value) {
+  niBridgeUpdating = true;
+  niBridgeToggle.disabled = true;
+  niBridgePreviewToggle.disabled = true;
+  let status;
+  try {
+    status = await setter(value);
+  } catch {
+    status = { ...niBridgeStatus, error: "The Native Instruments setting could not be changed." };
+  } finally {
+    niBridgeUpdating = false;
+    showNiBridgeSetting(status);
+  }
+}
+
+if (window.electronAPI?.getNiBridgeSetting) {
+  niBridgeToggle.onchange = () => updateNiBridgeSetting(window.electronAPI.setNiBridgeSetting, niBridgeToggle.checked);
+  niBridgePreviewToggle.onchange = () => updateNiBridgeSetting(window.electronAPI.setNiBridgePreview, niBridgePreviewToggle.checked);
+  window.electronAPI.onNiBridgeStatus?.(showNiBridgeSetting);
+} else {
+  showNiBridgeSetting(niBridgeStatus);
 }
 
 function setSettingsTab(panelId) {
+  const tabChanged = panelId && panelId !== settingsActiveTabId;
   settingsActiveTabId = panelId || settingsActiveTabId;
   settingsTabs.forEach((btn) => {
     const active = btn.dataset.tab === settingsActiveTabId;
@@ -4316,12 +4382,13 @@ function setSettingsTab(panelId) {
     panel.classList.toggle("is-active", panel.id === settingsActiveTabId);
   });
   if (settingsActiveTabId === "settings-panel-adapters") parameterUI?.updateStatus();
+  if (tabChanged) settingsPanelScroller.scrollTop = 0;
 }
 
   if (settingsBtn && settingsModal && settingsBackdrop) {
     const openSettings = () => {
     settingsOpen = true;
-    if (window.electronAPI?.getNiBridgeSetting && !niBridgeToggle.disabled) {
+    if (window.electronAPI?.getNiBridgeSetting && !niBridgeUpdating) {
       window.electronAPI.getNiBridgeSetting().then(showNiBridgeSetting).catch(console.error);
     }
     syncSettingsInputs();
@@ -4366,6 +4433,16 @@ function setSettingsTab(panelId) {
   if (tempColdBtn) tempColdBtn.onclick = () => updatePendingTemp("cold");
   if (colorsPastelBtn) colorsPastelBtn.onclick = () => updatePendingColors("pastel");
   if (colorsSolidBtn) colorsSolidBtn.onclick = () => updatePendingColors("solid");
+  if (rainbowChainSweepToggle) {
+    rainbowChainSweepToggle.onchange = () => {
+      rainbowChainSweep = rainbowChainSweepToggle.checked;
+      renderFrameIfReady();
+    };
+  }
+  trackColorKeysToggle.onchange = () => {
+    colorGridKeysByTrack = trackColorKeysToggle.checked;
+    renderFrameIfReady();
+  };
   Object.entries(ledInputs).forEach(([k, el]) => {
     if (!el) return;
     el.oninput = () => {
@@ -4472,7 +4549,6 @@ if (settingsSaveCfg) {
       applySettingsFromInputs();
       const cfg = {
         ledLevels,
-        clockSource,
         clockInput: clockInputId,
         clockOut: !!clockOutEnabled,
         clockOutDevice: clockOutPortId,
@@ -4491,6 +4567,8 @@ if (settingsSaveCfg) {
         defaultUsesMainWhite,
         whiteMode,
         colorMode,
+        rainbowChainSweep,
+        colorGridKeysByTrack,
         uiScale,
         isomorphicLayout
       };
@@ -4498,7 +4576,7 @@ if (settingsSaveCfg) {
       // keep old key for backward compat
       localStorage.setItem("sgrid_led_config", JSON.stringify(ledLevels));
       cachedConfig = cfg;
-      pushSavedConfigToServer({ skipClockSource: true });
+      pushSavedConfigToServer();
       log("Saved config");
       showToast("Config saved");
     } catch (e) {
@@ -4544,8 +4622,12 @@ if (settingsRestoreCfg) {
     isomorphicLayout = { base: 24, stepX: 1, stepY: 3 };
     applyIsomorphicLayoutUI();
     sendIsomorphicLayoutIfChanged(isomorphicLayout);
+    colorGridKeysByTrack = false;
+    trackColorKeysToggle.checked = false;
     applyWhiteMode("warm");
     applyColorMode("pastel");
+    rainbowChainSweep = true;
+    if (rainbowChainSweepToggle) rainbowChainSweepToggle.checked = rainbowChainSweep;
     multiColorDefault = false;
     defaultUsesMainWhite = false;
     if (showLogToggle) {
@@ -5768,15 +5850,13 @@ function applyMDTonalUI() {
 
 function handleCanvasContextMenu(clientX, clientY) {
   if (patternControlActive) return;
-  const rect = canvas.getBoundingClientRect();
-  const x = Math.floor((clientX - rect.left) / (rect.width / WIDTH));
-  const y = Math.floor((clientY - rect.top) / (rect.height / HEIGHT));
+  const { inBounds, x, y } = getGridHit(clientX, clientY);
   const seqType = sequencerTypes[currentPage] || "mono";
   if (seqType === "cc") {
     closeNoteMenu();
     return;
   }
-  if (x < 0 || x >= WIDTH || y < 0 || y >= HEIGHT) {
+  if (!inBounds) {
     closeNoteMenu();
     return;
   }
@@ -5847,6 +5927,7 @@ function cancelSelectionActions() {
   clearGridNoteDragPreview();
   gridPointerActive = false;
   gridPointerId = null;
+  rightGridPress = null;
   pendingGridNote = null;
   dragPaintActive = false;
   dragPaintVisited.clear();
@@ -6123,7 +6204,7 @@ function performSelectionMove(dx, dy, opts = {}) {
   });
 }
 
-function collectCellsInBox(start, end) {
+function collectCellsInBox(start, end, includePartial = false) {
   const step = CELL_SIZE + CELL_GAP;
   const minX = Math.min(start.relX, end.relX);
   const maxX = Math.max(start.relX, end.relX);
@@ -6134,13 +6215,14 @@ function collectCellsInBox(start, end) {
   const firstY = Math.max(0, Math.floor(minY / step));
   const lastY = Math.min(HEIGHT - 1, Math.floor(maxY / step));
   const rows = getEffectiveStepRows();
+  const inset = includePartial ? 0 : CELL_SIZE / 2;
+  const extent = CELL_SIZE - inset;
   const cells = [];
   for (let y = firstY; y <= lastY; y += 1) {
     if (y >= rows) continue;
     for (let x = firstX; x <= lastX; x += 1) {
-      const centerX = x * step + CELL_SIZE / 2;
-      const centerY = y * step + CELL_SIZE / 2;
-      if (centerX >= minX && centerX <= maxX && centerY >= minY && centerY <= maxY) {
+      if (x * step + extent >= minX && x * step + inset <= maxX
+          && y * step + extent >= minY && y * step + inset <= maxY) {
         cells.push({ x, y });
       }
     }
@@ -6161,11 +6243,11 @@ function updateSelectionFromCells(cells, mode) {
   });
 }
 
-function finishSelectionBox(hit) {
+function finishSelectionBox(hit, includePartial = false) {
   if (!selectionBoxActive || !selectionBoxStart) return;
   const clamped = clampRel(hit);
   const end = { ...hit, ...clamped };
-  const cells = collectCellsInBox(selectionBoxStart, end);
+  const cells = collectCellsInBox(selectionBoxStart, end, includePartial);
   selectionBoxActive = false;
   selectionBoxStart = null;
   selectionBoxPreviewCells.clear();
@@ -6424,12 +6506,47 @@ function previewGridNoteDrag(press, hit) {
   renderFrameIfReady();
 }
 
+function beginGridPointer(e) {
+  gridPointerActive = true;
+  gridPointerId = e.pointerId;
+  updateGridNoteCursor();
+  try {
+    canvas.setPointerCapture(e.pointerId);
+  } catch {
+    // The grid can still handle moves that stay inside the canvas.
+  }
+  selectionRenderOffset = null;
+  clearTimeout(octaveHoverTimer);
+  octaveHoverTimer = null;
+  pendingOctaveHover = null;
+  hoveredStep = null;
+  octaveControls.style.display = "none";
+  microControls.style.display = "none";
+}
+
+function startRightSelectionIfDragged(e) {
+  if (selectionBoxActive) return;
+  const { clientX, clientY, hit, mode } = rightGridPress;
+  if (Math.hypot(e.clientX - clientX, e.clientY - clientY) >= 4) startSelectionBox(hit, mode);
+}
+
 canvas.addEventListener("pointerdown", (e) => {
-  if (e.button === 2) suppressChainContextMenu = false;
-  if (e.button !== 0 || octaveAnchorPress) return;
+  if ((e.button !== 0 && e.button !== 2) || octaveAnchorPress) return;
   const hit = getGridHit(e.clientX, e.clientY);
   if (!hit.inBounds) return;
+  if (e.button === 2) {
+    if (gridPointerActive || patternControlActive || isomorphicModes[currentPage]) return;
+    suppressChainContextMenu = false;
+    const mode = e.shiftKey ? "add" : (e.metaKey || e.ctrlKey ? "remove" : "replace");
+    rightGridPress = { hit, mode, view: currentNoteChainView(), clientX: e.clientX, clientY: e.clientY };
+    beginGridPointer(e);
+    pendingNoteMenu = null;
+    closeNoteMenu();
+    e.preventDefault();
+    return;
+  }
   if (gridPointerActive) {
+    if (rightGridPress) return;
     if (e.pointerId === gridPointerId || !isPlayableCell(hit)) return;
     if (pendingGridNote?.drag && pendingGridNote.chainStartX != null) return;
     if (extendGridNotePress(hit)) {
@@ -6471,23 +6588,7 @@ canvas.addEventListener("pointerdown", (e) => {
   const isSelectedCell = key && selection?.has(key);
   const mode = e.shiftKey ? "add" : (e.metaKey || e.ctrlKey ? "remove" : "replace");
 
-  gridPointerActive = true;
-  gridPointerId = e.pointerId;
-  updateGridNoteCursor();
-  try {
-    canvas.setPointerCapture(e.pointerId);
-  } catch (err) {
-    // ignore if not supported
-  }
-  selectionRenderOffset = null;
-  if (octaveHoverTimer) {
-    clearTimeout(octaveHoverTimer);
-    octaveHoverTimer = null;
-  }
-  pendingOctaveHover = null;
-  hoveredStep = null;
-  octaveControls.style.display = "none";
-  microControls.style.display = "none";
+  beginGridPointer(e);
 
   if ((e.shiftKey || e.metaKey || e.ctrlKey) && playable) {
     updateSelectionFromCells([{ x: hit.x, y: hit.y }], mode);
@@ -6559,6 +6660,14 @@ canvas.addEventListener("pointermove", (e) => {
   }
   if (e.pointerId !== gridPointerId) return;
   const hit = getGridHit(e.clientX, e.clientY);
+  if (rightGridPress) {
+    if (!isCurrentNoteChainView(rightGridPress.view)) {
+      cancelGridPointer(e);
+      return;
+    }
+    if (!(e.buttons & 2)) return;
+    startRightSelectionIfDragged(e);
+  }
   if (pendingGridNote) {
     const press = pendingGridNote;
     if (e.pointerType === "mouse" && e.button === 2 && (e.buttons & 1) && extendGridNotePress(hit)) {
@@ -6598,11 +6707,12 @@ canvas.addEventListener("pointermove", (e) => {
     const width = Math.abs(selectionBoxStart.relX - clamped.relX) * selectionBoxStart.scaleX;
     const height = Math.abs(selectionBoxStart.relY - clamped.relY) * selectionBoxStart.scaleY;
     updateSelectionRectFromCanvasBox({ left, top, width, height });
-    const boxCells = collectCellsInBox(selectionBoxStart, { ...hit, ...clamped });
+    const boxCells = collectCellsInBox(selectionBoxStart, { ...hit, ...clamped }, !!rightGridPress);
     const frame = frames[currentPage] || [];
     selectionBoxPreviewCells = new Set();
     boxCells.forEach(({ x, y }) => {
-      if ((frame[y * WIDTH + x] || 0) > 0 || isNoteChainCell(x, y)) {
+      const selected = rightGridPress ? isActiveGridNote(x, y) : ((frame[y * WIDTH + x] || 0) > 0 || isNoteChainCell(x, y));
+      if (selected) {
         selectionBoxPreviewCells.add(cellKey(x, y));
       }
     });
@@ -6622,7 +6732,21 @@ canvas.addEventListener("pointermove", (e) => {
 canvas.addEventListener("pointerup", (e) => {
   if (!gridPointerActive || e.pointerId !== gridPointerId) return;
   const press = pendingGridNote;
-  if (press?.drag) {
+  if (rightGridPress) {
+    const { view, clientX, clientY } = rightGridPress;
+    if (!isCurrentNoteChainView(view)) {
+      cancelGridPointer(e);
+      return;
+    }
+    startRightSelectionIfDragged(e);
+    if (selectionBoxActive) {
+      finishSelectionBox(getGridHit(e.clientX, e.clientY), true);
+      renderFrameIfReady();
+    } else {
+      handleCanvasContextMenu(clientX, clientY);
+    }
+    rightGridPress = null;
+  } else if (press?.drag) {
     pendingGridNote = null;
     const hit = getGridHit(e.clientX, e.clientY);
     if (isPlayableCell(hit)) press.cells.add(cellKey(hit.x, hit.y));
@@ -6668,7 +6792,7 @@ canvas.addEventListener("pointerup", (e) => {
 
 function cancelGridPointer(e) {
   if (e.pointerId !== gridPointerId) return;
-  if (e.type === "lostpointercapture" && pendingGridNote && (e.buttons & 1)) {
+  if (e.type === "lostpointercapture" && ((pendingGridNote && (e.buttons & 1)) || (rightGridPress && (e.buttons & 2)))) {
     try {
       canvas.setPointerCapture(e.pointerId);
       if (canvas.hasPointerCapture(e.pointerId)) return;
@@ -6677,6 +6801,7 @@ function cancelGridPointer(e) {
     }
   }
   pendingGridNote = null;
+  rightGridPress = null;
   gridPointerId = null;
   gridHoverHit = null;
   dragPaintActive = false;
@@ -6784,6 +6909,7 @@ canvas.addEventListener("contextmenu", (e) => {
     suppressChainContextMenu = false;
     return;
   }
+  if (rightGridPress || (e.isTrusted && e.button === 2)) return;
   handleCanvasContextMenu(e.clientX, e.clientY);
 });
 
@@ -7939,13 +8065,11 @@ function loadSavedConfig() {
     if (!parsed || typeof parsed !== "object") return;
     if (parsed.whiteMode) applyWhiteMode(parsed.whiteMode, { skipRefresh: true });
     if (parsed.colorMode) applyColorMode(parsed.colorMode, { skipRefresh: true });
+    if (typeof parsed.rainbowChainSweep === "boolean") rainbowChainSweep = parsed.rainbowChainSweep;
+    colorGridKeysByTrack = parsed.colorGridKeysByTrack === true;
     if (parsed.ledLevels) ledLevels = { ...DEFAULT_LED_LEVELS, ...parsed.ledLevels };
     if (typeof parsed.multiColorDefault === "boolean") multiColorDefault = parsed.multiColorDefault;
     if (typeof parsed.defaultUsesMainWhite === "boolean") defaultUsesMainWhite = parsed.defaultUsesMainWhite;
-    if (typeof parsed.clockSource === "string") {
-      clockSource = parsed.clockSource === "external" ? "external" : "internal";
-      if (clockSourceSel) clockSourceSel.value = clockSource;
-    }
     if (parsed.clockInput) {
       clockInputId = parsed.clockInput;
       const resolved = resolveClockInputId(clockInputId);
@@ -8048,19 +8172,15 @@ function loadSavedConfig() {
   }
 }
 
-function pushSavedConfigToServer(opts = {}) {
+function pushSavedConfigToServer() {
   if (!cachedConfig || !ws || ws.readyState !== WebSocket.OPEN) return;
-  const skipClockSource = !!opts.skipClockSource;
   if (cachedConfig.ledLevels) {
     sendLedLevelsIfChanged(cachedConfig.ledLevels);
   }
-  if (cachedConfig.clockSource && !skipClockSource) {
-    clockSource = cachedConfig.clockSource;
-    sendClockSourceIfChanged(clockSource);
-  }
-  if (cachedConfig.clockInput) {
-    clockInputId = cachedConfig.clockInput;
+  if (typeof cachedConfig.clockInput === "string") {
+    clockInputId = resolveClockInputId(cachedConfig.clockInput);
     sendClockInputIfChanged(clockInputId);
+    refreshClockInputListeners();
   }
   if (typeof cachedConfig.clockOut === "boolean") {
     clockOutEnabled = !!cachedConfig.clockOut;
@@ -8437,7 +8557,7 @@ document.addEventListener("keydown", (e) => {
     shiftNoteView(e.key === "ArrowUp" ? 1 : -1);
     return;
   }
-  if ((e.code === "Space" || e.key === " ") && clockSource === "internal") {
+  if (e.code === "Space" || e.key === " ") {
     if (isTypingTarget(e.target) || e.target.closest?.("#parameter-strip, #parameter-settings")) return;
     e.preventDefault();
     toggleTransport();
@@ -8831,13 +8951,13 @@ parameterUI = mountParameterUI({
     const page = patternControlActive ? 0 : currentPage;
     const pattern = page ? activePatterns[page] || 1 : 1;
     const bar = page ? barViews[page]?.[pattern] || 0 : 0;
-    const playhead = gridPlayhead?.page === page && gridPlayhead.pattern === pattern &&
-      gridPlayhead.bar === bar ? gridPlayhead : null;
+    const playheadColumn = page ? visibleGridPlayheadColumn(bar) : launcherPlayhead;
+    const playheadLevel = page ? gridPlayheadLevel() : clampLedLevel(ledLevels.playhead);
     return {
       page, pattern, bar,
       length: page ? patternLengths[page]?.[pattern] || WIDTH : LAUNCHER_PARAMETER_LENGTH,
-      playheadColumn: playhead?.column,
-      playheadColor: playhead ? getLedColor(playhead.level) : null,
+      playheadColumn: running && ledLevels.playhead ? playheadColumn : null,
+      playheadColor: getGridKeyPalette()[playheadLevel],
       running, trackColor: page ? getDeviceDisplayColor(page) : "var(--fg)",
       route: (page) => isLauncherParameterPage(page) ? parameterPlayback.tracks[page]?.route : midiSettings[page]
     };

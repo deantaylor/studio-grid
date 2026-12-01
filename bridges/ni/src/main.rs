@@ -65,8 +65,14 @@ impl Displays {
         Ok(Self([screen("left")?, screen("right")?]))
     }
 
-    fn send(&self, state: Value) {
+    fn send(&self, mut state: Value) {
+        let grid_image = state
+            .as_object_mut()
+            .and_then(|view| view.remove("gridImage"));
         self.0[0].send("state", state.clone());
+        if let Some(image) = grid_image {
+            state["gridImage"] = image;
+        }
         self.0[1].send("state", state);
     }
 

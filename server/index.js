@@ -78,6 +78,8 @@ const server = http.createServer(async (req, res) => {
 
 const wss = new WebSocketServer({ server });
 const niSurfaces = new Map();
+let niGridPublisher = null;
+let niGridFrame = null;
 let hardwareChainPreview = null;
 const gridNotePresses = new WeakMap();
 const activeNiSurfaces = new Map();
@@ -336,6 +338,17 @@ function getNiUiClient() {
   const available = [...niUiClients].filter(([client]) => client.readyState === client.OPEN);
   return available.findLast(([, ui]) => ui.desktop) || available.at(-1) || [];
 }
+
+function updateNiGridPublisher() {
+  const next = niSurfaces.size ? (getNiUiClient()[0] ?? null) : null;
+  if (next === niGridPublisher) return;
+  if (niGridPublisher && niGridPublisher.readyState === niGridPublisher.OPEN) {
+    niGridPublisher.send(JSON.stringify({ type: "ni_grid_mirror", enabled: false }));
+  }
+  niGridPublisher = next;
+  niGridFrame = null;
+  next?.send(JSON.stringify({ type: "ni_grid_mirror", enabled: true }));
+}
 const serial = new SerialOSCBridge({ prefix: "sgrid" });
 const state = new SGridState();
 state.requestRender = () => renderAndPush();
@@ -353,11 +366,12 @@ const INT_MULT = PPQN_INT / PPQN_EXT;
 const TICKS_PER_STEP_EXT = PPQN_EXT / 4;
 const PATTERN_CONTROL_GRID_X = 15;
 const PATTERN_CONTROL_GRID_Y = 7;
-let clockSource = "external"; // default to external clock
-let clockInputId = "IAC Driver Bus 2"; // preferred default
+let clockSource = "internal";
+let externalClockOwner = null;
+let clockInputId = "";
 let transport = {
   running: false,
-  mode: "EXTERNAL_MIDI",
+  mode: "INTERNAL",
   bpm: state.tempo,
   tick: 0
 };
@@ -430,12 +444,12 @@ let dirtyFrame = false;
 let lastNoteViewPitches = null;
 let lastNoteChainView = null;
 let lastGridPlayhead = null;
+let lastLauncherPlayhead = null;
 let forceNextSend = false;
 let ledPaused = false;
 let slideAnimTimer = null;
 let lastExternalTickIntervalMs = null;
 let lastReceivedTick = null;
-let externalArmed = false;
 
 function extToIntTick(tExt) {
   return tExt * INT_MULT;
@@ -665,8 +679,12 @@ wss.on("connection", (ws, request) => {
     updateParameterOutputOwner();
     niSurfaces.delete(ws);
     niUiClients.delete(ws);
+    updateNiGridPublisher();
     updateNiOwnership(ws, null, false);
     if (clearHardwareChainPreview(ws)) renderAndPush();
+    if (externalClockOwner === ws) {
+      setClockSource("internal");
+    }
   });
 
   ws.on("message", (msg) => {
@@ -830,6 +848,7 @@ function handleClientMessage(ws, data) {
     case "subscribe_ni_surface":
       if (!localNiClients.has(ws)) break;
       niSurfaces.set(ws, null);
+      updateNiGridPublisher();
       pushNiSurface();
       ws.send(JSON.stringify({ type: "track_activity", mask: lastTrackActivityMask }));
       break;
@@ -843,7 +862,16 @@ function handleClientMessage(ws, data) {
       if (typeof data.pressed === "boolean") setNiPatternLauncherPressed(ws, data.device, data.pressed);
       break;
     case "register_ni_ui":
-      if (localNiClients.has(ws)) niUiClients.set(ws, { desktop: data.desktop === true, midiOutputs: [] });
+      if (localNiClients.has(ws)) {
+        niUiClients.set(ws, { desktop: data.desktop === true, midiOutputs: [] });
+        updateNiGridPublisher();
+      }
+      break;
+    case "ni_grid_frame":
+      if (ws === niGridPublisher && data.launcher === state.patternControlMode && isCurrentChainView(data.view)
+          && typeof data.image === "string" && data.image.length <= 196608 && /^data:image\/png;base64,[a-z0-9+/]+={0,2}$/i.test(data.image)) {
+        niGridFrame = { view: data.view, launcher: data.launcher, image: data.image };
+      }
       break;
     case "ni_midi_outputs": {
       const ui = niUiClients.get(ws);
@@ -1487,21 +1515,7 @@ function handleClientMessage(ws, data) {
       }
       break;
     case "set_clock_source":
-      if (data.source === "internal" || data.source === "external") {
-        clockSource = data.source;
-        transport.mode = clockSource === "internal" ? "INTERNAL" : "EXTERNAL_MIDI";
-        if (clockSource !== "external") externalArmed = false;
-        stopTick();
-        broadcastClockSource();
-        // advertise current inputs on switch
-        if (clockSource === "external") broadcastClockInputs();
-        broadcastClockOutDevice();
-      }
-      break;
-    case "set_external_arm":
-      externalArmed = !!data.enabled;
-      if (!externalArmed && transport.mode === "EXTERNAL_MIDI" && transport.running) stopTick();
-      broadcast({ type: "external_arm", enabled: externalArmed });
+      if (data.source === "internal" || data.source === "external") setClockSource(data.source, ws, data.preserveTransport === true);
       break;
     case "set_clock_out":
       clockOutEnabled = !!data.enabled;
@@ -1517,9 +1531,10 @@ function handleClientMessage(ws, data) {
       break;
     case "transport":
       {
+        if (data.source && data.source !== clockSource) break;
         const action = data.action || data.subtype;
         if (action === "start") {
-          if (!transport.running || lastReceivedTick == null) {
+          if (data.source === "external" || !transport.running || lastReceivedTick == null) {
             startTick({ tick: data.tick });
           }
         } else if (action === "stop") {
@@ -1531,21 +1546,17 @@ function handleClientMessage(ws, data) {
       break;
     case "clockTicks":
       {
+        if ((data.source && data.source !== clockSource) || !transport.running) break;
         const ticks = Array.isArray(data.ticks)
           ? data.ticks
-          : [{ tick: data.tick, intervalMs: data.intervalMs }];
+          : [{ tick: data.tick, intervalMs: data.intervalMs, atMs: data.atMs }];
         ticks.forEach((evt) => {
           if (!evt || !Number.isFinite(evt.tick)) return;
           const nextTick = Math.max(0, Math.floor(evt.tick));
-          if (!transport.running && !(transport.mode === "EXTERNAL_MIDI" && externalArmed)) return;
           if (lastReceivedTick != null && nextTick <= lastReceivedTick) {
             return;
           }
           lastReceivedTick = nextTick;
-          if (!transport.running && transport.mode === "EXTERNAL_MIDI") {
-            if (!externalArmed) return;
-            startTick({ tick: nextTick });
-          }
           transport.tick = nextTick;
           if (transport.mode === "EXTERNAL_MIDI" && Number.isFinite(evt.intervalMs) && evt.intervalMs > 0) {
             lastExternalTickIntervalMs = evt.intervalMs;
@@ -1891,6 +1902,25 @@ function setTransportRunning(running) {
   onTransportChange?.(running);
 }
 
+function setClockSource(source, owner = null, preserveTransport = false) {
+  if (source === "external") externalClockOwner ??= owner;
+  else externalClockOwner = null;
+  if (clockSource === source) {
+    broadcastClockStatus();
+    return;
+  }
+  clockSource = source;
+  transport.mode = source === "external" ? "EXTERNAL_MIDI" : "INTERNAL";
+  if (source === "external" && preserveTransport && transport.running) {
+    lastExternalTickIntervalMs = null;
+    broadcastClockStatus();
+  } else {
+    stopTick();
+  }
+  broadcastClockSource();
+  broadcastClockOutDevice();
+}
+
 function startTick({ tick = 0 } = {}) {
   resetParameterPlayback();
   latestClockStepAt = null;
@@ -1945,6 +1975,10 @@ function stopTick() {
 }
 
 function continueTick({ tick = null } = {}) {
+  if (!transport.running && Number.isFinite(tick)) {
+    startTick({ tick });
+    return;
+  }
   setTransportRunning(true);
   if (Number.isFinite(tick)) {
     resetParameterPlayback();
@@ -2070,10 +2104,14 @@ function getLedUIFrame() {
 function pushNiSurface() {
   if (!niSurfaces.size) return;
   const frame = state.patternControlMode ? state.renderPatternControlLED() : applyHardwareChainPreview(getLedUIFrame());
+  applyGridPlayhead(frame, getGridPlayhead());
+  if (niGridFrame && (niGridFrame.launcher !== state.patternControlMode || !isCurrentChainView(niGridFrame.view))) {
+    niGridFrame = null;
+  }
   const [, ui] = getNiUiClient();
   const payload = JSON.stringify({ type: "ni_surface", ...niSurfaceSnapshot(state, frame, clockSource, {
     uiMode: fullScaleMode, midiOutputs: ui?.midiOutputs
-  }) });
+  }), gridImage: niGridFrame?.image });
   for (const [ws, previous] of niSurfaces) {
     if (previous === payload || ws.readyState !== ws.OPEN || ws.bufferedAmount > 16384) continue;
     ws.send(payload);
@@ -2159,14 +2197,40 @@ function getNoteChainFrame() {
   return { ...noteChainView(), spans: state.noteChainSpans(opts), activeCells: state.noteViewActiveCells(opts) };
 }
 
-function broadcastLedUIFrame(ws, noteChains = getNoteChainFrame(), playhead = state.gridPlayhead()) {
+function getGridPlayhead() {
+  const page = state.pages[state.currentPage];
+  const pattern = state.getPattern();
+  if (!transport.running || page?.sequencerStopped || !pattern || state.patternControlMode) return null;
+  return Math.max(0, Math.floor(state.playheads[state.currentPage] ?? 0)) % Math.max(1, pattern.length_steps);
+}
+
+function applyGridPlayhead(frame, playhead) {
+  const level = state.ledLevels.playhead;
+  if (playhead == null || !level || Math.floor(playhead / 16) !== (state.getPattern()?.barView || 0)) return;
+  const page = state.pages[state.currentPage];
+  const rows = fullScaleMode && page.sequencerType !== "cc" ? 8 : 7;
+  const column = playhead % 16;
+  const isomorphic = state.isIsomorphicMode();
+  for (let y = 0; y < rows; y++) {
+    const index = y * 16 + column;
+    frame[index] = isomorphic ? Math.max(frame[index], Math.round(level * 0.25)) : level;
+  }
+}
+
+function getLauncherPlayhead() {
+  return transport.running && state.patternControlMode ? state.gridPlayhead().column : null;
+}
+
+function broadcastLedUIFrame(ws, noteChains = getNoteChainFrame(), gridPlayhead = getGridPlayhead(),
+  launcherPlayhead = getLauncherPlayhead()) {
   const inPatternControl = state.patternControlMode || state.patternControlHeld || state.patternHeld;
   const message = {
     type: "led_frame",
     patternControlMode: state.patternControlMode,
     frame: getLedUIFrame(),
-    playhead,
     noteChains,
+    gridPlayhead,
+    launcherPlayhead,
     octaveAnchors: inPatternControl ? [] : state.octaveAnchorCells({ uiMode: fullScaleMode }),
     octaveOverlays: inPatternControl ? Array.from({ length: 9 }, () => []) : state.octaveOverlaySnapshot({ uiMode: fullScaleMode }),
     deviceHasData: state.pages.map((p, idx) => (idx === 0 ? null : state.deviceHasData(idx))),
@@ -2204,14 +2268,16 @@ function frameTick() {
   const chainViewKey = JSON.stringify(noteChains);
   const noteChainsChanged = chainViewKey !== lastNoteChainView;
   lastNoteChainView = chainViewKey;
-  const playhead = state.gridPlayhead();
-  const playheadKey = JSON.stringify(playhead);
-  const playheadChanged = playheadKey !== lastGridPlayhead;
-  lastGridPlayhead = playheadKey;
+  const gridPlayhead = getGridPlayhead();
+  const launcherPlayhead = getLauncherPlayhead();
+  const gridPlayheadChanged = gridPlayhead !== lastGridPlayhead || launcherPlayhead !== lastLauncherPlayhead;
+  lastGridPlayhead = gridPlayhead;
+  lastLauncherPlayhead = launcherPlayhead;
   const displayFrame = applyHardwareChainPreview(backFrame);
+  applyGridPlayhead(displayFrame, gridPlayhead);
   if (framesEqual(displayFrame, frontFrame) && !forceNextSend) {
     dirtyFrame = false;
-    if (noteChainsChanged || playheadChanged) broadcastLedUIFrame(null, noteChains, playhead);
+    if (noteChainsChanged || gridPlayheadChanged) broadcastLedUIFrame(null, noteChains, gridPlayhead, launcherPlayhead);
     return;
   }
   dirtyFrame = false;
@@ -2224,7 +2290,7 @@ function frameTick() {
   }
   frontFrame = displayFrame.slice();
   forceNextSend = false;
-  broadcastLedUIFrame(null, noteChains, playhead);
+  broadcastLedUIFrame(null, noteChains, gridPlayhead, launcherPlayhead);
   const patternDevices = patternControllerDevices();
   if (patternDevices.length) {
     const patternFrame = state.renderPatternControlLED();

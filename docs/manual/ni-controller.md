@@ -3,15 +3,22 @@
 ## Setup
 
 The macOS Studio Grid installer includes the bridge. In Studio Grid, open
-**Settings → General** and turn on **Native Instruments bridge**. The
+**Settings → NI Bridge** and turn on **Enable NI bridge**. The
 setting takes effect immediately and is saved for the next launch. Studio Grid
 opens the NI Host Integration Agent in the background when it is installed.
 Select `studiogrid` from the controller's instance menu.
+
+The bridge runs in the background by default. Turn on **Show displays on
+screen** in the same tab to mirror both displays in a separate window. Closing
+that window returns the bridge to background mode.
 
 The bridge automatically registers `studiogrid` on every connected NI
 controller with two 480 × 272 displays and an Encdr instance route. You can
 connect controllers before or after startup. They share the same Studio Grid
 session, with independent button holds and display modes.
+The right display mirrors the Studio Grid window's sequencer grid, including
+track colors, chain sweeps, note overlays, and the playhead. When the Studio
+Grid window is closed, the bridge uses its LED grid view.
 
 - **Displays and mapped controls** on Komplete Kontrol S49, S61, and S88 MK2,
   Maschine MK3, and Maschine Plus.
