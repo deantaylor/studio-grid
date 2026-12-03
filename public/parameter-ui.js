@@ -120,6 +120,7 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
   }
 
   function updatePointer(event, button) {
+    if (!pointer.absolute || pointer.wheeled) return;
     if (Math.abs(event.clientY - pointer.y) >= DRAG_DISTANCE) pointer.drag = true;
     if (!pointer.drag) return;
     const rect = button.getBoundingClientRect();
@@ -196,10 +197,14 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
     button.type = "button";
     button.className = "parameter-step";
     button.append(document.createElement("span"));
+    let adjusted = false;
+    let adjustedClickSequence = false;
     button.onpointerdown = (event) => {
-      if (event.button !== 0 || !(event.metaKey || event.ctrlKey)) return;
-      event.preventDefault();
-      pointer = { id: event.pointerId, target: targetAt(index), y: event.clientY, drag: false };
+      if (event.button !== 0 || pointer) return;
+      adjusted = false;
+      const absolute = event.metaKey || event.ctrlKey;
+      if (absolute) event.preventDefault();
+      pointer = { id: event.pointerId, button, target: targetAt(index), y: event.clientY, absolute };
       button.setPointerCapture(event.pointerId);
     };
     button.onpointermove = (event) => {
@@ -208,15 +213,28 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
     button.onpointerup = (event) => {
       if (pointer?.id !== event.pointerId) return;
       updatePointer(event, button);
-      const { target, drag, value } = pointer;
+      const { target, value } = pointer;
       pointer = null;
-      edit(target, { lock: drag ? value : null });
+      adjusted = value !== undefined;
+      if (adjusted) {
+        edit(target, { lock: value });
+        render();
+      }
+    };
+    button.onlostpointercapture = button.onpointercancel = (event) => {
+      if (pointer?.id !== event.pointerId) return;
+      pointer = null;
       render();
     };
-    button.onlostpointercapture = button.onpointercancel = () => {
-      if (!pointer) return;
-      pointer = null;
-      render();
+    button.onclick = (event) => {
+      adjustedClickSequence = adjusted || (event.detail === 2 && adjustedClickSequence);
+    };
+    button.ondblclick = () => {
+      if (adjustedClickSequence) return;
+      const target = targetAt(index);
+      const lane = laneAt(target);
+      const lock = button.classList.contains("locked") ? null : parameterValue(lane, lane?.baseline?.value ?? 0);
+      edit(target, { lock });
     };
     button.oncontextmenu = (event) => {
       event.preventDefault();
@@ -239,6 +257,17 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
     columns.append(button);
     return button;
   });
+
+  columns.addEventListener("wheel", (event) => {
+    if (!pointer || !event.deltaY) return;
+    event.preventDefault();
+    const { button, target } = pointer;
+    const lane = laneAt(target);
+    pointer.wheeled = true;
+    const value = Number(button.dataset.value || lane?.native?.min || 0);
+    pointer.value = parameterValue(lane, value + Math.sign(event.deltaY));
+    paint(button, pointer.value, true, lane);
+  }, { passive: false });
 
   slideMenu.onclick = () => {
     if (context) edit(context.target, { slide: context.slide });
@@ -329,7 +358,7 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
         button.title = title;
         button.setAttribute("aria-label", title);
       }
-      if (pointer?.target.step !== abs) paint(button, value, locked, lane);
+      if (pointer?.button !== button || pointer.value === undefined) paint(button, value, locked, lane);
     });
   }
 

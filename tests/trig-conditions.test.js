@@ -4,7 +4,7 @@ import { trigKeyLabel } from "../public/trig-ui.js";
 import { ParameterEngine } from "../public/parameter-engine.js";
 import { LAUNCHER_PARAMETER_PAGE } from "../public/parameter-midi.js";
 import { SGridState } from "../server/state.js";
-import { evaluateTrig, normalizeTrig } from "../server/trig-conditions.js";
+import { evaluateTrig, normalizeTrig, previewTrigIndicator } from "../server/trig-conditions.js";
 
 const context = { iteration: 1, pre: false, nei: false, fill: false, last: false };
 const passes = (rule, overrides) => evaluateTrig(normalizeTrig(rule), { ...context, ...overrides }).passed;
@@ -158,6 +158,29 @@ test("pitch conditions offset chords up or down independently without changing t
   assert.deepEqual(pitches(state.tick()), [48, 52]);
   assert.deepEqual(pitches(state.tick()), [43, 47]);
   assert.deepEqual(state.snapshot(), before);
+});
+
+test("a pitch change without its own condition shares the execution result", (t) => {
+  const trig = normalizeTrig({ condition: "probability", probability: 50, pitch: { semitones: 12 } });
+  const random = t.mock.method(Math, "random", () => 0.25);
+  assert.deepEqual(evaluateTrig(trig, context), { passed: true, reference: true, transpose: 12 });
+  assert.equal(random.mock.callCount(), 1);
+  random.mock.mockImplementation(() => 0.75);
+  assert.deepEqual(evaluateTrig(trig, context), { passed: false, reference: false, transpose: 0 });
+  assert.equal(random.mock.callCount(), 2);
+  assert.equal(previewTrigIndicator(trig, context), false);
+});
+
+test("an explicit pitch condition can trigger a note outside its execution condition", () => {
+  const state = new SGridState();
+  state.setPatternLength(1, 1, 1);
+  note(state, 1, 0, { condition: "first", pitch: { condition: "fill", semitones: 12 } });
+  assert.deepEqual(noteEvents(state.tick()).map(({ pitch }) => pitch), [48]);
+  assert.deepEqual(noteEvents(state.tick()), []);
+  state.fill = true;
+  assert.deepEqual(noteEvents(state.tick()).map(({ pitch }) => pitch), [60]);
+  state.resetTickCounters();
+  assert.deepEqual(noteEvents(state.tick()).map(({ pitch }) => pitch), [60]);
 });
 
 test("negative microtiming evaluates once and schedules accepted notes and locks before the boundary", (t) => {

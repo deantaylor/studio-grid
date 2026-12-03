@@ -5582,33 +5582,32 @@ function renderPatternRow() {
 }
 
 function renderBarRow() {
-  parameterUI?.render();
   if (!barRow) return;
   barRow.innerHTML = "";
   const patIdx = activePatterns[currentPage] || 1;
   const len = (patternLengths[currentPage] && patternLengths[currentPage][patIdx]) || 16;
   const bars = Math.max(1, Math.ceil(len / 16));
-  const maxButtons = 4;
   const storedBar = (barViews[currentPage] && barViews[currentPage][patIdx]) || 0;
   const playingBar = (barPlayheads[currentPage] && barPlayheads[currentPage][patIdx] != null)
     ? barPlayheads[currentPage][patIdx]
     : null;
-  const playingBarClamped = playingBar == null ? null : Math.min(playingBar, maxButtons - 1);
   const currentBar = Math.min(storedBar, bars - 1);
   if (storedBar !== currentBar) {
     if (!barViews[currentPage]) barViews[currentPage] = [];
     barViews[currentPage][patIdx] = currentBar;
   }
-  for (let i = 0; i < maxButtons; i++) {
+  parameterUI?.render();
+  for (let i = 0; i < Math.max(4, bars); i++) {
     const btn = document.createElement("button");
+    btn.type = "button";
     btn.className = "bar-btn";
-    const isPlaying = playingBarClamped === i;
-    btn.textContent = String(i + 1);
-    if (isPlaying) btn.classList.add("playing");
+    btn.title = `Bar ${i + 1}`;
+    btn.setAttribute("aria-label", btn.title);
+    btn.setAttribute("aria-pressed", String(i === currentBar));
+    if (i === playingBar) btn.classList.add("playing");
     const enabled = i < bars;
     if (i === currentBar) btn.classList.add("active");
     if (!enabled || patternControlActive) {
-      btn.classList.add("disabled");
       btn.disabled = true;
     } else {
       btn.onclick = () => {
@@ -5650,7 +5649,7 @@ function applyPatternScaleUI() {
   if (!patternScaleToggle) return;
   const patIdx = activePatterns[currentPage] || 1;
   const scaleVal = (patternTimeScales[currentPage] && patternTimeScales[currentPage][patIdx]) || 1;
-  patternScaleToggle.textContent = `${scaleVal}x`;
+  patternScaleToggle.textContent = String(1 / scaleVal);
   patternScaleToggle.dataset.patternScale = String(scaleVal);
 }
 
@@ -5819,11 +5818,6 @@ function applyPatternLauncherTypeUI() {
     btn.disabled = showLauncher;
   });
   [copyPatternBtn, copyBarBtn, pasteBtn, clearBtn, followBtn].forEach(disableControls);
-  if (barRow) {
-    barRow.querySelectorAll("button").forEach((btn) => {
-      btn.disabled = showLauncher;
-    });
-  }
   if (deviceToolbar) {
     if (!showLauncher) {
       deviceToolbarBaseHeight = deviceToolbar.offsetHeight || deviceToolbarBaseHeight;
@@ -7612,7 +7606,7 @@ if (patternScaleToggle) {
     ws?.readyState === WebSocket.OPEN &&
       ws.send(JSON.stringify({ type: "set_pattern_time_scale", pattern: patIdx, scale: nextVal }));
     applyPatternScaleUI();
-    showToast(`Scale set to ${nextVal}x`);
+    showToast(`Scale set to ${1 / nextVal}`);
   };
 }
 

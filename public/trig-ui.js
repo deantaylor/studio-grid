@@ -23,12 +23,12 @@ export function mountTrigEditor({ read, send }) {
   const pitchFields = form.querySelector("[data-pitch]");
   let target;
 
-  function mountRule(group) {
+  function mountRule(group, defaultLabel = "None") {
     const condition = group.querySelector("select");
     const cycle = group.querySelector("[data-cycle]");
     const probabilityField = group.querySelector("[data-probability]");
     const probability = probabilityField.querySelector("input");
-    condition.replaceChildren(...conditions.map(([value, label]) => new Option(label, value)));
+    condition.replaceChildren(...conditions.map(([value, label]) => new Option(value === "none" ? defaultLabel : label, value)));
 
     let a = 1;
     let b = 1;
@@ -91,7 +91,7 @@ export function mountTrigEditor({ read, send }) {
   }
 
   const gate = mountRule(form.querySelector("[data-gate]"));
-  const pitch = mountRule(pitchFields);
+  const pitch = mountRule(pitchFields, "Same as execution");
   function showPitch() {
     pitchFields.hidden = !pitchToggle.checked;
     pitchFields.disabled = !pitchToggle.checked || pitchToggle.disabled;
