@@ -414,7 +414,7 @@ test("assignment conflicts are rejected and saved data retains lock-only pattern
   state.setCCNumber(2, 21);
   assert.match(state.setParameterAssignment(1, 1, assignment(1)), /existing CC sequencer/);
   state.setParameterStep(1, 1, 0, 3, lock(0, true));
-  state.setParameterStep(1, 1, 2, 3, lock(null, true));
+  state.setParameterStep(1, 1, 2, 3, { slide: true });
   assert.equal(state.deviceHasData(1), true);
   const exported = JSON.parse(JSON.stringify(state.snapshot()));
   const loaded = routedState();
@@ -614,6 +614,31 @@ test("a failed transmission is never recorded as sent and does not retry automat
   assert.equal(playback.status(1, 0).lastSent, null);
   assert.equal(playback.status(1, 0).valid, false);
   assert.match(reports[0], /transmission failed/);
+});
+
+test("deleting a lock cancels its slide and adding a new lock starts without slide", () => {
+  const state = routedState();
+  const { playback, writes, time } = host();
+  const lane = assignment(0);
+  state.setParameterAssignment(1, 0, lane);
+  state.setParameterStep(1, 1, 0, 0, lock(99, true));
+  state.setParameterStep(1, 1, 0, 4, lock(32));
+  playback.configure(structuredClone(state.parameterConfig()), { verified: lane.id });
+  checkStep(state, playback, 0);
+  time(120);
+  playback.sample(24);
+  assert.equal(writes.length, 2);
+
+  state.setParameterStep(1, 1, 0, 0, { lock: null });
+  const steps = state.pages[1].patterns[1].parameterSteps[0];
+  assert.equal(steps[0], undefined);
+  playback.configure(structuredClone(state.parameterConfig()));
+  time(240);
+  playback.sample(48);
+  assert.equal(writes.length, 2);
+
+  state.setParameterStep(1, 1, 0, 0, { lock: 22 });
+  assert.deepEqual(steps[0], lock(22));
 });
 
 test("pattern switches and reassignment restore the old target before the next lock", () => {

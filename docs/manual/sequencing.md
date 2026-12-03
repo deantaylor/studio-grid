@@ -10,6 +10,7 @@
 - Use ↑ and ↓ on the keyboard to scroll to notes that move outside the visible grid.
 - Right-click active steps for accent/slide options where supported.
 - Hold an active note and press the step to the right to set slide.
+- In **Conditions**, a pitch change follows the **Execution** condition by default. A separate pitch condition can trigger the transposed note on its own. If both conditions pass, the step plays once at the changed pitch.
 
 ## Chain Behavior
 - You can create extended note chains across consecutive active notes.
@@ -22,7 +23,7 @@
 - Copy/paste supports full pattern and current bar.
 - Clear supports bar or full pattern.
 - Follow mode pins bar view to playhead when enabled.
-- Pattern speed supports `1x`, `2x`, `4x`.
+- Pattern scale offers `1`, `0.5`, and `0.25` for full, half, and quarter speed.
 - Pattern length supports up to 128 steps.
 - Auto-fill can duplicate existing bars when extending length.
 
@@ -36,7 +37,7 @@
 ## Patterns, Bars, and Switching
 - Each device has 8 patterns.
 - Pattern switches queue at end-of-pattern.
-- Bar view buttons select the active 16-step chunk.
+- Bar dots select a 16-step chunk. Use the chevron to follow the playhead.
 
 ## MIDI, Clock, and Transport
 - Transport supports play/stop from UI and hardware interactions.

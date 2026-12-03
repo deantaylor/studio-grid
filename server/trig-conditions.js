@@ -44,8 +44,7 @@ function matches(rule, { iteration, last, pre, nei, fill }) {
   return inverted ? !match : match;
 }
 
-export function previewTrigIndicator(trig, context) {
-  const rule = trig.condition === "none" ? trig.pitch : trig;
+function previewRule(rule, context) {
   if (!rule) return false;
   switch (rule.condition) {
     case "pre": case "not_pre": case "nei": case "not_nei":
@@ -57,12 +56,20 @@ export function previewTrigIndicator(trig, context) {
   }
 }
 
+export function previewTrigIndicator(trig, context) {
+  const pitch = context.pitched === false ? null : trig.pitch;
+  if (trig.condition === "none") return previewRule(pitch, context);
+  return previewRule(trig, context) || (!!pitch && pitch.condition !== "none" && previewRule(pitch, context));
+}
+
 export function evaluateTrig(trig, context) {
   if (!trig) return { passed: true, transpose: 0 };
-  const passed = matches(trig, context);
+  const executionPassed = matches(trig, context);
+  const pitch = context.pitched === false ? null : trig.pitch;
+  const pitchPassed = !!pitch && (pitch.condition === "none" ? executionPassed : matches(pitch, context));
   return {
-    passed,
-    reference: ["none", "pre", "not_pre"].includes(trig.condition) ? undefined : passed,
-    transpose: passed && trig.pitch && matches(trig.pitch, context) ? trig.pitch.semitones : 0
+    passed: executionPassed || pitchPassed,
+    reference: ["none", "pre", "not_pre"].includes(trig.condition) ? undefined : executionPassed,
+    transpose: pitchPassed ? pitch.semitones : 0
   };
 }

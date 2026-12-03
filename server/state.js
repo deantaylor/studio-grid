@@ -764,7 +764,7 @@ export class SGridState {
     if (pattern < 1 || pattern > 8) return;
     const pat = pg.patterns[pattern];
     if (!pat) return;
-    // supported UI options are 1x/2x/4x; clamp to avoid accidental sub-1 values
+    // Store a duration multiplier. The UI displays its reciprocal as a speed.
     const safe = Math.max(1, Math.min(4, Number(scale) || 1));
     pat.time_scale = safe;
     // preserve phase based on accumulated ticks; playhead will be recomputed in tick()
@@ -885,7 +885,7 @@ export class SGridState {
     if (!steps || !Number.isInteger(step) || step < 0 || step >= pat.length_steps) return;
     const assignment = track.parameterLanes[lane];
     if (assignment?.native && Number.isInteger(edit.lock)) edit = { ...edit, lock: parameterValue(assignment, edit.lock) };
-    const result = laneSteps([{ [step]: { ...steps[step], ...edit } }])[0][step];
+    const result = edit.lock === null ? undefined : laneSteps([{ [step]: { ...steps[step], ...edit } }])[0][step];
     if (result) steps[step] = result;
     else delete steps[step];
     if (!this.hasTrig(pat, step) && pat.steps[step]) delete pat.steps[step].trig;
@@ -924,7 +924,8 @@ export class SGridState {
       last,
       pre: playback.reference,
       nei: this.trigPlayback[page - 1]?.reference ?? false,
-      fill: this.fill
+      fill: this.fill,
+      pitched: !!pattern.steps[step]?.on && this.pages[page]?.sequencerType !== "cc"
     });
     if (result.reference !== undefined) playback.reference = result.reference;
     return result;
@@ -968,8 +969,9 @@ export class SGridState {
         continue;
       }
       const offset = indicator.cycle * cycleTicks + step * scale;
+      const pitched = !!pat.steps[step]?.on && track.sequencerType !== "cc";
       if (offset - trackTick < changeIn
-          && previewTrigIndicator(rule, { iteration: indicator.iteration, last, fill: this.fill })) active.push(step);
+          && previewTrigIndicator(rule, { iteration: indicator.iteration, last, fill: this.fill, pitched })) active.push(step);
     }
     return active;
   }
@@ -4100,7 +4102,7 @@ export class SGridState {
       if (page.sequencerStopped) {
         continue; // skip processing while stopped; playhead stays parked
       }
-      const scaleFactor = Math.max(1, Math.round(pat.time_scale || 1)); // 1x/2x/4x
+      const scaleFactor = Math.max(1, Math.round(pat.time_scale || 1));
       const currentTicks = this.pageTicks[p] || 0;
       const len = Math.max(1, pat.length_steps);
       const stepPos = Math.floor(currentTicks / scaleFactor) % len;

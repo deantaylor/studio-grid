@@ -83,7 +83,7 @@ export function niSurfaceSnapshot(state, frame, clockSource, { uiMode = true, mi
       { label: "Scale", value: state.scale.mode.replaceAll("_", " ") },
       { label: "Pattern", value: String(track.active_pattern), pending: track.pending_pattern },
       { label: "Length", value: String(length) },
-      { label: "Scale", value: `${pattern.time_scale || 1}x` },
+      { label: "Scale", value: String(1 / (pattern.time_scale || 1)) },
       { label: "Bar", value: String((pattern.barView || 0) + 1), count: Math.ceil(length / 16) }
     ],
     frame

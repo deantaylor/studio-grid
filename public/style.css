@@ -683,8 +683,7 @@ body {
 }
 
 .tabs button:hover,
-.clock-toggle:hover,
-.bar-row .bar-btn:not(.disabled):hover {
+.clock-toggle:hover {
   background: var(--hover);
 }
 
@@ -1497,22 +1496,24 @@ canvas#grid.chain-dragging {
 .bar-row-wrap {
   display: flex;
   align-items: center;
-  gap: var(--spacing-2);
+  gap: var(--spacing-8);
   justify-content: center;
 }
 .bar-row,
 .bar-numbers {
   display: flex;
-  gap: var(--spacing-2);
+  gap: var(--spacing-8);
   align-items: center;
   justify-content: center;
 }
+.bar-row-wrap .label-text { padding-right: 0; }
 .bar-row .follow-btn {
-  --base: var(--panel-strong);
+  background: transparent;
+  border: none;
   border-radius: var(--radius-sm);
   color: var(--muted);
-  width: 16px;
-  min-width: 16px;
+  width: 20px;
+  height: 24px;
   padding: 0;
   display: grid;
   place-items: center;
@@ -1521,45 +1522,34 @@ canvas#grid.chain-dragging {
 
 .bar-row .follow-btn[aria-pressed="true"] { color: var(--fg); }
 .bar-row .follow-btn:disabled { opacity: 0.4; }
-.bar-row .follow-btn i::before { width: 10px; height: 10px; }
+.bar-row .follow-btn i::before { width: 18px; height: 18px; }
 
 .bar-row .bar-btn {
-  min-width: 32px;
-  height: 32px;
-  padding: 0 var(--spacing-8);
-  border-radius: var(--radius-sm);
+  width: 12px;
+  height: 12px;
+  padding: 0;
+  border-radius: 50%;
   border: none;
   background: var(--panel-strong);
-  color: var(--fg);
   cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 12px;
-  line-height: 12px;
 }
+.bar-row .bar-btn:not(:disabled):hover {
+  background: var(--overlay-strong);
+}
+.bar-row .bar-btn.playing,
 .bar-row .bar-btn.active {
-  background: var(--fg);
-  color: var(--surface);
+  background: #d3c2c7;
 }
-.bar-row .bar-btn.playing {
-  color: var(--accent-secondary);
-}
-.bar-row .bar-btn.active.playing {
-  background: var(--fg);
-  color: var(--surface);
-}
-.bar-row .bar-btn.playing.flash {
-  color: var(--bg);
+.bar-numbers:has(.playing) .bar-btn.active:not(.playing):not(:disabled) {
+  background: var(--overlay-strong);
 }
 .bar-row .bar-btn.playing.flash,
-.bar-row .bar-btn.active.playing.flash {
-  color: var(--fg);
-  transition: color 0.12s ease;
+.bar-row .bar-btn.active:not(:disabled):hover {
+  background: var(--fg);
 }
-.bar-row .bar-btn.disabled {
-  opacity: 0.4;
-  cursor: none;
+.bar-row .bar-btn:disabled {
+  background: #202020;
+  cursor: default;
 }
 
 .pattern-scale {

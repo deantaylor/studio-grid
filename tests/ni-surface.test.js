@@ -24,7 +24,7 @@ test("the NI screen uses the selected Studio Grid track, order, and frame", () =
   assert.deepEqual(surface.patterns[0], { number: 1, active: true, pending: false, occupied: false, level: 12 });
   assert.deepEqual(surface.patterns[1], { number: 2, active: false, pending: true, occupied: true, level: 6 });
   assert.equal(surface.frame[48], 15);
-  assert.deepEqual(surface.parameters.map(({ value }) => value), ["120", "50", "B", "minor", "1", "32", "1x", "2"]);
+  assert.deepEqual(surface.parameters.map(({ value }) => value), ["120", "50", "B", "minor", "1", "32", "1", "2"]);
   assert.deepEqual(niControlCommand(state, { slot: 2 }, "internal"), { type: "set_page", page: 1 });
   assert.deepEqual(niControlCommand(state, { pattern: 8 }, "internal"), { type: "set_pattern", pattern: 8 });
   assert.deepEqual(niControlCommand(state, { dial: -2 }, "internal"), { type: "set_note_view_offset", page: 3, offset: -2 });
