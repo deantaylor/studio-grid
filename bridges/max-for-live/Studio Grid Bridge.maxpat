@@ -68,7 +68,7 @@
         "box": {
           "id": "hint",
           "maxclass": "comment",
-          "text": "Connect in Studio Grid → Settings → Adapters",
+          "text": "Reconnect in Studio Grid → Settings → Adapters",
           "patching_rect": [
             12.0,
             107.0,

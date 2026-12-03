@@ -1103,6 +1103,7 @@ const NON_DIRTY_WS_TYPES = new Set([
   "g2_bind_lane",
   "g2_test_parameter",
   "live_list_tracks",
+  "live_reconnect",
   "live_read_devices",
   "parameter_preview_result",
   "set_monome_controls",

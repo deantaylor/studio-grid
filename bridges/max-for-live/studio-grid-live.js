@@ -31,95 +31,105 @@ function children(api, name) {
   return ids;
 }
 
-function routingName(api, property) {
-  var atoms = api.get(property);
-  if (Array.isArray(atoms) && atoms[0] === "dictionary" && atoms[1]) {
-    return String(new Dict(atoms[1]).get("display_name") || "");
-  }
-  var raw = Array.isArray(atoms) ? atoms.join(" ") : String(atoms);
-  if (raw.indexOf("dictionary ") === 0) return String(new Dict(raw.slice(11)).get("display_name") || "");
-  try {
-    var route = JSON.parse(raw);
-    return String(route.display_name || "");
-  } catch (error) {
-    return "";
-  }
-}
+var subscriptions = {};
 
 function trackIds() {
-  return children(new LiveAPI(null, "live_set"), "tracks");
+  var song = new LiveAPI(null, "live_set");
+  return children(song, "tracks").concat(children(song, "return_tracks"), children(song, "master_track"));
 }
 
 function tracks() {
-  var ids = trackIds();
-  var result = [];
-  for (var i = 0; i < ids.length; i++) {
-    var track = object(ids[i]);
-    if (Number(scalar(track, "has_midi_input")) !== 1) continue;
-    result.push({
-      index: ids[i], name: String(scalar(track, "name")),
-      source: routingName(track, "input_routing_type"), channel: routingName(track, "input_routing_channel")
-    });
-  }
-  return result;
-}
-
-function trackFor(id) {
-  if (trackIds().indexOf(id) === -1) throw Error("The Live track is no longer available.");
-  var track = object(id);
-  if (Number(scalar(track, "has_midi_input")) !== 1) throw Error("Choose a Live MIDI track.");
-  return track;
-}
-
-function deviceList(container, prefix, result) {
-  var ids = children(container, "devices");
-  for (var i = 0; i < ids.length; i++) {
-    if (ids[i] === ownDevice) continue;
-    var device = object(ids[i]);
-    var name = prefix + String(scalar(device, "name"));
-    result.push({ id: ids[i], name: name });
-    if (Number(scalar(device, "can_have_chains")) === 1) {
-      var chains = children(device, "chains");
-      for (var c = 0; c < chains.length; c++) {
-        var chain = object(chains[c]);
-        deviceList(chain, name + " / " + String(scalar(chain, "name")) + " / ", result);
-      }
-    }
-  }
-}
-
-function canWrite(parameter) {
-  return Number(scalar(parameter, "is_enabled")) === 1 && Number(scalar(parameter, "state")) === 0 &&
-    Number(scalar(parameter, "automation_state")) === 0;
-}
-
-function devices(track) {
-  var list = [];
-  deviceList(trackFor(track), "", list);
-  return list.map(function (entry) {
-    var parameters = children(object(entry.id), "parameters").map(function (id) {
-      var parameter = object(id);
-      return {
-        id: id, device: entry.id, track: track, name: String(scalar(parameter, "name")),
-        value: Number(scalar(parameter, "value")), min: Number(scalar(parameter, "min")),
-        max: Number(scalar(parameter, "max")), quantized: Number(scalar(parameter, "is_quantized")) === 1,
-        writable: canWrite(parameter)
-      };
-    }).filter(function (parameter) {
-      return isFinite(parameter.value) && isFinite(parameter.min) && isFinite(parameter.max);
-    });
-    return { name: entry.name, parameters: parameters };
+  return trackIds().map(function (id, index) {
+    return { index: index, name: String(scalar(object(id), "name")) };
   });
 }
 
+// Keep top-level device indexes compatible with AbletonOSC. Append nested devices.
+function appendDevices(container, prefix, result, nested) {
+  children(container, "devices").forEach(function (id) {
+    var device = object(id);
+    var name = prefix + String(scalar(device, "name"));
+    result.push({ id: id, name: name });
+    if (Number(scalar(device, "can_have_chains")) !== 1) return;
+    children(device, "chains").concat(children(device, "return_chains")).forEach(function (chainId) {
+      var chain = object(chainId);
+      appendDevices(chain, name + " / " + String(scalar(chain, "name")) + " / ", nested, nested);
+    });
+  });
+}
+
+function trackDevices(index) {
+  var id = trackIds()[index];
+  if (!id) throw Error("The Live track is no longer available.");
+  var nested = [];
+  var top = [];
+  appendDevices(object(id), "", top, nested);
+  return top.concat(nested);
+}
+
+function parameterIds(track, device) {
+  var entry = trackDevices(track)[device];
+  if (!entry || entry.id === ownDevice) return [];
+  return children(object(entry.id), "parameters");
+}
+
+function canWrite(parameter) {
+  return Number(scalar(parameter, "is_enabled")) === 1 && [0, 1].indexOf(Number(scalar(parameter, "state"))) !== -1 &&
+    Number(scalar(parameter, "automation_state")) === 0;
+}
+
+function readParameters(track, device, start) {
+  var ids = parameterIds(track, device);
+  var end = Math.min(start + 48, ids.length);
+  var parameters = [];
+  for (var index = start; index < end; index++) {
+    var parameter = object(ids[index]);
+    parameters.push({
+      index: index, name: String(scalar(parameter, "name")),
+      value: Number(scalar(parameter, "value")), min: Number(scalar(parameter, "min")),
+      max: Number(scalar(parameter, "max")), quantized: Number(scalar(parameter, "is_quantized")) === 1,
+      writable: canWrite(parameter)
+    });
+  }
+  return { parameters: parameters, next: end < ids.length ? end : null };
+}
+
+function addressedParameter(data) {
+  var id = parameterIds(data.track, data.device)[data.parameter];
+  if (!id || (data.parameterId && data.parameterId !== id)) throw Error("The Live parameter moved. Refresh its assignment.");
+  return object(id);
+}
+
 function selectedParameter(data) {
-  var list = [];
-  deviceList(trackFor(data.track), "", list);
-  if (!list.some(function (device) { return device.id === data.device; })) throw Error("The Live device moved. Inspect the track again.");
-  if (children(object(data.device), "parameters").indexOf(data.parameter) === -1) throw Error("The parameter is no longer available.");
-  var parameter = object(data.parameter);
-  if (!canWrite(parameter)) throw Error("Choose an enabled parameter without Live automation.");
+  var parameter = addressedParameter(data);
+  if (!canWrite(parameter)) throw Error("Choose an enabled parameter without active Live automation.");
   return parameter;
+}
+
+function requestedValue(parameter, value) {
+  if (typeof value !== "number" || !isFinite(value) ||
+      value < Number(scalar(parameter, "min")) || value > Number(scalar(parameter, "max"))) {
+    throw Error("Enter a value within the parameter's range.");
+  }
+  return Number(scalar(parameter, "is_quantized")) === 1 ? Math.round(value) : value;
+}
+
+function observeParameter(data) {
+  var address = [data.track, data.device, data.parameter];
+  var key = [data.peer].concat(address).join("/");
+  var watched = subscriptions[key];
+  if (watched) {
+    watched.property = "";
+    delete subscriptions[key];
+  }
+  if (!data.enabled) return;
+  var id = Number(addressedParameter(data).id);
+  var observer = new LiveAPI(function (atoms) {
+    if (atoms[0] !== "value" || typeof atoms[1] !== "number" || !isFinite(atoms[1])) return;
+    outlet(0, "event", JSON.stringify({ peer: data.peer, address: address, value: atoms[1] }));
+  }, "id " + id);
+  subscriptions[key] = observer;
+  observer.property = "value";
 }
 
 function reply(target, result, error) {
@@ -130,18 +140,15 @@ function testParameter(data) {
   if (activeTest) throw Error("Finish the current parameter test first.");
   var parameter = selectedParameter(data);
   var original = Number(scalar(parameter, "value"));
-  var min = Number(scalar(parameter, "min"));
-  var max = Number(scalar(parameter, "max"));
-  var requested = Number(data.value);
-  if (!isFinite(requested) || requested < min || requested > max) throw Error("Enter a value within the parameter's range.");
-  if (Number(scalar(parameter, "is_quantized")) === 1) requested = Math.round(requested);
+  var requested = requestedValue(parameter, data.value);
+  var id = Number(parameter.id);
   if (requested === original) throw Error("Enter a value different from the current value.");
   parameter.set("value", requested);
   // Let Live apply the test value before reading back and restoring.
   activeTest = new Task(function () {
     try {
-      var current = object(data.parameter);
-      if (Number(current.id) !== data.parameter) throw Error("The parameter was removed during the test.");
+      var current = object(id);
+      if (Number(current.id) !== id) throw Error("The parameter was removed during the test.");
       var tested = Number(scalar(current, "value"));
       if (!canWrite(current)) throw Error("Live took control of the parameter during the test.");
       if (tested !== original && Math.abs(tested - requested) > Math.max(0.000001, Math.abs(requested) * 0.000001)) {
@@ -150,7 +157,7 @@ function testParameter(data) {
       if (tested !== original) current.set("value", original);
       activeTest = new Task(function () {
         try {
-          var restored = Number(scalar(object(data.parameter), "value"));
+          var restored = Number(scalar(object(id), "value"));
           if (restored !== original) throw Error("Live did not confirm restoration of the original value.");
           if (tested === original) throw Error("Live did not apply the test value.");
           reply(data.target, { tested: tested, restored: restored });
@@ -176,10 +183,32 @@ function request(json) {
     data = JSON.parse(json);
     if (!ready) init();
     if (!ready) throw Error("Open the bridge as a device in a Live Set.");
-    if (data.op === "hello") reply(data.target, { protocol: 1 });
+    if (data.op === "hello") reply(data.target, { protocol: 2, device: ownDevice });
     else if (data.op === "tracks") reply(data.target, tracks());
-    else if (data.op === "devices") reply(data.target, devices(data.track));
-    else if (data.op === "test") testParameter(data);
+    else if (data.op === "deviceNames") reply(data.target, trackDevices(data.track).map(function (entry) { return entry.name; }));
+    else if (data.op === "parameters") reply(data.target, readParameters(data.track, data.device, data.start));
+    else if (data.op === "value") {
+      var parameter = addressedParameter(data);
+      reply(data.target, { id: Number(parameter.id), value: Number(scalar(parameter, "value")) });
+    } else if (data.op === "set") {
+      // The server pins Live's object ID after resolving the saved address. Never
+      // resolve a realtime write to a different object if the track has moved.
+      var target = object(data.parameterId);
+      if (Number(target.id) !== data.parameterId || target.type !== "DeviceParameter" || !canWrite(target)) throw Error("The parameter is unavailable for editing.");
+      target.set("value", requestedValue(target, data.value));
+      reply(data.target, true);
+    } else if (data.op === "listen") {
+      observeParameter(data);
+      reply(data.target, true);
+    } else if (data.op === "unlistenAll") {
+      var prefix = data.peer + "/";
+      Object.keys(subscriptions).forEach(function (key) {
+        if (key.indexOf(prefix) !== 0) return;
+        subscriptions[key].property = "";
+        delete subscriptions[key];
+      });
+      reply(data.target, true);
+    } else if (data.op === "test") testParameter(data);
   } catch (error) {
     if (data) reply(data.target, null, error.message);
   }

@@ -6,6 +6,7 @@ export function mountAbletonBrowser({ root, form, send, changed }) {
   const refresh = form.querySelector("[data-live-refresh]");
   const { liveTrack: track, liveParameter: parameter } = form.elements;
   let version = "";
+  let bridge = "";
   let nextRequest = 0;
   let pending;
   let tracks = null;
@@ -17,8 +18,12 @@ export function mountAbletonBrowser({ root, form, send, changed }) {
   let active = false;
   const parameters = new Map();
 
+  root.querySelector("[data-live-reconnect]").onclick = () => send({ type: "live_reconnect" });
+
   function update() {
-    const text = connectionError || (version ? `Connected · Live ${version}` : "Waiting for AbletonOSC in Live");
+    const text = connectionError || (version ?
+      bridge ? `Connected via ${bridge}` : `Connected · Live ${version}` :
+      "Waiting for Studio Grid Bridge or AbletonOSC in Live");
     if (status.textContent !== text) status.textContent = text;
     changed();
   }
@@ -83,7 +88,7 @@ export function mountAbletonBrowser({ root, form, send, changed }) {
 
   function reset() {
     cancelRequest();
-    version = error = connectionError = "";
+    version = bridge = error = connectionError = "";
     tracks = null;
     track.replaceChildren(new Option("Select a Live track", ""));
     clearParameters();
@@ -95,9 +100,10 @@ export function mountAbletonBrowser({ root, form, send, changed }) {
     reset,
     reload,
     hide() { active = false; },
-    connection({ version: connected, error: detail }) {
+    connection({ version: connected, bridge: adapter, error: detail }) {
       if (!connected && version) reset();
       version = connected;
+      bridge = adapter || "";
       connectionError = detail || "";
       update();
       load();
@@ -122,7 +128,7 @@ export function mountAbletonBrowser({ root, form, send, changed }) {
       track.disabled = busy || !!pending || !tracks?.length;
       parameter.disabled = busy || !!pending || !parameters.size;
       refresh.disabled = busy || !!pending || !version;
-      if (!version) return "Enable the AbletonOSC control surface in Live. Studio Grid connects automatically.";
+      if (!version) return "Add Studio Grid Bridge to Live or enable the AbletonOSC control surface.";
       if (pending) return "Waiting for Live…";
       if (error) return error;
       if (!tracks?.length) return "This Live Set has no tracks.";
@@ -161,7 +167,9 @@ export function mountAbletonBrowser({ root, form, send, changed }) {
             const native = { device: device.index, parameter: entry.index, deviceName: device.name, parameterName: entry.name };
             const id = parameterKey(native);
             parameters.set(id, { ...entry, native });
-            group.append(new Option(entry.name, id));
+            const option = new Option(entry.name, id);
+            option.disabled = entry.writable === false;
+            group.append(option);
           }
           if (group.children.length) parameter.append(group);
         }

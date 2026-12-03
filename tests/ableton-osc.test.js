@@ -61,7 +61,7 @@ test("the parameter browser lists every Live track and reads devices after an ex
   };
   globalThis.document = { createElement: control };
   const controls = new Map(Array.from(
-    ["data-live-connect", "data-live-disconnect", "data-live-connection", "data-live-refresh"],
+    ["data-live-reconnect", "data-live-connection", "data-live-refresh"],
     (key) => [`[${key}]`, control()]));
   const root = { querySelector: (key) => controls.get(key) };
   const form = { ...root, elements: { liveTrack: control(), liveParameter: control() } };
@@ -81,6 +81,10 @@ test("the parameter browser lists every Live track and reads devices after an ex
   form.elements.liveParameter.value = "0/1";
   assert.match(browser.sync(false), /Current value 250/);
   assert.deepEqual(browser.selected().native, { device: 0, parameter: 1, deviceName: "Filter", parameterName: "Cutoff" });
+  browser.connection({ version: "2", bridge: "Max for Live" });
+  assert.equal(controls.get("[data-live-connection]").textContent, "Connected via Max for Live");
+  controls.get("[data-live-reconnect]").onclick();
+  assert.deepEqual(commands.at(-1), { type: "live_reconnect" });
 });
 
 test("AbletonOSC reads native parameter values through the local OSC socket", async (t) => {

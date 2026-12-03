@@ -135,7 +135,7 @@ async function handleLiveRequest(ws, data) {
   const browser = liveBrowsers.get(ws);
   if (!browser) return reply({ error: "Open Studio Grid on localhost to use the Live adapter." });
   const bridge = abletonPlayback.bridge;
-  if (!abletonPlayback.version || !bridge) return reply({ error: "Waiting for AbletonOSC in Live." });
+  if (!abletonPlayback.version || !bridge) return reply({ error: "Waiting for Studio Grid Bridge or AbletonOSC in Live." });
   if (browser.busy) return reply({ error: "A Live request is already in progress." });
   browser.busy = true;
   try {
@@ -783,7 +783,7 @@ wss.on("connection", (ws, request) => {
     if ([`http://localhost:${port}`, `http://127.0.0.1:${port}`, `http://[::1]:${port}`].includes(request.headers.origin)) {
       localNordClients.add(ws);
       liveBrowsers.set(ws, { tracks: [], devicesByTrack: new Map() });
-      ws.send(JSON.stringify({ type: "live_status", version: abletonPlayback.version }));
+      ws.send(JSON.stringify({ type: "live_status", version: abletonPlayback.version, bridge: abletonPlayback.bridge?.label }));
       void abletonPlayback.poll(state.parameterConfig());
     }
   }
@@ -1381,6 +1381,17 @@ function handleClientMessage(ws, data) {
         broadcast({ type: "g2_lock_lead", ms: data.ms });
       }
       break;
+    case "live_reconnect": {
+      if (!liveBrowsers.has(ws)) break;
+      if (transport.running || abletonPlayback.polling) {
+        ws.send(JSON.stringify({ type: "parameter_error", error: transport.running
+          ? "Stop Studio Grid playback before reconnecting Live." : "Live is already connecting. Try again shortly." }));
+        break;
+      }
+      abletonPlayback.disconnect();
+      void abletonPlayback.poll(state.parameterConfig());
+      break;
+    }
     case "live_list_tracks":
     case "live_read_devices":
       if (Number.isSafeInteger(data.requestId)) void handleLiveRequest(ws, data);
@@ -1459,8 +1470,9 @@ function handleClientMessage(ws, data) {
         const catalog = liveBrowsers.get(ws)?.devicesByTrack.get(liveTrack?.index);
         const destination = data.assignment?.native;
         const device = catalog?.devices.find((entry) => entry.index === destination?.device && entry.name === destination?.deviceName);
-        if (!abletonPlayback.version || catalog?.name !== liveTrack?.name ||
-            !device?.parameters.some((entry) => entry.index === destination?.parameter && entry.name === destination?.parameterName)) {
+        const parameter = device?.parameters.find((entry) =>
+          entry.index === destination?.parameter && entry.name === destination?.parameterName);
+        if (!abletonPlayback.version || catalog?.name !== liveTrack?.name || !parameter || parameter.writable === false) {
           ws.send(JSON.stringify({ type: "parameter_error", error: "Choose a parameter from the selected Live track." }));
           break;
         }

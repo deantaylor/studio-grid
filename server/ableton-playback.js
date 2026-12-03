@@ -1,4 +1,5 @@
 import { AbletonOSC } from "./ableton-osc.js";
+import { MaxForLiveBridge } from "./max-for-live.js";
 
 const ECHO_MS = 500;
 const VALIDATION_LEASE_MS = 1250;
@@ -16,7 +17,7 @@ function matchesWrite(entry, observed, sent) {
 }
 
 export class AbletonPlayback {
-  constructor({ changed, status, trace = () => {}, now = () => performance.now(), open = (options) => new AbletonOSC(options) }) {
+  constructor({ changed, status, trace = () => {}, now = () => performance.now(), open }) {
     this.changed = changed;
     this.status = status;
     this.trace = trace;
@@ -48,7 +49,7 @@ export class AbletonPlayback {
   }
 
   async connect() {
-    this.bridge = this.open({
+    const options = {
       onValue: (args) => this.receive(args),
       onStartup: () => {
         this.epoch++;
@@ -56,10 +57,22 @@ export class AbletonPlayback {
         this.entries.clear();
         this.changed();
       }
-    });
-    this.version = await this.bridge.connect();
+    };
+    if (!this.open) {
+      this.bridge = new MaxForLiveBridge(options);
+      try {
+        this.version = await this.bridge.connect();
+      } catch {
+        this.bridge.close();
+        this.bridge = null;
+      }
+    }
+    if (!this.version) {
+      this.bridge = this.open ? this.open(options) : new AbletonOSC(options);
+      this.version = await this.bridge.connect();
+    }
     this.lastHealthAt = this.now();
-    this.status({ version: this.version });
+    this.status({ version: this.version, bridge: this.bridge.label });
   }
 
   poll(config) {
@@ -107,6 +120,7 @@ export class AbletonPlayback {
           const key = fingerprint(lane);
           const entry = this.entries.get(key);
           if (!entry || entry.invalid) return false;
+          if (entry.listening) this.bridge.listenParameter(entry.address, false);
           entry.invalid = true;
           return true;
         }
@@ -118,7 +132,10 @@ export class AbletonPlayback {
 
   reject(key, reason) {
     const entry = this.entries.get(key);
-    if (entry) entry.invalid = true;
+    if (entry) {
+      if (entry.listening) this.bridge.listenParameter(entry.address, false);
+      entry.invalid = true;
+    }
     this.entries.delete(key);
     this.problems.set(key, reason);
     return true;
@@ -238,6 +255,11 @@ export class AbletonPlayback {
     this.trace("osc-submit", context);
     if (!this.bridge.setParameter(entry.address, value, (error) => {
       this.trace(error ? "osc-send-failed" : "osc-send-complete", { ...context, error: error?.message });
+      if (error && this.bridge?.label && this.entries.get(entry.key) === entry && !entry.invalid) {
+        if (entry.listening) this.bridge.listenParameter(entry.address, false);
+        entry.invalid = true;
+        this.changed();
+      }
     })) return false;
     entry.lastWrite = value;
     entry.echoes = entry.echoes.filter(({ until }) => until >= now);

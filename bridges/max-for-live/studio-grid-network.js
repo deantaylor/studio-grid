@@ -5,6 +5,18 @@ const host = "127.0.0.1";
 const socket = dgram.createSocket("udp4");
 const pending = new Map();
 let next = 0;
+const operations = new Set(["hello", "tracks", "deviceNames", "parameters", "value", "set", "listen", "test", "unlistenAll"]);
+const index = (value) => Number.isSafeInteger(value) && value >= 0;
+
+function valid(request) {
+  if (!Number.isSafeInteger(request?.id) || !operations.has(request.op)) return false;
+  if (["hello", "tracks", "unlistenAll"].includes(request.op)) return true;
+  if (request.op === "set") return index(request.parameterId) && request.parameterId > 0 && Number.isFinite(request.value);
+  if (!index(request.track)) return false;
+  if (request.op === "deviceNames") return true;
+  if (!index(request.device)) return false;
+  return request.op === "parameters" ? index(request.start) : index(request.parameter);
+}
 
 function send(peer, value) {
   const bytes = Buffer.from(JSON.stringify(value));
@@ -22,10 +34,10 @@ socket.on("error", (error) => {
 });
 
 socket.on("message", (bytes, peer) => {
-  if (peer.address !== host || bytes.length > 4096 || pending.size >= 24) return;
+  if (peer.address !== host || bytes.length > 4096 || pending.size >= 128) return;
   let request;
   try { request = JSON.parse(bytes.toString("utf8")); } catch { return; }
-  if (!Number.isSafeInteger(request?.id) || !["hello", "tracks", "devices", "test"].includes(request.op)) return;
+  if (!valid(request)) return;
   const target = ++next;
   pending.set(target, {
     peer, id: request.id,
@@ -34,7 +46,7 @@ socket.on("message", (bytes, peer) => {
       send(peer, { id: request.id, error: "The Max for Live device did not respond." });
     }, 3500)
   });
-  max.outlet("request", JSON.stringify({ ...request, target }));
+  max.outlet("request", JSON.stringify({ ...request, target, peer: peer.port }));
 });
 
 max.addHandler("reply", (json) => {
@@ -45,7 +57,13 @@ max.addHandler("reply", (json) => {
   clearTimeout(client.timer);
   pending.delete(response.target);
   send(client.peer, { id: client.id, result: response.result, error: response.error });
-  if (response.error) max.outlet("status", response.error);
+});
+
+max.addHandler("event", (json) => {
+  let event;
+  try { event = JSON.parse(json); } catch { return; }
+  if (!Number.isSafeInteger(event?.peer) || event.peer < 1 || event.peer > 65535) return;
+  send({ port: event.peer }, { event: "value", address: event.address, value: event.value });
 });
 
 socket.bind(11002, host, () => max.outlet("status", "Listening on localhost · port 11002"));
