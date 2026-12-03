@@ -270,3 +270,89 @@ test("Operator Pe Peak lock feedback leaves the default intact when Live truncat
   assert.equal(controller.write(lane(), 0, { kind: "restore" }), true);
   assert.equal(writes.at(-1), -10);
 });
+
+test("Max for Live reads assigned targets on binding and layout changes and receives defaults by subscription", async () => {
+  const state = new SGridState();
+  state.setParameterDevice(1, "live", 0, { index: 0, name: "Bass" });
+  assert.equal(state.setParameterAssignment(1, 0, {
+    id: "cutoff", native: { device: 0, deviceName: "Filter", parameter: 1, parameterName: "Cutoff" }
+  }), null);
+
+  let callbacks;
+  let now = 0;
+  let refreshes = 0;
+  let updates = 0;
+  let healthChecks = 0;
+  const reads = [];
+  const subscriptions = [];
+  const writes = [];
+  const acknowledgements = [];
+  const target = [0, 0, 1];
+  const controller = new AbletonPlayback({
+    now: () => now,
+    changed: () => updates++,
+    catalogChanged: () => refreshes++,
+    status() {},
+    open(options) {
+      callbacks = options;
+      return {
+        assignedOnly: true,
+        liveCatalog: true,
+        connect: async () => "2",
+        version: async () => { healthChecks++; },
+        tracks: async () => (reads.push("tracks"), [{ index: 0, name: "Bass" }]),
+        deviceNames: async (track) => (reads.push(track), ["Filter"]),
+        parameterDetails: async (address) => {
+          reads.push(address);
+          return { name: "Cutoff", min: 0, max: 127, value: 30, quantized: true };
+        },
+        parameterProperty: assert.fail,
+        parameterValue: assert.fail,
+        listenParameter: (address, enabled) => (subscriptions.push([address, enabled]), true),
+        setParameter: (address, value, completed) => {
+          writes.push([address, value]);
+          acknowledgements.push(completed);
+          return true;
+        }
+      };
+    }
+  });
+
+  const poll = () => controller.poll(state.parameterConfig());
+  const lane = () => controller.enrich(state.parameterConfig()).tracks[1].lanes[0];
+  await poll();
+  for (let i = 1; i <= 20; i++) {
+    now = i * 1000;
+    await poll();
+  }
+  assert.ok(healthChecks > 0);
+  assert.deepEqual(reads, ["tracks", 0, target]);
+  assert.deepEqual(subscriptions, [[target, true]]);
+  assert.equal(updates, 1);
+
+  for (const value of [30, 70, 70]) assert.equal(controller.write(lane(), value, { kind: "boundary" }), true);
+  assert.deepEqual(writes, [[target, 70]]);
+  callbacks.onValue([0, 0, 2, 20]);
+  callbacks.onValue([...target, 30]); // The initial subscription response arrives after the first write.
+  assert.equal(controller.write(lane(), 50, { kind: "intermediate" }), false);
+  assert.equal(controller.write(lane(), 90, { kind: "boundary" }), true);
+  now += 1500;
+  callbacks.onValue([...target, 70]); // Live can report an older lock after the usual echo window.
+  acknowledgements[0]();
+  acknowledgements[1]();
+  callbacks.onValue([...target, 90]);
+  assert.equal(lane().live.value, 30);
+  assert.equal(updates, 1);
+
+  callbacks.onValue([...target, 40]);
+  callbacks.onValue([...target, 40]);
+  assert.equal(lane().live.value, 40);
+  assert.equal(updates, 2);
+
+  callbacks.onLayout();
+  await poll();
+  assert.equal(refreshes, 1);
+  assert.deepEqual(reads, ["tracks", 0, target, "tracks", 0, target]);
+  assert.deepEqual(subscriptions, [[target, true]]);
+  assert.equal(lane().live.value, 40);
+});

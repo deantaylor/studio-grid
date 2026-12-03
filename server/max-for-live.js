@@ -1,15 +1,14 @@
 import dgram from "node:dgram";
 
 const HOST = "127.0.0.1";
-const CATALOG_TTL_MS = 250;
 
 export class MaxForLiveBridge {
-  constructor({ port = 11002, onValue = () => {} } = {}) {
+  constructor({ port = 11002, onValue = () => {}, onLayout = () => {} } = {}) {
     this.port = port;
     this.label = "Max for Live";
+    this.assignedOnly = true;
     this.socket = dgram.createSocket("udp4");
     this.pending = new Map();
-    this.catalogs = new Map();
     this.targets = new Map();
     this.next = 0;
     this.socket.on("message", (bytes, remote) => {
@@ -20,6 +19,10 @@ export class MaxForLiveBridge {
         if (reply.address?.length === 3 && reply.address.every(Number.isSafeInteger) && Number.isFinite(reply.value)) {
           onValue([...reply.address, reply.value]);
         }
+        return;
+      }
+      if (reply?.event === "layout" && this.liveCatalog) {
+        onLayout();
         return;
       }
       this.finish(reply?.id, reply?.error ? new Error(reply.error) : null, reply?.result);
@@ -45,6 +48,7 @@ export class MaxForLiveBridge {
       });
     });
     await this.version(timeout);
+    if (this.liveCatalog) await this.request("watchLayout");
     return "2";
   }
 
@@ -53,6 +57,7 @@ export class MaxForLiveBridge {
     if (details?.protocol !== 2) throw new Error("The Studio Grid Max for Live device version is incompatible.");
     if (this.device != null && this.device !== details.device) throw new Error("The Live device changed.");
     this.device = details.device;
+    this.liveCatalog = details.liveCatalog === true;
     return "2";
   }
 
@@ -84,18 +89,6 @@ export class MaxForLiveBridge {
     return all;
   }
 
-  async parameterProperty(track, device, property) {
-    const key = `${track}/${device}`;
-    const now = performance.now();
-    let cached = this.catalogs.get(key);
-    if (!cached || now - cached.at >= CATALOG_TTL_MS) {
-      cached = { at: now, parameters: this.readParameters(track, device) };
-      this.catalogs.set(key, cached);
-    }
-    const keyName = property === "is_quantized" ? "quantized" : property;
-    return (await cached.parameters).map((parameter) => parameter[keyName]);
-  }
-
   async devices(track) {
     const names = await this.deviceNames(track);
     const devices = [];
@@ -105,13 +98,26 @@ export class MaxForLiveBridge {
     return devices;
   }
 
-  async parameterValue(address) {
+  async readTarget(op, address) {
     const [track, device, parameter] = address;
     const key = address.join("/");
-    const { id, value } = await this.request("value", { track, device, parameter, parameterId: this.targets.get(key) });
-    this.targets.set(key, id);
-    return [value];
+    const info = await this.request(op, { track, device, parameter, parameterId: this.targets.get(key) });
+    this.targets.set(key, info.id);
+    return info;
   }
+
+  async parameterDetails(address) {
+    if (this.liveCatalog) return this.readTarget("parameterDetails", address);
+    const [track, device, parameter] = address;
+    // The original frozen v2 device can start its parameter page at the assigned index.
+    const { parameters } = await this.request("parameters", { track, device, start: parameter });
+    const details = parameters[0];
+    if (!details || details.index !== parameter) throw new Error("The Live parameter is no longer available.");
+    const { value } = await this.readTarget("value", address);
+    return { ...details, value };
+  }
+
+  async parameterValue(address) { return [(await this.readTarget("value", address)).value]; }
 
   setParameter(address, value, completed) {
     const parameterId = this.targets.get(address.join("/"));

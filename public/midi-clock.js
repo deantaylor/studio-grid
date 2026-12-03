@@ -1,13 +1,18 @@
 export const PPQN = 24;
 export const STEP_LOOKAHEAD_MS = 32;
 export const DEFAULT_G2_LOCK_LEAD_MS = 48;
-export const MAX_G2_LOCK_LEAD_MS = 100;
+export const DEFAULT_MAX_FOR_LIVE_LOCK_LEAD_MS = 40;
+export const MAX_LOCK_LEAD_MS = 100;
 
-export function isG2LockLeadMs(value) {
-  return Number.isInteger(value) && value >= 0 && value <= MAX_G2_LOCK_LEAD_MS;
+export function isLiveLockLeadMs(value) {
+  return Number.isFinite(value) && value >= 0 && value <= MAX_LOCK_LEAD_MS;
 }
 
-export function g2StepLookaheadMs(lead) {
+export function isG2LockLeadMs(value) {
+  return Number.isInteger(value) && isLiveLockLeadMs(value);
+}
+
+export function stepLookaheadForLockLeadMs(lead) {
   return Math.max(STEP_LOOKAHEAD_MS, lead + 12);
 }
 

@@ -1,7 +1,8 @@
 import { mountFill, mountTrigEditor, trigKeyLabel } from "./trig-ui.js";
 import { AudioEventScheduler } from "./scheduler.js";
 import {
-  DEFAULT_G2_LOCK_LEAD_MS, ExternalMidiClock, g2StepLookaheadMs, isG2LockLeadMs, MAX_G2_LOCK_LEAD_MS, STEP_LOOKAHEAD_MS
+  DEFAULT_G2_LOCK_LEAD_MS, ExternalMidiClock, isG2LockLeadMs, isLiveLockLeadMs, MAX_LOCK_LEAD_MS, STEP_LOOKAHEAD_MS,
+  stepLookaheadForLockLeadMs
 } from "./midi-clock.js";
 import { LockTrace } from "./lock-trace.js";
 import { ParameterPlayback } from "./parameter-playback.js";
@@ -278,7 +279,7 @@ const clockToggleBtn = document.getElementById("clock-toggle-btn");
 const clockOutToggle = document.getElementById("clock-out-enable");
 const clockOutPortSel = document.getElementById("clock-out-port");
 const g2LockLeadInput = document.getElementById("g2-lock-lead");
-g2LockLeadInput.max = String(MAX_G2_LOCK_LEAD_MS);
+g2LockLeadInput.max = String(MAX_LOCK_LEAD_MS);
 const baseNoteLenSel = document.getElementById("base-note-length");
 const gateLengthSel = document.getElementById("gate-length");
 const scaleRootSel = document.getElementById("scale-root");
@@ -1048,6 +1049,7 @@ let clockInputId = "";
 let clockOutEnabled = false;
 let clockOutPortId = "";
 let g2LockLeadMs = DEFAULT_G2_LOCK_LEAD_MS;
+let liveLockLeadMs = 0;
 let deviceColors = Array(9).fill(defaultDeviceColor);
 deviceColors[0] = "";
 let deviceColorOverrides = Array(9).fill(false);
@@ -2085,8 +2087,11 @@ function connectWS() {
     } else if (msg.type === "pattern_lengths") {
       // pattern lengths no longer handled client-side
     } else if (msg.type === "live_status") {
+      liveLockLeadMs = isLiveLockLeadMs(msg.lockLeadMs) ? msg.lockLeadMs : 0;
       abletonBrowser?.connection(msg);
       if (reconnectModal.open && pendingSetImport && !missingAdapters(pendingSetImport.snapshot).length) submitSetImport();
+    } else if (msg.type === "live_catalog_changed") {
+      abletonBrowser?.catalogChanged();
     } else if (msg.type === "live_reply") {
       abletonBrowser?.receive(msg);
     } else if (msg.type === "g2_patch") {
@@ -2531,9 +2536,9 @@ function startInternalClockLoop() {
 }
 
 function stepLookaheadMs() {
-  const activeG2 = parameterConfig?.tracks.some((track) =>
-    track?.device.adapter === "g2" && !track.stopped && track.lanes.some((lane) => lane?.live));
-  return activeG2 ? g2StepLookaheadMs(g2LockLeadMs) : STEP_LOOKAHEAD_MS;
+  const active = (adapter) => parameterConfig?.tracks.some((track) =>
+    track?.device.adapter === adapter && !track.stopped && track.lanes.some((lane) => lane?.live));
+  return stepLookaheadForLockLeadMs(Math.max(active("g2") ? g2LockLeadMs : 0, active("live") ? liveLockLeadMs : 0));
 }
 
 function pumpClockLookahead() {

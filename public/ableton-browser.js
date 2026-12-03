@@ -9,6 +9,7 @@ export function mountAbletonBrowser({ root, form, send, changed }) {
   let bridge = "";
   let nextRequest = 0;
   let pending;
+  let catalogDirty = false;
   let tracks = null;
   let desiredTrack = null;
   let desiredParameter = null;
@@ -43,6 +44,7 @@ export function mountAbletonBrowser({ root, form, send, changed }) {
     }
     const timer = setTimeout(() => {
       cancelRequest();
+      if (catalogDirty) return reload();
       error = "The Live request timed out.";
       update();
     }, 35000);
@@ -77,6 +79,7 @@ export function mountAbletonBrowser({ root, form, send, changed }) {
 
   function reload() {
     if (pending) return;
+    catalogDirty = false;
     tracks = null;
     error = "";
     track.replaceChildren(new Option("Select a Live track", ""));
@@ -88,6 +91,7 @@ export function mountAbletonBrowser({ root, form, send, changed }) {
 
   function reset() {
     cancelRequest();
+    catalogDirty = false;
     version = bridge = error = connectionError = "";
     tracks = null;
     track.replaceChildren(new Option("Select a Live track", ""));
@@ -99,6 +103,10 @@ export function mountAbletonBrowser({ root, form, send, changed }) {
   return {
     reset,
     reload,
+    catalogChanged() {
+      if (pending) catalogDirty = true;
+      else reload();
+    },
     hide() { active = false; },
     connection({ version: connected, bridge: adapter, error: detail }) {
       if (!connected && version) reset();
@@ -147,6 +155,7 @@ export function mountAbletonBrowser({ root, form, send, changed }) {
       if (pending?.requestId !== reply.requestId) return;
       const previous = pending;
       cancelRequest();
+      if (catalogDirty || reply.retry) return reload();
       if (reply.error) {
         error = reply.error;
         return update();

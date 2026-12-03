@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import dgram from "node:dgram";
+import { setTimeout as delay } from "node:timers/promises";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import vm from "node:vm";
@@ -36,6 +37,8 @@ test("the companion discovers a nested parameter and reads back both the test an
     is_quantized: 0, is_enabled: 1, state: 0, automation_state: 0 };
   const writes = [];
   const observers = new Map();
+  const layoutObservers = new Map();
+  const reads = [];
   const extra = Array.from({ length: 49 }, (_, i) => 200 + i);
   const objects = new Map([
     [1, { tracks: ["id", 21, "id", 22], return_tracks: ["id", 23], master_track: ["id", 24] }],
@@ -58,6 +61,7 @@ test("the companion discovers a nested parameter and reads back both the test an
       this.type = this.id >= 200 || this.id === 61 ? "DeviceParameter" : "Device";
     }
     get(key) {
+      reads.push([this.id, key]);
       const value = objects.get(this.id)[key];
       return Array.isArray(value) ? value : [value];
     }
@@ -67,8 +71,11 @@ test("the companion discovers a nested parameter and reads back both the test an
       observers.get(this.id)?.(["value", value]);
     }
     set property(name) {
+      if (this.observed === "value") observers.delete(this.id);
+      else if (this.observed) layoutObservers.delete(this.id + "/" + this.observed);
+      this.observed = name;
       if (name === "value") observers.set(this.id, this.callback);
-      else observers.delete(this.id);
+      else if (name) layoutObservers.set(this.id + "/" + name, this.callback);
     }
   }
   class Task {
@@ -92,7 +99,10 @@ test("the companion discovers a nested parameter and reads back both the test an
   });
   let observed;
   const feedback = new Promise((resolve) => { observed = resolve; });
-  const bridge = new MaxForLiveBridge({ port: socket.address().port, onValue: observed });
+  const layouts = [];
+  const bridge = new MaxForLiveBridge({
+    port: socket.address().port, onValue: observed, onLayout: () => layouts.push("layout")
+  });
   t.after(() => bridge.close());
   assert.equal(await bridge.connect(), "2");
   assert.deepEqual(await bridge.tracks(), [
@@ -106,7 +116,17 @@ test("the companion discovers a nested parameter and reads back both the test an
   assert.equal(parameter.writable, true);
   assert.equal((await bridge.devices(1))[0].parameters.length, 49);
 
+  assert.equal(bridge.liveCatalog, true);
+  assert.ok(layoutObservers.has("1/tracks"));
+  const watch = layoutObservers.get("41/devices");
+  watch(["devices", "id", 51]);
+  await bridge.version();
+  assert.deepEqual(layouts, []);
+
   const address = [0, 2, 0];
+  reads.length = 0;
+  assert.equal((await bridge.parameterDetails(address)).name, "Frequency");
+  assert.deepEqual(reads.filter(([, key]) => key === "value"), [[61, "value"]]);
   assert.deepEqual(await bridge.parameterValue(address), [120.5]);
   await bridge.request("listen", { track: 0, device: 2, parameter: 0, parameterId: 61, enabled: true });
   await new Promise((resolve, reject) => {
@@ -117,4 +137,12 @@ test("the companion discovers a nested parameter and reads back both the test an
   frequency.automation_state = 1;
   await assert.rejects(bridge.testParameter({ track: 0, device: 2, parameter: 0, value: 860 }), /without active Live automation/);
   assert.deepEqual(writes, [360, 640, 360]);
+
+  objects.set(52, { name: "Chorus", can_have_chains: 0 });
+  objects.get(41).devices.push("id", 52);
+  watch(["devices", "id", 51, "id", 52]);
+  watch(["devices", "id", 51, "id", 52]);
+  for (let attempt = 0; !layouts.length && attempt < 50; attempt++) await delay(10);
+  assert.deepEqual(layouts, ["layout"]);
+  assert.equal((await bridge.deviceNames(0)).at(-1), "Instrument Rack / Synth / Chorus");
 });

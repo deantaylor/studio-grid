@@ -6,7 +6,10 @@ import { WebSocketServer } from "ws";
 import { parameterAddressKey } from "../public/parameter-target.js";
 import { isLauncherParameterPage, LAUNCHER_PARAMETER_LENGTH } from "../public/parameter-midi.js";
 import { ParameterPlayback } from "../public/parameter-playback.js";
-import { DEFAULT_G2_LOCK_LEAD_MS, g2StepLookaheadMs, isG2LockLeadMs, STEP_LOOKAHEAD_MS } from "../public/midi-clock.js";
+import {
+  DEFAULT_G2_LOCK_LEAD_MS, DEFAULT_MAX_FOR_LIVE_LOCK_LEAD_MS, isG2LockLeadMs, isLiveLockLeadMs, STEP_LOOKAHEAD_MS,
+  stepLookaheadForLockLeadMs
+} from "../public/midi-clock.js";
 import { LockTrace, LOCK_TRACE_BATCH } from "../public/lock-trace.js";
 import { SerialOSCBridge } from "./serialosc-bridge.js";
 import {
@@ -114,12 +117,22 @@ function traceLock(stage, fields) {
 const liveBrowsers = new Map();
 const abletonPlayback = new AbletonPlayback({
   trace: traceLock,
+  catalogChanged: () => {
+    for (const [ws, browser] of liveBrowsers) {
+      browser.catalogGeneration++;
+      browser.tracks = [];
+      browser.devicesByTrack.clear();
+      if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ type: "live_catalog_changed" }));
+    }
+  },
   status: (status) => {
+    const lockLeadMs = liveLockLeadMs();
     for (const ws of liveBrowsers.keys()) {
-      if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ type: "live_status", ...status }));
+      if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ type: "live_status", ...status, lockLeadMs }));
     }
     if (!status.version) {
       for (const browser of liveBrowsers.values()) {
+        browser.catalogGeneration++;
         browser.tracks = [];
         browser.devicesByTrack.clear();
       }
@@ -127,6 +140,16 @@ const abletonPlayback = new AbletonPlayback({
   },
   changed: () => broadcastParameterConfig()
 });
+
+function pollLivePlayback() {
+  const tracks = state.parameterTracks().map((track) => {
+    const device = track?.parameterDevice;
+    if (device?.adapter !== "live") return null;
+    const lanes = track.parameterLanes.map((lane) => lane && { ...lane, liveTrack: device.liveTrack });
+    return { device, lanes };
+  });
+  return abletonPlayback.poll({ tracks });
+}
 
 async function handleLiveRequest(ws, data) {
   const reply = (payload) => {
@@ -138,9 +161,12 @@ async function handleLiveRequest(ws, data) {
   if (!abletonPlayback.version || !bridge) return reply({ error: "Waiting for Studio Grid Bridge or AbletonOSC in Live." });
   if (browser.busy) return reply({ error: "A Live request is already in progress." });
   browser.busy = true;
+  const catalogGeneration = browser.catalogGeneration;
   try {
     if (data.type === "live_list_tracks") {
-      browser.tracks = await bridge.tracks();
+      const tracks = await bridge.tracks();
+      if (catalogGeneration !== browser.catalogGeneration) return reply({ retry: true });
+      browser.tracks = tracks;
       for (const [index, catalog] of browser.devicesByTrack) {
         if (!browser.tracks.some((track) => track.index === index && track.name === catalog.name)) {
           browser.devicesByTrack.delete(index);
@@ -151,6 +177,7 @@ async function handleLiveRequest(ws, data) {
       const track = browser.tracks.find(({ index }) => index === data.track);
       if (!track) return reply({ error: "Select a Live track before reading devices." });
       const devices = await bridge.devices(track.index);
+      if (catalogGeneration !== browser.catalogGeneration) return reply({ retry: true });
       browser.devicesByTrack.set(track.index, { name: track.name, devices });
       reply({ devices });
     }
@@ -188,16 +215,17 @@ let nativeParameterClock = null;
 let nativeParameterTimer = null;
 let nativeParameterDeadline = Infinity;
 let nextNativeVisitId = 0;
-const nativeLockLead = {
-  g2: DEFAULT_G2_LOCK_LEAD_MS,
-  live: 0
-};
+const nativeLockLead = { g2: DEFAULT_G2_LOCK_LEAD_MS };
 const g2LeadFromEnv = Number(process.env.STUDIO_GRID_G2_LOCK_LEAD_MS?.trim() || DEFAULT_G2_LOCK_LEAD_MS);
 if (isG2LockLeadMs(g2LeadFromEnv)) nativeLockLead.g2 = g2LeadFromEnv;
-const liveLeadFromEnv = Number(process.env.STUDIO_GRID_LIVE_LOCK_LEAD_MS);
-if (Number.isFinite(liveLeadFromEnv) && liveLeadFromEnv >= 0 && liveLeadFromEnv <= STEP_LOOKAHEAD_MS) {
-  nativeLockLead.live = liveLeadFromEnv;
+const liveLeadFromEnv = Number(process.env.STUDIO_GRID_LIVE_LOCK_LEAD_MS?.trim() || NaN);
+
+function liveLockLeadMs() {
+  if (!abletonPlayback.version) return 0;
+  if (isLiveLockLeadMs(liveLeadFromEnv)) return liveLeadFromEnv;
+  return abletonPlayback.bridge?.assignedOnly ? DEFAULT_MAX_FOR_LIVE_LOCK_LEAD_MS : 0;
 }
+
 const G2_NOTIFICATION_GUARD_MS = 4;
 
 const nativeParameterSteps = new ParameterPlayback({
@@ -782,9 +810,10 @@ wss.on("connection", (ws, request) => {
     const port = request.socket.localPort;
     if ([`http://localhost:${port}`, `http://127.0.0.1:${port}`, `http://[::1]:${port}`].includes(request.headers.origin)) {
       localNordClients.add(ws);
-      liveBrowsers.set(ws, { tracks: [], devicesByTrack: new Map() });
-      ws.send(JSON.stringify({ type: "live_status", version: abletonPlayback.version, bridge: abletonPlayback.bridge?.label }));
-      void abletonPlayback.poll(state.parameterConfig());
+      liveBrowsers.set(ws, { tracks: [], devicesByTrack: new Map(), catalogGeneration: 0 });
+      ws.send(JSON.stringify({ type: "live_status", version: abletonPlayback.version, bridge: abletonPlayback.bridge?.label,
+        lockLeadMs: liveLockLeadMs() }));
+      void pollLivePlayback();
     }
   }
   ws.send(JSON.stringify({ type: "hello", message: "sgrid web" }));
@@ -1389,7 +1418,7 @@ function handleClientMessage(ws, data) {
         break;
       }
       abletonPlayback.disconnect();
-      void abletonPlayback.poll(state.parameterConfig());
+      void pollLivePlayback();
       break;
     }
     case "live_list_tracks":
@@ -1499,7 +1528,7 @@ function handleClientMessage(ws, data) {
       const preview = verified && confirmBaseline && assignment.baseline && !transport.running ? ++nextParameterPreview : null;
       if (preview) parameterPreviews.set(preview, { client: ws, cc: assignment.cc, value: assignment.baseline.value, channel: route.channel });
       broadcastParameterConfig(null, { verified, preview });
-      if (track.parameterDevice.adapter === "live") void abletonPlayback.poll(state.parameterConfig());
+      if (track.parameterDevice.adapter === "live") void pollLivePlayback();
       ws.send(JSON.stringify({ type: "parameter_saved" }));
       if (preview && !parameterOutputOwner) finishParameterPreview(preview, false);
       renderAndPush();
@@ -1732,7 +1761,7 @@ function handleClientMessage(ws, data) {
           : (Math.floor(lastReceivedTick / TICKS_PER_STEP_EXT) + 1) * TICKS_PER_STEP_EXT;
         const leadMs = data.atMs - performance.timeOrigin - performance.now();
         if (!preparedStep && data.tick === nextStep && Number.isFinite(data.atMs) && leadMs > 0 &&
-            leadMs <= g2StepLookaheadMs(nativeLockLead.g2) + 2 &&
+            leadMs <= stepLookaheadForLockLeadMs(Math.max(nativeLockLead.g2, liveLockLeadMs())) + 2 &&
             Number.isFinite(data.intervalMs) && data.intervalMs > 0) {
           preparedStep = prepareMusicalStep(nextStep, data);
         }
@@ -2108,12 +2137,13 @@ function prepareMusicalStep(tick, { atMs, intervalMs }) {
       const withNote = state.midi[visit.page]?.outId &&
         midiEvents.some((event) => event.type === "midi_note" && event.page === visit.page && event.triggerTick === visit.baseTick);
       const nativeVisitId = withNote ? ++nextNativeVisitId : undefined;
-      const lead = withNote ? nativeLockLead[track.device.adapter] : 0;
+      const adapter = track.device.adapter;
+      const lead = !withNote ? 0 : adapter === "live" ? liveLockLeadMs() : nativeLockLead.g2;
       const dispatchAt = at - lead;
-      // The first external MIDI pulse can arrive with no lookahead. Give only
-      // its explicitly locked G2 notes the part of the lead we could not prepare.
-      const needsStartupLead = nordG2Permission && nativeParameterClock === null && lead > 0 &&
-        track.device.adapter === "g2" && dispatchAt < preparedAt && track.lanes.some((lane, index) => {
+      // The first pulse can arrive with no lookahead. Delay only an explicitly
+      // locked note by the part of the lead we could not prepare.
+      const needsStartupLead = (adapter === "live" ? abletonPlayback.version : nordG2Permission) &&
+        nativeParameterClock === null && lead > 0 && dispatchAt < preparedAt && track.lanes.some((lane, index) => {
           const value = track.steps[visit.pattern]?.[index]?.[visit.step]?.lock;
           return lane && value != null && value !== lane.baseline?.value && nativeParameterSteps.status(visit.page, index).valid;
         });
@@ -2657,7 +2687,7 @@ export function startServer(port = PORT, options = {}) {
       const sample = setInterval(runNativeParameterSteps, 5);
       sample.unref();
       const pollLive = setInterval(() => {
-        if (liveBrowsers.size) void abletonPlayback.poll(state.parameterConfig());
+        if (liveBrowsers.size) void pollLivePlayback();
       }, 300);
       pollLive.unref();
       server.once("close", () => {

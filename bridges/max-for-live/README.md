@@ -1,12 +1,12 @@
 # Studio Grid Bridge for Max for Live
 
-Use one Studio Grid Bridge MIDI Effect per Live Set. It passes incoming MIDI through and exposes Live API device parameters from regular tracks, return tracks, and the master track. The catalog includes devices inside rack chains. Studio Grid reads parameters in pages, sends updates to assigned parameters, and receives change notifications. Live parameters with active automation or editing disabled appear in the catalog with a disabled selection.
+Use one Studio Grid Bridge MIDI Effect per Live Set. It passes incoming MIDI through and exposes Live API device parameters from regular tracks, return tracks, and the master track. The catalog includes devices inside rack chains. Studio Grid reads parameters in pages when you open the parameter picker. During playback it writes only to assigned parameters and listens for their value changes. The device built from the current source also tells Studio Grid when tracks, devices, or rack chains change, so the picker can refresh and saved assignments can be rechecked. Live parameters with active automation or editing disabled appear in the catalog with a disabled selection.
 
 The bridge listens on localhost UDP port 11002. Studio Grid prefers it when connecting to Live and falls back to AbletonOSC when the device is unavailable. After loading the device, stop Studio Grid playback and choose **Reconnect** under **Settings → Adapters → Ableton Live**. Continue to assign locks through the existing **Ableton Live** parameter editor.
 
 ## Use the native device
 
-Add the frozen `Studio Grid Bridge.amxd` to a Live MIDI track. The device contains both JavaScript dependencies. In Live, the frozen device was verified to start its localhost listener, expose the track catalog, and acknowledge a same-value write with feedback. A Live Set save and reopen has yet to be verified.
+Add the frozen `Studio Grid Bridge.amxd` to a Live MIDI track. The bundled frozen device contains the original v2 scripts and works with the quieter Studio Grid playback path. To enable automatic track and device refresh and targeted reads when binding assignments, build and freeze the current source using the steps below. In Live, the frozen device was verified to start its localhost listener, expose the track catalog, and acknowledge a same-value write with feedback. A Live Set save and reopen has yet to be verified.
 
 ## Build the device in Max
 

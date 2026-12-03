@@ -21,8 +21,7 @@ function scalar(api, property) {
   return Array.isArray(value) ? value[0] : value;
 }
 
-function children(api, name) {
-  var atoms = api.get(name);
+function objectIds(atoms) {
   var ids = [];
   if (!Array.isArray(atoms)) return ids;
   for (var i = 0; i + 1 < atoms.length; i++) {
@@ -31,7 +30,71 @@ function children(api, name) {
   return ids;
 }
 
+function children(api, name) {
+  return objectIds(api.get(name));
+}
+
 var subscriptions = {};
+var layoutPeers = {};
+var layoutObservers = {};
+var layoutTask = null;
+
+function queueLayoutChange() {
+  if (layoutTask) return;
+  layoutTask = new Task(function () {
+    layoutTask = null;
+    refreshLayoutObservers();
+    Object.keys(layoutPeers).forEach(function (peer) {
+      outlet(0, "event", JSON.stringify({ peer: Number(peer), event: "layout" }));
+    });
+  }, this);
+  layoutTask.schedule(30);
+}
+
+function watchList(api, property, wanted) {
+  var key = api.id + "/" + property;
+  var ids = children(api, property);
+  wanted[key] = true;
+  if (!layoutObservers[key]) {
+    var entry = { items: ids.join("/") };
+    entry.api = new LiveAPI(function (atoms) {
+      if (atoms[0] !== property) return;
+      var items = objectIds(atoms).join("/");
+      if (entry.items === items) return;
+      entry.items = items;
+      queueLayoutChange();
+    }, "id " + api.id);
+    layoutObservers[key] = entry;
+    entry.api.property = property;
+  } else {
+    layoutObservers[key].items = ids.join("/");
+  }
+  return ids;
+}
+
+function watchDevices(container, wanted) {
+  watchList(container, "devices", wanted).forEach(function (id) {
+    var device = object(id);
+    if (Number(scalar(device, "can_have_chains")) !== 1) return;
+    watchList(device, "chains", wanted).concat(watchList(device, "return_chains", wanted)).forEach(function (chainId) {
+      watchDevices(object(chainId), wanted);
+    });
+  });
+}
+
+function refreshLayoutObservers() {
+  var wanted = {};
+  if (Object.keys(layoutPeers).length) {
+    var song = new LiveAPI(null, "live_set");
+    var ids = watchList(song, "tracks", wanted).concat(watchList(song, "return_tracks", wanted), children(song, "master_track"));
+    ids.forEach(function (id) { watchDevices(object(id), wanted); });
+  }
+  Object.keys(layoutObservers).forEach(function (key) {
+    if (wanted[key]) return;
+    layoutObservers[key].api.property = "";
+    delete layoutObservers[key];
+  });
+}
 
 function trackIds() {
   var song = new LiveAPI(null, "live_set");
@@ -78,19 +141,20 @@ function canWrite(parameter) {
     Number(scalar(parameter, "automation_state")) === 0;
 }
 
+function parameterDetails(parameter, index) {
+  return {
+    index: index, id: Number(parameter.id), name: String(scalar(parameter, "name")),
+    value: Number(scalar(parameter, "value")), min: Number(scalar(parameter, "min")),
+    max: Number(scalar(parameter, "max")), quantized: Number(scalar(parameter, "is_quantized")) === 1,
+    writable: canWrite(parameter)
+  };
+}
+
 function readParameters(track, device, start) {
   var ids = parameterIds(track, device);
   var end = Math.min(start + 48, ids.length);
   var parameters = [];
-  for (var index = start; index < end; index++) {
-    var parameter = object(ids[index]);
-    parameters.push({
-      index: index, name: String(scalar(parameter, "name")),
-      value: Number(scalar(parameter, "value")), min: Number(scalar(parameter, "min")),
-      max: Number(scalar(parameter, "max")), quantized: Number(scalar(parameter, "is_quantized")) === 1,
-      writable: canWrite(parameter)
-    });
-  }
+  for (var index = start; index < end; index++) parameters.push(parameterDetails(object(ids[index]), index));
   return { parameters: parameters, next: end < ids.length ? end : null };
 }
 
@@ -183,11 +247,17 @@ function request(json) {
     data = JSON.parse(json);
     if (!ready) init();
     if (!ready) throw Error("Open the bridge as a device in a Live Set.");
-    if (data.op === "hello") reply(data.target, { protocol: 2, device: ownDevice });
+    if (data.op === "hello") reply(data.target, { protocol: 2, device: ownDevice, liveCatalog: true });
     else if (data.op === "tracks") reply(data.target, tracks());
     else if (data.op === "deviceNames") reply(data.target, trackDevices(data.track).map(function (entry) { return entry.name; }));
     else if (data.op === "parameters") reply(data.target, readParameters(data.track, data.device, data.start));
-    else if (data.op === "value") {
+    else if (data.op === "parameterDetails") reply(data.target, parameterDetails(addressedParameter(data), data.parameter));
+    else if (data.op === "watchLayout") {
+      var watching = Object.keys(layoutPeers).length > 0;
+      layoutPeers[data.peer] = true;
+      if (!watching) refreshLayoutObservers();
+      reply(data.target, true);
+    } else if (data.op === "value") {
       var parameter = addressedParameter(data);
       reply(data.target, { id: Number(parameter.id), value: Number(scalar(parameter, "value")) });
     } else if (data.op === "set") {
@@ -201,6 +271,8 @@ function request(json) {
       observeParameter(data);
       reply(data.target, true);
     } else if (data.op === "unlistenAll") {
+      delete layoutPeers[data.peer];
+      if (!Object.keys(layoutPeers).length) refreshLayoutObservers();
       var prefix = data.peer + "/";
       Object.keys(subscriptions).forEach(function (key) {
         if (key.indexOf(prefix) !== 0) return;

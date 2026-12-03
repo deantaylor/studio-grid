@@ -5,12 +5,12 @@ const host = "127.0.0.1";
 const socket = dgram.createSocket("udp4");
 const pending = new Map();
 let next = 0;
-const operations = new Set(["hello", "tracks", "deviceNames", "parameters", "value", "set", "listen", "test", "unlistenAll"]);
+const operations = new Set(["hello", "tracks", "deviceNames", "parameters", "parameterDetails", "watchLayout", "value", "set", "listen", "test", "unlistenAll"]);
 const index = (value) => Number.isSafeInteger(value) && value >= 0;
 
 function valid(request) {
   if (!Number.isSafeInteger(request?.id) || !operations.has(request.op)) return false;
-  if (["hello", "tracks", "unlistenAll"].includes(request.op)) return true;
+  if (["hello", "tracks", "watchLayout", "unlistenAll"].includes(request.op)) return true;
   if (request.op === "set") return index(request.parameterId) && request.parameterId > 0 && Number.isFinite(request.value);
   if (!index(request.track)) return false;
   if (request.op === "deviceNames") return true;
@@ -63,7 +63,8 @@ max.addHandler("event", (json) => {
   let event;
   try { event = JSON.parse(json); } catch { return; }
   if (!Number.isSafeInteger(event?.peer) || event.peer < 1 || event.peer > 65535) return;
-  send({ port: event.peer }, { event: "value", address: event.address, value: event.value });
+  if (event.event === "layout") send({ port: event.peer }, { event: "layout" });
+  else send({ port: event.peer }, { event: "value", address: event.address, value: event.value });
 });
 
 socket.bind(11002, host, () => max.outlet("status", "Listening on localhost · port 11002"));
