@@ -96,7 +96,7 @@ export function mountNordG2Browser(send) {
       timeout = setTimeout(() => {
         serial++;
         setReading(false);
-        status.textContent = "Studio Grid did not receive the Nord G2 reply. It will keep checking automatically.";
+        status.textContent = "Studio Grid did not receive the Nord G2 reply. Try reading the slot again.";
       }, 9500);
     }
   }
@@ -159,7 +159,12 @@ export function mountNordG2Browser(send) {
   }
   return {
     updatePatch({ slot: currentSlot, patch: next }) {
-      if (dialog.open && !reading && Number(slot.value) === currentSlot) showPatch(next);
+      if (!dialog.open || reading || Number(slot.value) !== currentSlot) return;
+      if (next) showPatch(next);
+      else {
+        clearPatch();
+        status.textContent = "The loaded patch or variation changed.";
+      }
     },
     receive(message) {
       if (!dialog.open || message.requestId !== serial) return;

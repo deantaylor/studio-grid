@@ -43,41 +43,74 @@ export class NordG2Usb {
     await this.transport.write(frame);
     const deadline = Date.now() + TIMEOUT_MS;
     for (let index = 0; index < MAX_REPLIES && Date.now() < deadline; index++) {
-      const header = await this.transport.readInterrupt();
-      if (header.length !== 16) throw new Error("Invalid Nord G2 USB reply header.");
-      const type = header[0] & 0x0f;
-      let bytes;
-      if (type === 1) {
-        const size = header.readUInt16BE(1);
-        if (size < 3 || size > MAX_TRANSFER) throw new Error("Invalid Nord G2 USB reply length.");
-        bytes = Buffer.alloc(size);
-        let offset = 0;
-        for (let attempt = 0; offset < size && attempt < 16 && Date.now() < deadline; attempt++) {
-          const part = await this.transport.readBulk(size - offset);
-          if (part.length > size - offset) throw new Error("Invalid Nord G2 USB reply length.");
-          offset += part.copy(bytes, offset);
-        }
-        if (offset !== size) throw new Error("Incomplete Nord G2 USB reply.");
-      } else if (type === 2) {
-        bytes = header.subarray(1, 1 + (header[0] >> 4));
-      } else {
-        throw new Error("Unsupported Nord G2 USB reply type.");
-      }
-      checkCrc(bytes);
-      const data = bytes.subarray(0, -2);
+      const { type, data } = await this.readReply(await this.transport.readInterrupt(), deadline);
       if (type === 2 && data[1] === 0x0c && data[3] === 0x7e) {
         throw new Error("The Nord G2 rejected the editor request.");
       }
       if (matches(type, data)) return data;
+      this.notify(type, data);
     }
     throw new Error("The Nord G2 did not reply to the editor request.");
+  }
+
+  async readReply(header, deadline) {
+    if (header.length !== 16) throw new Error("Invalid Nord G2 USB reply header.");
+    const type = header[0] & 0x0f;
+    let bytes;
+    if (type === 1) {
+      const size = header.readUInt16BE(1);
+      if (size < 3 || size > MAX_TRANSFER) throw new Error("Invalid Nord G2 USB reply length.");
+      bytes = Buffer.alloc(size);
+      let offset = 0;
+      for (let attempt = 0; offset < size && attempt < 16 && Date.now() < deadline; attempt++) {
+        const part = await this.transport.readBulk(size - offset);
+        if (part.length > size - offset) throw new Error("Invalid Nord G2 USB reply length.");
+        offset += part.copy(bytes, offset);
+      }
+      if (offset !== size) throw new Error("Incomplete Nord G2 USB reply.");
+    } else if (type === 2) {
+      bytes = header.subarray(1, 1 + (header[0] >> 4));
+    } else {
+      throw new Error("Unsupported Nord G2 USB reply type.");
+    }
+    checkCrc(bytes);
+    return { type, data: bytes.subarray(0, -2) };
+  }
+
+  notify(type, data) {
+    const [format, scope, version, command, area, module, parameter, value, variation] = data;
+    if (format !== 1) return;
+    if (scope === 4 && version === 0x40 && command === 0x1f) {
+      this.notifications?.({ rearm: true });
+    } else if (type === 2 && (scope === 4 || scope === 0x0c) && version === 0x40 &&
+      command === 0x38 && area < 4) {
+      this.notifications?.({ slot: area, rearm: true });
+    } else if (scope < 4 || (scope >= 8 && scope < 12)) {
+      const slot = scope & 3;
+      if (type === 2 && command === 0x40 && area <= 2 && module > 0 && value <= 127 && variation < 9) {
+        this.notifications?.({ slot, version, area, module, parameter, value, variation });
+      } else if (command === 0x21 || command === 0x3c || command === 0x44 || command === 0x6a) {
+        this.notifications?.({ slot });
+      }
+    }
+  }
+
+  async setNotifications(enabled) {
+    await this.request(g2Frame(0x2c, 0x41, 0x7d, enabled ? 0 : 1), (type, data) =>
+      type === 2 && data[0] === 1 && data[1] === 0x0c && data[3] === 0x7f);
+  }
+
+  async pollNotification() {
+    const header = await this.transport.readInterrupt(true);
+    if (!header.length) return;
+    const { type, data } = await this.readReply(header, Date.now() + TIMEOUT_MS);
+    this.notify(type, data);
   }
 
   async patchVersion(slot) {
     assertSlot(slot);
     const reply = await this.request(g2Frame(0x2c, 0x41, 0x35, slot), (type, data) =>
-      type === 2 && data.length >= 6 && data[0] === 1 && data[2] === 0x40 &&
-      (data[3] === 0x36 || data[3] === 0x38) && data[4] === slot);
+      type === 2 && data.length >= 6 && data[0] === 1 && data[2] === 0x40 && data[3] === 0x36 && data[4] === slot);
     return reply[5];
   }
 
@@ -158,7 +191,7 @@ function openNordG2Helper(binary) {
 
   const usb = new NordG2Usb({
     write: (bytes) => command(`w ${bytes.toString("hex")}`),
-    readInterrupt: () => command("i"),
+    readInterrupt: (poll) => command(poll ? "p" : "i"),
     readBulk: (size) => command(`b ${size}`)
   });
   let opened = false;

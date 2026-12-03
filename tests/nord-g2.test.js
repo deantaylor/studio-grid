@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { g2Crc, g2Frame, NordG2Usb } from "../server/nord-g2-usb.js";
 import { parseNordG2Patch } from "../server/nord-g2-patch.js";
 import { NordG2Playback } from "../server/nord-g2-playback.js";
 import { ParameterPlayback } from "../public/parameter-playback.js";
+import { SGridState } from "../server/state.js";
 
 function section(type, fields) {
   const data = [];
@@ -78,11 +80,69 @@ test("a native lock sends one SET_PARAM for the addressed slot, module and varia
   assert.deepEqual([...commands[0].subarray(2, -2)], [1, 0x3a, 5, 0x40, 1, 4, 1, 77, 3]);
 });
 
+test("sets saved during the G2 CC experiment reopen with native USB locks", () => {
+  const state = new SGridState();
+  const route = { outId: "nord", channel: 4 };
+  state.setMidiConfig(1, route);
+  state.setParameterDevice(1, "g2", 0);
+  const native = { area: 1, module: 6, parameter: 0, type: 4, min: 0, max: 5, topology: "a".repeat(64) };
+  assert.equal(state.setParameterAssignment(1, 0, { id: "freq", native, baseline: { value: 1 } }), null);
+  state.setParameterStep(1, 1, 0, 0, { lock: 5 });
+  const snapshot = state.snapshot();
+  snapshot.pages[1].parameterLanes[0].g2Cc = { cc: 22, patchName: "Bass", autoRestore: true, ...route };
+  const reopened = new SGridState();
+  assert.ok(reopened.loadSnapshot(snapshot));
+  assert.deepEqual(reopened.midi[1], route);
+  const config = reopened.parameterConfig();
+  const lane = config.tracks[1].lanes[0];
+  assert.deepEqual(lane.native, native);
+  assert.equal(lane.g2Cc, undefined);
+  assert.equal(reopened.snapshot().pages[1].parameterLanes[0].g2Cc, undefined);
+  lane.live = { version: 4, variation: 0, value: 1 };
+  const writes = [];
+  const playback = new ParameterPlayback({
+    now: () => 0, available: () => true, invalidate() {}, report() {},
+    send: () => assert.fail("Sent a G2 lock as MIDI CC"),
+    sendG2: (target) => (writes.push(target.value), true)
+  });
+  playback.owner = true;
+  playback.configure(config);
+  for (const visit of reopened.tick(false, null, 0).parameterVisits) playback.visit(visit);
+  assert.deepEqual(writes, [5]);
+});
+
 test("G2 rejects responses with invalid checksums", async () => {
   const reply = embedded(Buffer.from([1, 0x0c, 0x40, 0x36, 0, 0]));
   reply[7] ^= 0x01;
   const device = new NordG2Usb({ write: async () => {}, readInterrupt: async () => reply });
   await assert.rejects(device.patchVersion(0), /invalid checksum/);
+});
+
+test("G2 routes parameter and context notifications around editor replies", async () => {
+  const interrupts = [
+    embedded(Buffer.from([1, 0x02, 5, 0x40, 1, 6, 0, 35, 3])),
+    embedded(Buffer.from([1, 0x0c, 0x40, 0x7f])),
+    embedded(Buffer.from([1, 0x02, 5, 0x6a, 4])),
+    embedded(Buffer.from([1, 0x04, 0x40, 0x38, 2, 6])),
+    Buffer.alloc(0)
+  ];
+  const commands = [];
+  const notifications = [];
+  const device = new NordG2Usb({
+    write: async (bytes) => commands.push(bytes),
+    readInterrupt: async () => interrupts.shift()
+  });
+  device.notifications = (event) => notifications.push(event);
+  await device.setNotifications(true);
+  await device.pollNotification();
+  await device.pollNotification();
+  await device.pollNotification();
+  assert.deepEqual(commands, [g2Frame(0x2c, 0x41, 0x7d, 0)]);
+  assert.deepEqual(notifications, [
+    { slot: 2, version: 5, area: 1, module: 6, parameter: 0, value: 35, variation: 3 },
+    { slot: 2 },
+    { slot: 2, rearm: true }
+  ]);
 });
 
 test("G2 patch parsing returns base values across variations without any CC assignments", () => {
@@ -154,10 +214,14 @@ test("four native lanes play together, sample slides, restore defaults and cance
   const values = [...baseline];
   const reports = [];
   const writes = [];
+  const trace = [];
   let busyOpens = 0;
   let reads = 0;
   let releaseRead;
   let holdRead;
+  let holdWrite;
+  let writeStarted;
+  let allowSlide = true;
   const usb = {
     async readPatch() {
       reads++;
@@ -171,6 +235,8 @@ test("four native lanes play together, sample slides, restore defaults and cance
       ]) };
     },
     async writeModuleParameter({ module }, value) {
+      writeStarted?.();
+      if (holdWrite) await holdWrite;
       writes.push(value);
       values[module - 1] = value;
     }
@@ -191,7 +257,9 @@ test("four native lanes play together, sample slides, restore defaults and cance
       }
       return run(usb);
     },
-    report: (error) => reports.push(error)
+    report: (error) => reports.push(error),
+    allowSlide: () => allowSlide,
+    trace: (stage, fields) => trace.push({ stage, ...fields })
   });
   let now = 0;
   const playback = new ParameterPlayback({
@@ -210,12 +278,16 @@ test("four native lanes play together, sample slides, restore defaults and cance
     page: 0, pattern: 0, step, length: 4, hasNote, tick: step * 6, baseTick: step * 6, stepTicks: 6, swingTicks: 0
   });
   const drain = async () => { while (host.operation) await host.operation; };
+  await host.runExclusive((device) => host.readDefaults(device, 2));
+  const initialReads = reads;
   visit(0);
   await drain();
   assert.deepEqual(values, [0, 0, 0, 0]);
-  const savedDefaults = await host.runExclusive((device) => host.readDefaults(device, 2));
+  const savedDefaults = host.defaults(2);
   assert.deepEqual(savedDefaults.areas[0].modules.map((module) => module.parameters[0].values[0]), baseline);
   assert.deepEqual(values, [0, 0, 0, 0]);
+  // The slot stays usable beyond the old 200 ms patch-cache lifetime.
+  await delay(225);
   now = 100;
   playback.sample(6);
   await drain();
@@ -223,13 +295,18 @@ test("four native lanes play together, sample slides, restore defaults and cance
   visit(2);
   await drain();
   assert.deepEqual(values, [4, 4, 4, 4]);
+  assert.equal(reads, initialReads);
   host.release(lanes[0]);
   const refreshed = await host.runExclusive((device) => host.readDefaults(device, 2));
   assert.deepEqual(refreshed.areas[0].modules.map((module) => module.parameters[0].values[0]), baseline);
   assert.deepEqual(values, [1, 4, 4, 4]);
   // Front-panel or editor changes become the new default, even with active locks.
   values[2] = 5;
-  const edited = await host.runExclusive((device) => host.readDefaults(device, 2));
+  const beforeEdit = reads;
+  assert.equal(host.parameterChanged({ slot: 2, version: 2, area: 0, module: 3, parameter: 0, variation: 0, value: 5 }), false);
+  assert.equal(host.parameterChanged({ slot: 2, version: 3, area: 0, module: 3, parameter: 0, variation: 0, value: 5 }), true);
+  const edited = host.defaults(2);
+  assert.equal(reads, beforeEdit);
   assert.deepEqual(edited.areas[0].modules.map((module) => module.parameters[0].values[0]), [1, 2, 5, 4]);
   visit(3);
   await drain();
@@ -247,10 +324,12 @@ test("four native lanes play together, sample slides, restore defaults and cance
   assert.deepEqual(values, [1, 2, 5, 4]);
 
   holdRead = new Promise((resolve) => { releaseRead = resolve; });
+  const reading = host.runExclusive((device) => host.readDefaults(device, 2));
   visit(0);
   host.stop();
   playback.reset();
   releaseRead();
+  await reading;
   await drain();
   assert.deepEqual(values, [1, 2, 5, 4]);
 
@@ -268,5 +347,52 @@ test("four native lanes play together, sample slides, restore defaults and cance
   await drain();
   assert.deepEqual(writes, [0, 0, 0, 0, 5, 5, 5, 5]);
   assert.equal(reads, preparedReads);
+
+  let releaseBus;
+  const blockingRead = host.runExclusive(() => new Promise((resolve) => { releaseBus = resolve; }));
+  const address = lanes[0];
+  host.enqueue(address, 1, { timing: { kind: "boundary", occurrenceId: "first" } });
+  assert.equal(host.enqueue(address, 2, { timing: { kind: "intermediate" } }), false);
+  host.enqueue(address, 3, { timing: { kind: "boundary", occurrenceId: "next" } });
+  const background = host.runExclusive(() => writes.push("background"), { background: true });
+  releaseBus();
+  await Promise.all([blockingRead, background]);
+  await drain();
+  assert.deepEqual(writes.slice(-2), [3, "background"]);
+  assert.ok(trace.some(({ stage, reason }) => stage === "g2-superseded" && reason === "boundary-pending"));
+  assert.ok(trace.some(({ stage, occurrenceId }) => stage === "g2-superseded" && occurrenceId === "first"));
+  assert.ok(trace.some(({ stage, occurrenceId }) => stage === "g2-write-complete" && occurrenceId === "next"));
+  host.stop();
+  await drain();
+
+  let releaseWrite;
+  holdWrite = new Promise((resolve) => { releaseWrite = resolve; });
+  const writing = new Promise((resolve) => { writeStarted = resolve; });
+  const beforeCompetingWrites = writes.length;
+  host.enqueue(lanes[0], 0, { timing: { kind: "intermediate" } });
+  await writing;
+  writeStarted = null;
+  host.enqueue(lanes[1], 0, { timing: { kind: "intermediate" } });
+  const deadline = performance.timeOrigin + performance.now();
+  host.enqueue(lanes[2], 0, { timing: { kind: "boundary", occurrenceId: "later", targetAtMs: deadline + 1000 } });
+  host.enqueue(lanes[3], 5, {
+    timing: { kind: "boundary", occurrenceId: "late", targetAtMs: deadline - 1, noteDeadline: true }
+  });
+  allowSlide = false;
+  assert.equal(host.enqueue(lanes[0], 5, { timing: { kind: "intermediate" } }), false);
+  releaseWrite();
+  holdWrite = null;
+  await drain();
+  assert.deepEqual(writes.slice(beforeCompetingWrites), [0, 5, 0]);
+  assert.ok(trace.some(({ stage, occurrenceId, deadlineMiss }) =>
+    stage === "g2-write-complete" && occurrenceId === "late" && deadlineMiss));
+  assert.equal(trace.filter(({ reason }) => reason === "boundary-window").length, 2);
+  host.stop();
+  await drain();
+  host.prepared.delete(2);
+  const beforeInvalidatedWrite = { reads, writes: writes.length };
+  host.enqueue(address, 0);
+  await drain();
+  assert.deepEqual({ reads, writes: writes.length }, beforeInvalidatedWrite);
   assert.deepEqual(reports, []);
 });

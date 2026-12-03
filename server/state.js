@@ -146,6 +146,8 @@ export class SGridState {
     this.pageTicks = Array(9).fill(0); // total ticks per page (16ths)
     this.pageTickPos = Array(9).fill(-1); // last processed step per page
     this.trigPlayback = [];
+    this.earlyParameterVisits = [];
+    this.earlyLauncherVisits = [];
     this.launcherTrigTicks = 0;
     this.skipNextMDNote = {};
     this.mdSlideFactor = 0.6;
@@ -333,6 +335,11 @@ export class SGridState {
 
   pushMidiNote(midiEvents, payload) {
     midiEvents.push(payload);
+    if (this.deferStepPresentation) return;
+    this.presentMidiNote(payload);
+  }
+
+  presentMidiNote(payload) {
     this.registerDeviceGate(payload?.page, payload?.delayMs);
     this.registerActiveNote(payload?.page, payload?.pitch, payload?.delayMs, payload?.durMs);
   }
@@ -351,6 +358,8 @@ export class SGridState {
     this.pageTickPos = Array(9).fill(-1);
     this.skipNextNote = {};
     this.trigPlayback = [];
+    this.earlyParameterVisits = [];
+    this.earlyLauncherVisits = [];
     this.launcherTrigTicks = 0;
     this.skipNextMDNote = {};
     this.mdGlideValue = Array(9).fill(null);
@@ -3873,6 +3882,7 @@ export class SGridState {
 
   resetTrackTrigPlayback(page) {
     delete this.trigPlayback[page];
+    delete this.earlyParameterVisits[page];
     delete this.skipNextNote?.[page];
     delete this.skipNextMDNote[page];
     this.mdGlideValue[page] = null;
@@ -3963,15 +3973,60 @@ export class SGridState {
       this.trigPlayback[page].early = { pattern, offset, pos, rule: step.trig, step: structuredClone(step), result };
       if (!result.passed) continue;
       const duration = externalStepMs ? externalStepMs * scale : this.stepDurationMs(scale);
+      const firstEvent = midiEvents.length;
       this.emitConditionalStep(midiEvents, { page, pattern, step, result, baseTick, swing, duration, early: true });
-      if (track.parameterLanes.some(Boolean)) {
-        parameterVisits.push({
+      const visit = track.parameterLanes.some(Boolean) ? {
           type: "parameter_step", page, pattern: track.active_pattern, step: pos, length,
           hasNote: track.sequencerType !== "cc", tick: baseTick + earliest, baseTick,
           stepTicks: TICKS_PER_STEP_INT * scale, swingTicks
-        });
+        } : null;
+      this.linkParameterVisit(visit, midiEvents, firstEvent, baseTick);
+      if (visit) parameterVisits.push(visit);
+    }
+  }
+
+  linkParameterVisit(visit, midiEvents, firstEvent, baseTick) {
+    let firstNote = null;
+    for (let i = firstEvent; i < midiEvents.length; i++) {
+      const event = midiEvents[i];
+      if (event.type !== "midi_note") continue;
+      event.triggerTick = baseTick;
+      const delayMs = event.delayMs || 0;
+      if (!firstNote || event.tick < firstNote.tick || (event.tick === firstNote.tick && delayMs < firstNote.delayMs)) {
+        firstNote = { tick: event.tick, delayMs };
       }
     }
+    if (firstNote && visit) {
+      visit.tick = firstNote.tick;
+      visit.offsetMs = firstNote.delayMs;
+    }
+    return firstNote != null;
+  }
+
+  visitLauncherParameters(parameterVisits, midiEvents, step, offset, baseTick, swingTicks, early = false) {
+    this.launcherParameters.forEach((track, index) => {
+      if (!track.parameterLanes[0]) return;
+      const page = LAUNCHER_PARAMETER_PAGE + index;
+      if (this.earlyLauncherVisits[index] === baseTick) return;
+      const pattern = track.patterns[1];
+      let note;
+      if (track.parameterDevice.adapter === "midi" && track.route.outId && pattern.parameterSteps[0][step]?.lock != null) {
+        for (const event of midiEvents) {
+          if (event.type !== "midi_note" || event.triggerTick !== baseTick ||
+              this.midi[event.page]?.outId !== track.route.outId || event.chan !== track.route.channel) continue;
+          if (!note || event.tick < note.tick || (event.tick === note.tick && (event.delayMs || 0) < (note.delayMs || 0))) note = event;
+        }
+      }
+      if (early && !note) return;
+      if (early) this.earlyLauncherVisits[index] = baseTick;
+      const result = this.visitTrig(page, pattern, step, offset, LAUNCHER_PARAMETER_LENGTH);
+      if (!result.passed) return;
+      parameterVisits.push({
+        type: "parameter_step", page, pattern: 1, step, length: LAUNCHER_PARAMETER_LENGTH, hasNote: false,
+        tick: note?.tick ?? baseTick + (step % 2 ? swingTicks : 0), baseTick, stepTicks: TICKS_PER_STEP_INT, swingTicks,
+        ...(note && { pairedPage: note.page, offsetMs: note.delayMs || 0 })
+      });
+    });
   }
 
   tick(follow = false, externalStepMs = null, transportTick = null) {
@@ -3988,6 +4043,7 @@ export class SGridState {
     this.pulse = (currentTick % 4) === 0; // pulse on quarter notes (assuming 1/16 ticks)
     const isGlobalBarBoundary = (currentTick % 16) === 0;
     const patternSwitches = [];
+    const changedTracks = new Set();
     const swingAmount = Math.max(0, Math.min(0.5, ((this.swing || 50) - 50) / 60));
     const swingTicks = Math.round(TICKS_PER_STEP_INT * swingAmount);
     const launcherStep = currentTick % LAUNCHER_PARAMETER_LENGTH;
@@ -4003,6 +4059,7 @@ export class SGridState {
         if (nextPat) {
           page.active_pattern = page.pending_pattern;
           parameterContextChanged = true;
+          changedTracks.add(p);
           page.pending_pattern = null;
           this.pendingPatternTick[p] = null;
           page.patterns[page.active_pattern].barView = 0;
@@ -4025,6 +4082,7 @@ export class SGridState {
           } else {
             page.sequencerStopped = targetStop;
             parameterContextChanged = true;
+            changedTracks.add(p);
             page.pendingStop = null;
             this.pendingStopTick[p] = null;
             if (!page.sequencerStopped) {
@@ -4063,8 +4121,11 @@ export class SGridState {
       const last = this.isLastTrigIteration(p, currentTick, currentTicks, cycleTicks);
       const result = early?.result ?? this.visitTrig(p, pat, stepPos, currentTicks, cycleTicks, last);
       this.recordTrigIndicator(p, pat, stepPos, currentTicks, cycleTicks, early?.rule ?? programmedStep?.trig, result);
+      const earlyParameter = this.earlyParameterVisits[p];
+      if (earlyParameter) delete this.earlyParameterVisits[p];
+      const parameterAlreadyVisited = earlyParameter?.pattern === page.active_pattern && earlyParameter.baseTick === baseTick;
       let parameterVisit;
-      if (result.passed && !early && page.parameterLanes.some(Boolean)) {
+      if (result.passed && !early && !parameterAlreadyVisited && page.parameterLanes.some(Boolean)) {
         parameterVisit = {
           type: "parameter_step", page: p, pattern: page.active_pattern, step: stepPos, length: len,
           hasNote: (stepChanged || conditional) && page.sequencerType !== "cc" && !!programmedStep?.on,
@@ -4100,6 +4161,7 @@ export class SGridState {
       const baseDur = externalStepMs ? (externalStepMs * scaleFactor) : this.stepDurationMs(scaleFactor);
       const swingOffsetTicks = pos % 2 === 1 ? swingTicks : 0;
       const chan = clamp(this.midi[p]?.channel || 1, 1, 16);
+      const firstCurrentEvent = midiEvents.length;
       if (conditional) {
         this.emitConditionalStep(midiEvents, {
           page: p, pattern: pat, step: early?.step ?? programmedStep, result, baseTick, swing: swingOffsetTicks,
@@ -4392,6 +4454,8 @@ export class SGridState {
           }
         }
       }
+      this.linkParameterVisit(parameterVisit, midiEvents, firstCurrentEvent, baseTick);
+      const firstUpcomingEvent = midiEvents.length;
       const nextPos = (pos + 1) % len;
       const upcoming = pat.steps[nextPos];
       const following = pat.steps[(nextPos + 1) % len];
@@ -4645,29 +4709,32 @@ export class SGridState {
           }
         }
       }
+      if (midiEvents.length > firstUpcomingEvent) {
+        const stepTicks = TICKS_PER_STEP_INT * scaleFactor;
+        const visit = page.parameterLanes.some(Boolean) ? {
+          type: "parameter_step", page: p, pattern: page.active_pattern, step: nextPos, length: len,
+          hasNote: true, tick: nextBaseTick + nextSwingOffsetTicks, baseTick: baseTick + stepTicks,
+          stepTicks, swingTicks
+        } : null;
+        if (this.linkParameterVisit(visit, midiEvents, firstUpcomingEvent, baseTick + stepTicks) && visit) {
+          this.earlyParameterVisits[p] = visit;
+          parameterVisits.push(visit);
+        }
+      }
       // pattern/mute changes handled before step processing for tighter LED alignment
     }
-    this.launcherParameters.forEach((track, index) => {
-      if (!track.parameterLanes[0]) return;
-      const page = LAUNCHER_PARAMETER_PAGE + index;
-      const pat = track.patterns[1];
-      const result = this.visitTrig(page, pat, launcherStep, this.launcherTrigTicks, LAUNCHER_PARAMETER_LENGTH);
-      if (!result.passed) return;
-      parameterVisits.push({
-        type: "parameter_step", page, pattern: 1,
-        step: launcherStep, length: LAUNCHER_PARAMETER_LENGTH, hasNote: false,
-        tick: baseTick + (launcherStep % 2 ? swingTicks : 0), baseTick, stepTicks: TICKS_PER_STEP_INT, swingTicks
-      });
-    });
+    this.visitLauncherParameters(parameterVisits, midiEvents, launcherStep, this.launcherTrigTicks, baseTick, swingTicks);
     this.queueEarlyConditionalTrigs(midiEvents, parameterVisits, (currentTick + 1) % 1024,
       baseTick + TICKS_PER_STEP_INT, swingTicks, externalStepMs);
+    this.visitLauncherParameters(parameterVisits, midiEvents, (launcherStep + 1) % LAUNCHER_PARAMETER_LENGTH,
+      this.launcherTrigTicks + 1, baseTick + TICKS_PER_STEP_INT, swingTicks, true);
     this.launcherTrigTicks++;
     this.tickCount = (this.tickCount + 1) % 1024;
     if (follow) {
       barChanges.push(...this.applyFollowToPlayhead());
     }
-    const ledFrame = this.renderLED();
-    return { midiEvents, parameterVisits, parameterContextChanged, ledFrame, patternSwitches, barChanges, barPlayheadChanges };
+    const ledFrame = this.deferStepPresentation ? null : this.renderLED();
+    return { midiEvents, parameterVisits, parameterContextChanged, changedTracks: [...changedTracks], ledFrame, patternSwitches, barChanges, barPlayheadChanges };
   }
 
   applyFollowToPlayhead() {

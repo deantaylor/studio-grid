@@ -22,14 +22,16 @@ function editor(respond, onPatchChange, onValues) {
   const output = new EventTarget();
   output.state = "connected";
   const receive = (data) => input.dispatchEvent(Object.assign(new Event("midimessage"), { data }));
-  output.send = (bytes) => respond(bytes, receive);
+  output.send = (bytes, at) => respond(bytes, receive, at);
   return new NordG1(input, output, onPatchChange, 30, onValues);
 }
 
 test("G1 opens a single editor session and reads patch sections in order", async () => {
   const sent = [];
-  const g1 = editor((request, receive) => {
+  let timestamp;
+  const g1 = editor((request, receive, at) => {
     sent.push(request);
+    timestamp = at;
     const header = request[2];
     const slot = header & 3;
     if (header === 0) return receive(packet(0, [1, 3, 3, 0, 0, 1, 1]));
@@ -60,8 +62,9 @@ test("G1 opens a single editor session and reads patch sections in order", async
     Array.from(packet(0x5e, [12, 0x4c, 1], true)),
     Array.from(packet(0x5e, [12, 0x4b, 0], true))
   ]);
-  assert.equal(g1.writeParameter(2, pid, { area: 1, module: 8, parameter: 0 }, 81), true);
+  assert.equal(g1.writeParameter(2, pid, { area: 1, module: 8, parameter: 0 }, 81, 125), true);
   assert.deepEqual(sent.at(-1), Array.from(packet(0x4e, [12, 0x40, 1, 8, 0, 81], true)));
+  assert.equal(timestamp, 125);
   g1.close();
   assert.equal(g1.writeParameter(2, pid, { area: 1, module: 8, parameter: 0 }, 83), false);
 });
@@ -147,11 +150,18 @@ test("all four G1 lanes use the native port path and restore together", () => {
     const assignment = { id: `g1-${parameter}`, name: "Level", native, baseline: { value: 83, at: 1 } };
     assert.equal(state.setParameterAssignment(1, parameter, assignment), null);
     state.setParameterStep(1, 1, parameter, 0, { lock: 90 + parameter });
+    state.setParameterStep(1, 1, parameter, 1, { lock: 30 + parameter });
   }
   const config = state.parameterConfig();
   for (const lane of config.tracks[1].lanes) lane.live = { version: 1 };
   playback.configure(config);
   for (const visit of state.tick(false, null, 0).parameterVisits) playback.visit(visit);
+  for (let tick = 1; tick < 24; tick++) playback.sample(tick);
+  for (const visit of state.tick(false, null, 6).parameterVisits) playback.visit(visit);
+  for (let tick = 25; tick < 48; tick++) playback.sample(tick);
   playback.releaseAdapter("g1");
-  assert.deepEqual(writes, [[0, 90], [1, 91], [2, 92], [3, 93], [0, 83], [1, 83], [2, 83], [3, 83]]);
+  assert.deepEqual(writes, [
+    [0, 90], [1, 91], [2, 92], [3, 93], [0, 30], [1, 31], [2, 32], [3, 33],
+    [0, 83], [1, 83], [2, 83], [3, 83]
+  ]);
 });

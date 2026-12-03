@@ -1,8 +1,9 @@
 export class AudioEventScheduler {
-  constructor(timeProvider, { lookaheadMs = 15, scheduleAheadMs = 150 } = {}) {
+  constructor(timeProvider, { lookaheadMs = 15, scheduleAheadMs = 150, commitLeadMs = 20 } = {}) {
     this.timeProvider = timeProvider;
     this.lookaheadMs = lookaheadMs;
     this.scheduleAheadSec = scheduleAheadMs / 1000;
+    this.commitLeadSec = commitLeadMs / 1000;
     this.queue = [];
     this.resolveTickTime = null;
     this.timer = null;
@@ -17,16 +18,27 @@ export class AudioEventScheduler {
     this.resolveTickTime = resolver;
   }
 
-  enqueue(events) {
+  enqueue(events, clock) {
     if (!Array.isArray(events) || !events.length) return;
     events.forEach((evt) => {
       if (!evt || typeof evt.tick !== "number") return;
-      this.queue.push({ ...evt });
+      this.queue.push({ ...evt, clock });
     });
   }
 
   removeParameterSteps(page) {
     this.queue = this.queue.filter((evt) => evt.type !== "parameter_step" || (page != null && evt.page !== page));
+  }
+
+  cancelTracks(pages, tick) {
+    const before = this.queue.length;
+    this.queue = this.queue.filter((event) => {
+      if ((!pages.includes(event.page) && !pages.includes(event.pairedPage)) ||
+          (event.type === "note_off" && event.timing?.onTime != null)) return true;
+      const offsetTicks = event.clock?.tickMs ? (event.offsetMs || 0) / event.clock.tickMs : 0;
+      return event.tick + offsetTicks < tick;
+    });
+    return before - this.queue.length;
   }
 
   clear() {
@@ -57,23 +69,27 @@ export class AudioEventScheduler {
     const now = this.nowSec();
     if (!Number.isFinite(now)) return;
     const horizon = now + this.scheduleAheadSec;
+    const commitHorizon = now + this.commitLeadSec;
     const nextQueue = [];
+    const ready = [];
     this.queue.forEach((evt) => {
-      const baseTime = this.resolveTickTime(evt.tick);
+      const baseTime = this.resolveTickTime(evt.tick, evt.clock);
       if (!Number.isFinite(baseTime)) {
         nextQueue.push(evt);
         return;
       }
       const targetTime = baseTime + (Number(evt.offsetMs) || 0) / 1000;
-      const dueNow = evt.type === "parameter_step" || (evt.type === "note_on" && evt.noteStep);
-      const deadline = dueNow ? now : horizon;
-      if (targetTime <= deadline && !(evt.noteStep && baseTime > now)) {
-        this.scheduleFn(evt, targetTime);
+      // Keep sequenced messages editable until the same cutoff, then submit in time order.
+      const deadline = evt.clock || evt.type === "parameter_step" ? commitHorizon : horizon;
+      if (targetTime <= deadline) {
+        ready.push({ evt, targetTime });
       } else {
         nextQueue.push(evt);
       }
     });
     this.queue = nextQueue;
+    ready.sort((a, b) => a.targetTime - b.targetTime);
+    ready.forEach(({ evt, targetTime }) => this.scheduleFn(evt, targetTime));
     this.afterTick?.();
   }
 }

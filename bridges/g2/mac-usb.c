@@ -7,6 +7,7 @@
 #include <string.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <stdbool.h>
 
 #define MAX_TRANSFER 32768
 
@@ -73,9 +74,31 @@ static int hex_digit(char c) {
     return -1;
 }
 
+typedef struct {
+    UInt8 data[16];
+    bool pending;
+    IOReturn status;
+    UInt32 size;
+} InterruptRead;
+
+static void interrupt_complete(void *context, IOReturn status, void *count) {
+    InterruptRead *read = context;
+    read->status = status;
+    read->size = (UInt32)(uintptr_t)count;
+    read->pending = false;
+}
+
 static void run(Device *device) {
     char line[2 * MAX_TRANSFER + 4];
     UInt8 data[MAX_TRANSFER];
+    InterruptRead interrupt = {0};
+    CFRunLoopSourceRef source;
+    IOReturn result = (*device->interface)->CreateInterfaceAsyncEventSource(device->interface, &source);
+    if (result != kIOReturnSuccess) {
+        printf("error %08x\n", (unsigned)result);
+        return;
+    }
+    CFRunLoopAddSource(CFRunLoopGetCurrent(), source, kCFRunLoopDefaultMode);
     puts("ready");
     while (fgets(line, sizeof(line), stdin)) {
         size_t length = strcspn(line, "\r\n");
@@ -92,18 +115,34 @@ static void run(Device *device) {
             status = i == size
                 ? (*device->interface)->WritePipeTO(device->interface, device->bulkOut, data, size, 300, 500)
                 : kIOReturnBadArgument;
-        } else if ((length == 1 && line[0] == 'i') || (length > 2 && line[0] == 'b' && line[1] == ' ')) {
+        } else if (length == 1 && (line[0] == 'i' || line[0] == 'p')) {
+            // An idle poll leaves the interrupt read outstanding for the next command.
+            if (!interrupt.pending) {
+                interrupt.status = (*device->interface)->ReadPipeAsync(device->interface, device->interruptIn,
+                    interrupt.data, sizeof(interrupt.data), interrupt_complete, &interrupt);
+                interrupt.pending = interrupt.status == kIOReturnSuccess;
+            }
+            if (interrupt.pending) CFRunLoopRunInMode(kCFRunLoopDefaultMode, line[0] == 'p' ? 0.001 : 3.0, true);
+            if (interrupt.pending && line[0] == 'p') {
+                puts("ok");
+                continue;
+            }
+            status = interrupt.pending ? kIOReturnTimeout : interrupt.status;
+            if (status == kIOReturnSuccess) {
+                fputs("ok ", stdout);
+                for (UInt32 i = 0; i < interrupt.size; i++) printf("%02x", interrupt.data[i]);
+                putchar('\n');
+                continue;
+            }
+        } else if (length > 2 && line[0] == 'b' && line[1] == ' ') {
             char *end = NULL;
-            unsigned long requested = line[0] == 'i' ? 16 : strtoul(line + 2, &end, 10);
+            unsigned long requested = strtoul(line + 2, &end, 10);
             if (!requested || requested > MAX_TRANSFER || (end && *end)) {
                 puts("error input");
                 continue;
             }
             UInt32 size = (UInt32)requested;
-            UInt8 pipe = line[0] == 'i' ? device->interruptIn : device->bulkIn;
-            status = line[0] == 'i'
-                ? (*device->interface)->ReadPipe(device->interface, pipe, data, &size)
-                : (*device->interface)->ReadPipeTO(device->interface, pipe, data, &size, 400, 500);
+            status = (*device->interface)->ReadPipeTO(device->interface, device->bulkIn, data, &size, 400, 500);
             if (status == kIOReturnSuccess) {
                 fputs("ok ", stdout);
                 for (UInt32 i = 0; i < size; i++) printf("%02x", data[i]);
@@ -116,6 +155,9 @@ static void run(Device *device) {
         if (status == kIOReturnSuccess) puts("ok");
         else printf("error %08x\n", (unsigned)status);
     }
+    if (interrupt.pending) (*device->interface)->AbortPipe(device->interface, device->interruptIn);
+    CFRunLoopRemoveSource(CFRunLoopGetCurrent(), source, kCFRunLoopDefaultMode);
+    CFRelease(source);
 }
 
 int main(void) {

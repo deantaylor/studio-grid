@@ -286,6 +286,7 @@ export function mountNordG1Browser({ form, connections, midi, requestMidiAccessS
       return live ? { ...lane, baseline: { ...lane.baseline, value: live.parameter.value },
         live: { version: live.patch.version, observation: live.parameter.observation } } : lane;
     },
+    output: () => session?.output,
     write(lane, value, timestamp) {
       const live = target(lane);
       if (!live || lane.live?.version !== live.patch.version || !session || session.closed) return false;

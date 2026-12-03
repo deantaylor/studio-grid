@@ -529,12 +529,13 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
     const current = playback.status(editingPage, editingLane);
     const observedValue = observed?.value;
     const baseline = assigned?.baseline;
-    const baselineText = baseline ? `${baseline.value} (${baseline.source}${current.valid ? "" : ", confirm before playback"})` : "Unknown";
+    const baselineText = baseline ? `${baseline.value} (${baseline.source}${current.defaultConfirmed ? "" : ", confirm to restore"})` : "Unknown";
     const midiText = `${feedback ? `Observed ${observedValue ?? "unknown"} · ` : ""}Last sent ${current.lastSent ?? "—"} · Default ${baselineText}`;
     if (midiStatus.textContent !== midiText) midiStatus.textContent = midiText;
     capture.hidden = !feedback;
     capture.disabled = current.automating || !observed;
-    refresh.disabled = !baseline;
+    refresh.disabled = !baseline && !current.suspended;
+    refresh.textContent = baseline ? "Refresh default" : "Confirm MIDI output";
     const learnLabel = learning ? "Cancel Learn" : "MIDI Learn";
     if (learn.textContent !== learnLabel) learn.textContent = learnLabel;
   }
@@ -765,10 +766,14 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
     updateStatus();
   };
   refresh.onclick = () => {
-    if (!assigned?.baseline) return;
+    if (!assigned) return;
     drafts[activeRow].dirty = true;
-    fields.baseline.value = assigned.baseline.value;
-    message.textContent = "Check the device value, then save to confirm the default.";
+    if (assigned.baseline) {
+      fields.baseline.value = assigned.baseline.value;
+      message.textContent = "Check the device value, then save to confirm the default.";
+    } else {
+      message.textContent = "Check the MIDI output and channel, then save to resume CC playback.";
+    }
     updateStatus();
   };
   for (const field of [fields.baseline, fields.parameterName]) {
@@ -798,12 +803,12 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
       ((row.original?.cc === cc && row.original.specialConfirmed) ||
         window.confirm(`CC ${cc} has a special MIDI function. Use it for parameter locks?`));
     if (SPECIAL_CONTROLLERS.has(cc) && !specialConfirmed) return null;
-    if (baseline && (route?.outId !== row.route.outId || route?.channel !== row.route.channel ||
-        midi()?.outputs.get(route.outId)?.state !== "connected")) {
-      throw new Error("Check the MIDI output and channel before confirming the default.");
+    if (((baseline || route?.outId) && (route?.outId !== row.route.outId || route?.channel !== row.route.channel)) ||
+        (baseline && midi()?.outputs.get(route?.outId)?.state !== "connected")) {
+      throw new Error("Check the MIDI output and channel, then save again.");
     }
     return { ...data, assignment: { ...assignment, specialConfirmed }, launcherRoute,
-      confirmBaseline: !!baseline, expectedRoute: baseline ? route : undefined };
+      confirmBaseline: !!baseline, expectedRoute: route?.outId ? route : undefined };
   }
 
   function validateDraftDestinations() {
@@ -884,6 +889,7 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
     refreshG1: g1.read,
     resolveG1: g1.resolve,
     writeG1: g1.write,
+    g1Output: g1.output,
     deviceSaved: finishChange,
     disconnected() {
       if (saveQueue) failSave("The sequencer disconnected. Reconnect and verify the saved lanes.");
@@ -912,7 +918,8 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
     g2SlotUpdate({ slot, patch }) {
       g2Authorized = true;
       g2Error = "";
-      g2Patches.set(slot, patch);
+      if (patch) g2Patches.set(slot, patch);
+      else g2Patches.delete(slot);
       if (dialog.open && editingDevice().slot === slot && editingDevice().adapter === "g2") {
         rebuildG2Picker(true);
         updateStatus();

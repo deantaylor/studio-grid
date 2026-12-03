@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { AudioEventScheduler } from "../public/scheduler.js";
+import { LockTrace } from "../public/lock-trace.js";
 import { ParameterEngine } from "../public/parameter-engine.js";
 import { ccValue, createCCAdapter, LAUNCHER_PARAMETER_PAGE, parseControlChange } from "../public/parameter-midi.js";
 import { ParameterPlayback } from "../public/parameter-playback.js";
@@ -307,7 +308,7 @@ test("saving a MIDI default during playback preserves the lock until the next un
   assert.deepEqual(writes.map(({ bytes }) => bytes[2]), [99, 45]);
 });
 
-test("saved baselines require confirmation and external feedback invalidates dedup without replacing the default", () => {
+test("saved baselines require confirmation for restoration and external feedback invalidates dedup", () => {
   const state = routedState();
   const { playback, writes, time } = host();
   const lane = assignment(0, { inputId: "feedback", inputChannel: 1, inputCC: 20, echo: true });
@@ -317,8 +318,10 @@ test("saved baselines require confirmation and external feedback invalidates ded
   state.setParameterStep(1, 1, 0, 2, lock(99));
   playback.configure(state.parameterConfig());
   const step = checkStep(state, playback, 0).parameterVisits[0];
-  assert.deepEqual(writes, []);
+  assert.deepEqual(writes.map(({ bytes }) => bytes[2]), [99]);
+  assert.equal(playback.status(1, 0).defaultConfirmed, false);
   playback.configure(state.parameterConfig(), { verified: lane.id });
+  assert.equal(playback.status(1, 0).defaultConfirmed, true);
   playback.visit(step);
   assert.equal(playback.receive("feedback", [0xb0, 20, 99]), null);
   assert.ok(playback.receive("other", [0xb0, 20, 99]));
@@ -333,6 +336,40 @@ test("saved baselines require confirmation and external feedback invalidates ded
   assert.equal(playback.status(1, 0).observed.value, 27);
   playback.reset();
   assert.deepEqual(writes.map(({ bytes }) => bytes[2]), [99, 99, 76]);
+});
+
+test("explicit MIDI locks play without a default and unlocked notes and Stop leave the last value held", () => {
+  const state = routedState();
+  const { playback, writes } = host();
+  const lane = assignment(0, { baseline: null });
+  state.setParameterAssignment(1, 0, lane);
+  state.setParameterStep(1, 1, 0, 0, lock(0));
+  Object.assign(state.pages[1].patterns[1].steps[1], { on: true, degree: 2 });
+  playback.configure(state.parameterConfig());
+  assert.equal(playback.status(1, 0).valid, true);
+  checkStep(state, playback, 0);
+  checkStep(state, playback, 6);
+  playback.reset();
+  assert.deepEqual(writes.map(({ bytes }) => bytes), [[0xb0, 20, 0]]);
+});
+
+test("an explicit assignment can resume MIDI writes after a program change without supplying a default", () => {
+  const state = routedState();
+  const { playback, writes } = host();
+  const lane = assignment(0, { baseline: null, inputId: "feedback" });
+  state.setParameterAssignment(1, 0, lane);
+  state.setParameterStep(1, 1, 0, 0, lock(50));
+  const config = state.parameterConfig();
+  playback.configure(config);
+  const step = checkStep(state, playback, 0).parameterVisits[0];
+  playback.receive("feedback", [0xc0, 2]);
+  playback.configure(config);
+  playback.visit(step);
+  assert.equal(playback.status(1, 0).suspended, true);
+  assert.equal(writes.length, 1);
+  playback.configure(config, { verified: lane.id });
+  playback.visit(step);
+  assert.deepEqual(writes.map(({ bytes }) => bytes[2]), [50, 50]);
 });
 
 test("disconnect and program change fence pending slides and require an explicit new validation", () => {
@@ -425,37 +462,103 @@ test("intermediates share a port budget while notes, endpoints and restoration r
   assert.deepEqual(writes.slice(-32).map(({ bytes }) => bytes[2]), Array(32).fill(76));
 });
 
-test("the scheduler keeps parameter writes cancellable and preserves due order for shared-timestamp notes", () => {
+test("the scheduler commits locks and notes with the same future deadline", () => {
   let now = 0;
   const executed = [];
   const scheduler = new AudioEventScheduler(() => now);
-  scheduler.setTickTimeResolver((tick) => tick);
-  scheduler.start(({ type }) => executed.push(type));
+  scheduler.setTickTimeResolver((tick, clock) => clock.at + tick);
+  scheduler.start(({ type }, at) => executed.push([type, at]));
   try {
-    scheduler.enqueue([{ type: "parameter_step", tick: 0.02, page: 1 }, { type: "note_on", tick: 0.02 }]);
+    scheduler.enqueue([{ type: "parameter_step", tick: 0, page: 1 }, { type: "note_on", tick: 0 }], { at: 0.1 });
     scheduler.tick();
-    assert.deepEqual(executed, ["note_on"]);
+    assert.deepEqual(executed, []);
     scheduler.removeParameterSteps(1);
-    now = 0.02;
+    now = 0.085;
     scheduler.tick();
-    assert.deepEqual(executed, ["note_on"]);
-    scheduler.enqueue([{ type: "parameter_step", tick: now, page: 1 }, { type: "note_on", tick: now }]);
-    scheduler.tick();
-    assert.deepEqual(executed, ["note_on", "parameter_step", "note_on"]);
-    const noteStep = {};
+    assert.deepEqual(executed, [["note_on", 0.1]]);
     scheduler.enqueue([
-      { type: "parameter_step", tick: 0.1, page: 1, noteStep },
-      { type: "note_on", tick: 0.1, noteStep },
-      { type: "note_off", tick: 0.1, offsetMs: 40, noteStep }
-    ]);
+      { type: "note_off", tick: 0, offsetMs: 2 },
+      { type: "parameter_step", tick: 0, page: 1 },
+      { type: "note_on", tick: 0 }
+    ], { at: 0.2 });
+    now = 0.185;
     scheduler.tick();
-    assert.equal(executed.length, 3);
-    now = 0.1;
-    scheduler.tick();
-    assert.deepEqual(executed.slice(3), ["parameter_step", "note_on", "note_off"]);
+    assert.deepEqual(executed.slice(1), [["parameter_step", 0.2], ["note_on", 0.2], ["note_off", 0.202]]);
   } finally {
     scheduler.stop();
   }
+});
+
+test("locks follow the first microtimed chord note and an early step is visited once", () => {
+  const state = routedState();
+  const pattern = state.pages[1].patterns[1];
+  state.setSequencerType(1, "poly");
+  state.setParameterAssignment(1, 0, assignment(0));
+  state.setParameterStep(1, 1, 0, 0, lock(30));
+  state.setParameterStep(1, 1, 0, 1, lock(60));
+  Object.assign(pattern.steps[0], { on: true, notes: [0, 1], noteMicros: { 0: 4, 1: 8 } });
+  Object.assign(pattern.steps[1], { on: true, notes: [2, 3], noteMicros: { 2: -4, 3: 6 } });
+
+  const first = state.tick(false, null, 0);
+  assert.deepEqual(first.parameterVisits.map(({ step, baseTick, tick }) => [step, baseTick, tick]), [[0, 0, 4], [1, 24, 20]]);
+  assert.deepEqual(first.midiEvents.map(({ triggerTick, tick }) => [triggerTick, tick]), [[0, 4], [0, 8], [24, 20]]);
+  const next = state.tick(false, null, 6);
+  assert.equal(next.parameterVisits.some(({ step }) => step === 1), false);
+  assert.deepEqual(next.midiEvents.map(({ tick }) => tick), [30]);
+});
+
+test("launcher locks follow early and late notes on the matching output and channel", () => {
+  const state = routedState();
+  const launcher = LAUNCHER_PARAMETER_PAGE;
+  state.setParameterAssignment(launcher, 0, assignment(0), { outId: "synth", channel: 1 });
+  state.setParameterAssignment(launcher + 1, 0, assignment(1), { outId: "synth", channel: 2 });
+  for (const page of [launcher, launcher + 1]) {
+    state.setParameterStep(page, 1, 0, 0, lock(20));
+    state.setParameterStep(page, 1, 0, 1, lock(80));
+  }
+  const pattern = state.pages[1].patterns[1];
+  Object.assign(pattern.steps[0], { on: true, degree: 0, micro: 5 });
+  Object.assign(pattern.steps[1], { on: true, degree: 1, micro: -6 });
+  const first = state.tick(false, null, 0);
+  assert.deepEqual(first.parameterVisits.map(({ page, step, tick, baseTick, pairedPage }) => [page, step, tick, baseTick, pairedPage]), [
+    [launcher, 0, 5, 0, 1], [launcher + 1, 0, 0, 0, undefined], [launcher, 1, 18, 24, 1]
+  ]);
+  assert.deepEqual(first.midiEvents.map(({ triggerTick, tick }) => [triggerTick, tick]), [[0, 5], [24, 18]]);
+  assert.deepEqual(state.tick(false, null, 6).parameterVisits.map(({ page, tick }) => [page, tick]), [[launcher + 1, 24]]);
+});
+
+test("pattern fences discard future attacks and locks but keep releases for submitted notes", () => {
+  const scheduler = new AudioEventScheduler(() => 0);
+  scheduler.enqueue([
+    { type: "note_on", page: 1, tick: 23, offsetMs: 8 },
+    { type: "note_off", page: 1, tick: 24, timing: { onTime: 50 } },
+    { type: "note_off", page: 1, tick: 24, timing: {} },
+    { type: "parameter_step", page: LAUNCHER_PARAMETER_PAGE, pairedPage: 1, tick: 24 },
+    { type: "parameter_step", page: 1, tick: 22 },
+    { type: "note_on", page: 2, tick: 24 }
+  ], { tickMs: 5 });
+  assert.equal(scheduler.cancelTracks([1], 24), 3);
+  assert.deepEqual(scheduler.queue.map(({ type, page, tick }) => [type, page, tick]), [
+    ["note_off", 1, 24], ["parameter_step", 1, 22], ["note_on", 2, 24]
+  ]);
+  scheduler.clear();
+  assert.equal(scheduler.queue.length, 0);
+});
+
+test("the lock trace stays bounded and reports dropped records after backpressure", () => {
+  const received = [];
+  let blocked = true;
+  const trace = new LockTrace((records, dropped) => {
+    if (blocked) return false;
+    received.push({ records, dropped });
+  }, { limit: 1, now: () => 10 });
+  trace.record("first", {});
+  trace.record("full", {});
+  trace.flush();
+  blocked = false;
+  trace.record("recovered", { occurrenceId: "1/1/0" });
+  trace.flush();
+  assert.deepEqual(received, [{ records: [{ stage: "recovered", atMs: 10, occurrenceId: "1/1/0" }], dropped: 2 }]);
 });
 
 test("a changed tempo changes wall time without changing the slide's musical value", () => {
@@ -485,6 +588,16 @@ test("a changed tempo changes wall time without changing the slide's musical val
   // The first intermediate remains current until the actual destination visit.
   playback.sample(96 + 106);
   assert.equal(writes.at(-1).bytes[2], 60);
+});
+
+test("a queued G2 slide cannot suppress a boundary or default with the same value", () => {
+  const { engine, writes } = core();
+  engine.register("lane", { adapter: "g2" }, 76);
+  engine.write("lane", 32, "intermediate");
+  engine.write("lane", 32, "boundary");
+  engine.write("lane", 76, "intermediate");
+  engine.write("lane", 76, "default");
+  assert.deepEqual(writes.map(({ kind }) => kind), ["intermediate", "boundary", "intermediate", "default"]);
 });
 
 test("a failed transmission is never recorded as sent and does not retry automatically", () => {

@@ -129,7 +129,10 @@ test("AbletonOSC reads native parameter values through the local OSC socket", as
   assert.deepEqual(await bridge.devices(0), [
     { name: "Filter", index: 0, parameters: [{ index: 0, name: "Frequency", value: 120.5, min: 20, max: 20000 }] }
   ]);
-  assert.equal(bridge.setParameter([0, 0, 0], 456.75), true);
+  const completed = new Promise((resolve, reject) => {
+    assert.equal(bridge.setParameter([0, 0, 0], 456.75, (error) => error ? reject(error) : resolve()), true);
+  });
+  await completed;
   assert.equal(bridge.listenParameter([0, 0, 0], true), true);
   assert.deepEqual(await observation, [0, 0, 0, 345.25]);
   assert.deepEqual(writes, [[0, 0, 0, 456.75]]);
@@ -206,4 +209,60 @@ test("AbletonOSC lanes play all assignments, learn manual changes, restore exact
   const reopened = new SGridState();
   assert.equal(reopened.loadSnapshot(state.snapshot()), true);
   assert.equal(reopened.parameterConfig().tracks[1].lanes[0].inactive, true);
+});
+
+test("Operator Pe Peak lock feedback leaves the default intact when Live truncates its value", async () => {
+  const state = new SGridState();
+  state.setParameterDevice(2, "live", 0, { index: 12, name: "13-Operator" });
+  assert.equal(state.setParameterAssignment(2, 0, {
+    id: "operator-peak", native: { device: 0, deviceName: "Operator", parameter: 127, parameterName: "Pe Peak" }
+  }), null);
+  const address = [12, 0, 127];
+  const writes = [];
+  let now = 0;
+  let current = -12;
+  let onValue;
+  const controller = new AbletonPlayback({
+    now: () => now,
+    changed() {},
+    status() {},
+    open(options) {
+      onValue = options.onValue;
+      return {
+        connect: async () => "12.4",
+        version: async () => [12, 4],
+        tracks: async () => Array.from({ length: 13 }, (_, index) => ({
+          index, name: index === 12 ? "13-Operator" : `Track ${index + 1}`
+        })),
+        deviceNames: async () => ["Operator"],
+        parameterProperty: async (_track, _device, key) =>
+          Array(128).fill({ name: "Pe Peak", min: -48, max: 48, is_quantized: false }[key]),
+        parameterValue: async () => [current],
+        listenParameter: () => true,
+        setParameter: (_address, value) => (writes.push(value), true)
+      };
+    }
+  });
+  const lane = () => controller.enrich(state.parameterConfig()).tracks[2].lanes[0];
+  const feedback = (value) => onValue([...address, value]);
+  await controller.poll(state.parameterConfig());
+  for (const [lock, reported] of [[56, -5], [100, 27], [40, -17], [73, 7]]) {
+    assert.equal(controller.write(lane(), lock, { kind: "boundary" }), true);
+    assert.equal(Math.trunc(writes.at(-1)), reported);
+    feedback(reported);
+    assert.equal(lane().live.value, -12);
+  }
+  feedback(-17);
+  assert.equal(lane().live.value, -12, "earlier feedback can arrive after a newer write");
+  now = 600;
+  feedback(7);
+  assert.equal(lane().live.value, -12, "the current lock can be reported after the echo window");
+  now = 2800;
+  current = 7;
+  await controller.poll(state.parameterConfig());
+  assert.equal(lane().live.value, -12, "readback of a held lock preserves the default");
+  feedback(-10);
+  assert.equal(lane().live.value, -10, "a change made in Live updates the default");
+  assert.equal(controller.write(lane(), 0, { kind: "restore" }), true);
+  assert.equal(writes.at(-1), -10);
 });

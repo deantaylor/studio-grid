@@ -6,6 +6,8 @@ import { WebSocketServer } from "ws";
 import { parameterAddressKey } from "../public/parameter-target.js";
 import { isLauncherParameterPage, LAUNCHER_PARAMETER_LENGTH } from "../public/parameter-midi.js";
 import { ParameterPlayback } from "../public/parameter-playback.js";
+import { DEFAULT_G2_LOCK_LEAD_MS, g2StepLookaheadMs, isG2LockLeadMs, STEP_LOOKAHEAD_MS } from "../public/midi-clock.js";
+import { LockTrace, LOCK_TRACE_BATCH } from "../public/lock-trace.js";
 import { SerialOSCBridge } from "./serialosc-bridge.js";
 import {
   buildTd3Seq,
@@ -18,7 +20,7 @@ import {
   deriveTd3PatternFromState
 } from "./td3.js";
 import { createNordG2Connection } from "./nord-g2-usb.js";
-import { NordG2Playback, liveG2Target } from "./nord-g2-playback.js";
+import { G2_USB_WRITE_PAUSE_MS, NordG2Playback, liveG2Target } from "./nord-g2-playback.js";
 import { NordG2ParameterAdapter } from "./nord-g2-parameter.js";
 import { SGridState } from "./state.js";
 import { niControlCommand, niSurfaceSnapshot } from "./ni-surface.js";
@@ -88,8 +90,30 @@ let trackActivityTimer;
 let trackActivityQueued = false;
 let niLauncherHolder = null;
 const localNordClients = new WeakSet();
+const lockTraceClients = new Set();
+const lockTrace = new LockTrace((records, dropped) => writeLockTrace(records, dropped, "server"), { limit: 1024 });
+let lockTraceDropped = 0;
+
+function writeLockTrace(records, dropped, source) {
+  if (process.stdout.writableNeedDrain) {
+    lockTraceDropped += records.length + (dropped || 0);
+    return;
+  }
+  const lines = records.map((record) => ({ ...record, source }));
+  if (dropped) lines.push({ stage: "trace-dropped", count: dropped, source });
+  if (lockTraceDropped) {
+    lines.push({ stage: "trace-dropped", count: lockTraceDropped, source: "stdout" });
+    lockTraceDropped = 0;
+  }
+  console.log(lines.map((record) => `[lock-trace] ${JSON.stringify(record)}`).join("\n"));
+}
+
+function traceLock(stage, fields) {
+  if (lockTraceClients.size) lockTrace.record(stage, fields);
+}
 const liveBrowsers = new Map();
 const abletonPlayback = new AbletonPlayback({
+  trace: traceLock,
   status: (status) => {
     for (const ws of liveBrowsers.keys()) {
       if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ type: "live_status", ...status }));
@@ -143,20 +167,17 @@ const nordG2Connection = createNordG2Connection(nordG2Helper, (error) => {
 });
 let nordG2Operation = null;
 let nordG2Disconnection = null;
-let nordG2Poll = null;
-let nextNordG2Slot = 0;
-let nextBackgroundG2Poll = 0;
-let nextNordG2Poll = 0;
-let latestClockStepAt = null;
-let latestClockStepMs = 125;
-const G2_VISIBLE_POLL_MS = 125;
-const G2_BACKGROUND_POLL_MS = 750;
-const G2_CLOCK_POLL_CHECK_MS = 15;
+let nordG2Watch = null;
+let nordG2Rearm = false;
+const nordG2Refresh = new Set();
 let nordG2Permission = null;
 const nordG2Slots = new Map();
 const nordG2Playback = new NordG2Playback({
   connect: nordG2Connection.run,
+  trace: traceLock,
+  allowSlide: () => !g2BoundaryImminent(G2_USB_WRITE_PAUSE_MS),
   report: (error) => {
+    for (const slot of nordG2Slots.keys()) nordG2Refresh.add(slot);
     nordG2Slots.clear();
     broadcastParameterConfig();
     parameterOutputOwner?.send(JSON.stringify({ type: "g2_output_error", error }));
@@ -164,31 +185,71 @@ const nordG2Playback = new NordG2Playback({
 });
 let nativeParameterVisits = [];
 let nativeParameterClock = null;
+let nativeParameterTimer = null;
+let nativeParameterDeadline = Infinity;
+let nextNativeVisitId = 0;
+const nativeLockLead = {
+  g2: DEFAULT_G2_LOCK_LEAD_MS,
+  live: 0
+};
+const g2LeadFromEnv = Number(process.env.STUDIO_GRID_G2_LOCK_LEAD_MS?.trim() || DEFAULT_G2_LOCK_LEAD_MS);
+if (isG2LockLeadMs(g2LeadFromEnv)) nativeLockLead.g2 = g2LeadFromEnv;
+const liveLeadFromEnv = Number(process.env.STUDIO_GRID_LIVE_LOCK_LEAD_MS);
+if (Number.isFinite(liveLeadFromEnv) && liveLeadFromEnv >= 0 && liveLeadFromEnv <= STEP_LOOKAHEAD_MS) {
+  nativeLockLead.live = liveLeadFromEnv;
+}
+const G2_NOTIFICATION_GUARD_MS = 4;
+
 const nativeParameterSteps = new ParameterPlayback({
   now: () => performance.now(),
   available: () => false,
   invalidate(page) {
     nativeParameterVisits = page == null ? [] : nativeParameterVisits.filter((visit) => visit.page !== page);
+    armNativeParameterTimer();
   },
   report: () => {},
   sendLive: (lane, value, timing) => abletonPlayback.write(lane, value, timing),
-  sendG2({ value, restore, useDefault }, lane) {
+  sendG2({ value, restore, useDefault }, lane, timing) {
     if (restore) nordG2Playback.release(lane);
-    else if (nordG2Permission) nordG2Playback.enqueue(lane, value, { useDefault, defer: true });
+    else if (nordG2Permission) return nordG2Playback.enqueue(lane, value, { useDefault, defer: true, timing });
     else return false;
     return true;
   }
 });
 nativeParameterSteps.owner = true;
 
+function g2BoundaryImminent(guardMs) {
+  const cutoff = performance.now() + guardMs;
+  return nativeParameterVisits.some((visit) => visit.dispatchAt <= cutoff &&
+    nativeParameterSteps.tracks[visit.page]?.device.adapter === "g2");
+}
+
+function armNativeParameterTimer() {
+  const deadline = nativeParameterVisits.reduce((earliest, visit) => Math.min(earliest, visit.dispatchAt), Infinity);
+  if (deadline === nativeParameterDeadline && nativeParameterTimer != null) return;
+  clearTimeout(nativeParameterTimer);
+  nativeParameterDeadline = deadline;
+  nativeParameterTimer = Number.isFinite(deadline) ? setTimeout(() => {
+    nativeParameterTimer = null;
+    runNativeParameterSteps();
+  }, Math.max(0, Math.ceil(deadline - performance.now()))) : null;
+  nativeParameterTimer?.unref();
+}
+
 function runNativeParameterSteps() {
-  if (!transport.running || (!nordG2Permission && !abletonPlayback.version) || !nativeParameterClock) return;
-  const { tick, at, duration } = nativeParameterClock;
-  const position = tick + Math.max(0, performance.now() - at) / duration * extToIntTick(TICKS_PER_STEP_EXT);
-  const due = nativeParameterVisits.filter((visit) => visit.tick <= position);
-  nativeParameterVisits = nativeParameterVisits.filter((visit) => visit.tick > position);
-  for (const visit of due) nativeParameterSteps.visit(visit);
-  if (!due.length) {
+  if (!transport.running || (!nordG2Permission && !abletonPlayback.version)) return;
+  const now = performance.now();
+  const due = nativeParameterVisits.filter((visit) => visit.dispatchAt <= now).sort((a, b) => a.dispatchAt - b.dispatchAt);
+  nativeParameterVisits = nativeParameterVisits.filter((visit) => visit.dispatchAt > now);
+  armNativeParameterTimer();
+  for (const visit of due) {
+    const targetAtMs = performance.timeOrigin + visit.at;
+    traceLock("native-due", { occurrenceId: visit.occurrenceId, targetAtMs, depth: nativeParameterVisits.length });
+    nativeParameterSteps.visit({ ...visit, targetAtMs, noteDeadline: visit.nativeVisitId != null });
+  }
+  if (!due.length && nativeParameterClock) {
+    const { tick, at, duration } = nativeParameterClock;
+    const position = tick + Math.max(0, now - at) / duration * extToIntTick(TICKS_PER_STEP_EXT);
     nativeParameterSteps.sample(transport.mode === "EXTERNAL_MIDI" ?
       Math.min(position, extToIntTick(transport.tick + 1)) : position);
   }
@@ -215,8 +276,9 @@ function enrichNordG2Config(config) {
 function publishNordG2Slot(ws, slot, patch) {
   if (nordG2Permission !== ws || ws.readyState !== ws.OPEN ||
       JSON.stringify(nordG2Slots.get(slot)) === JSON.stringify(patch)) return;
-  nordG2Slots.set(slot, patch);
-  for (const track of state.parameterTracks()) {
+  if (patch) nordG2Slots.set(slot, patch);
+  else nordG2Slots.delete(slot);
+  for (const track of patch ? state.parameterTracks() : []) {
     if (track?.parameterDevice.adapter !== "g2" || track.parameterDevice.slot !== slot) continue;
     for (const lane of track.parameterLanes) {
       if (!lane?.native) continue;
@@ -237,53 +299,68 @@ export function disconnectNordG2(error) {
   const ws = nordG2Permission;
   if (!ws) return Promise.resolve();
   nordG2Permission = null;
+  nordG2Rearm = false;
+  nordG2Refresh.clear();
   nordG2Slots.clear();
   nordG2Playback.stop();
   broadcastParameterConfig();
   nordG2Disconnection = (async () => {
     await nordG2Operation?.catch(() => {});
     while (nordG2Playback.operation) await nordG2Playback.operation;
+    nordG2Playback.prepared.clear();
+    if (nordG2Connection.connected) {
+      await nordG2Connection.run((device) => device.setNotifications(false)).catch(() => {});
+    }
     await nordG2Connection.close();
     if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ type: "g2_disconnected", error }));
   })().finally(() => { nordG2Disconnection = null; });
   return nordG2Disconnection;
 }
 
-function pollNordG2Slots() {
+function watchNordG2Slots() {
   const ws = nordG2Permission;
-  if (!ws || nordG2Operation || nordG2Poll || nordG2Playback.operation) return;
-  const now = performance.now();
-  if (now < nextNordG2Poll) return;
-  if (transport.running && latestClockStepAt != null) {
-    const elapsed = now - latestClockStepAt;
-    const timeToStep = latestClockStepMs - elapsed;
-    if (elapsed < latestClockStepMs * 2) {
-      // Leave the command stream free around the expected edge, including
-      // clock messages that arrive shortly after their predicted time.
-      if (elapsed < Math.min(15, latestClockStepMs * 0.15) ||
-          timeToStep < Math.min(65, latestClockStepMs * 0.7)) return;
+  if (!ws || nordG2Operation || nordG2Watch || nordG2Playback.operation || !nordG2Connection.connected) return;
+  if (g2BoundaryImminent(G2_NOTIFICATION_GUARD_MS)) return;
+  const rearm = nordG2Rearm;
+  const slot = transport.running ? undefined : nordG2Refresh.values().next().value;
+  nordG2Watch = nordG2Playback.runExclusive(async (device) => {
+    if (rearm) {
+      nordG2Rearm = false;
+      await device.setNotifications(true);
+    } else if (slot == null) {
+      await device.pollNotification();
+    } else {
+      nordG2Refresh.delete(slot);
+      publishNordG2Slot(ws, slot, await nordG2Playback.readDefaults(device, slot));
     }
+  }, { background: true }).catch((error) => {
+    if (rearm || slot == null || !nordG2Connection.connected) void disconnectNordG2(error.message);
+  }).finally(() => { nordG2Watch = null; });
+}
+
+function handleNordG2Notification(event) {
+  const ws = nordG2Permission;
+  if (!ws) return;
+  const { slot, value, rearm } = event;
+  if (rearm) nordG2Rearm = true;
+  if (value != null) {
+    if (nordG2Playback.parameterChanged(event)) publishNordG2Slot(ws, slot, nordG2Playback.defaults(slot));
+    return;
   }
-  const active = state.pages[state.currentPage]?.parameterDevice;
-  const visibleSlot = active?.adapter === "g2" ? active.slot : null;
-  let slot = visibleSlot;
-  if (now >= nextBackgroundG2Poll) {
-    nextBackgroundG2Poll = now + G2_BACKGROUND_POLL_MS;
-    const backgroundSlots = [...new Set(state.parameterTracks()
-      .filter((track) => track?.parameterDevice.adapter === "g2" && track.parameterDevice.slot !== visibleSlot)
-      .map((track) => track.parameterDevice.slot))];
-    if (backgroundSlots.length) slot = backgroundSlots[nextNordG2Slot++ % backgroundSlots.length];
+  for (const affected of slot == null ? [...nordG2Slots.keys()] : [slot]) {
+    nordG2Playback.prepared.delete(affected);
+    if (!nordG2Slots.has(affected)) continue;
+    nordG2Refresh.add(affected);
+    publishNordG2Slot(ws, affected, null);
   }
-  if (slot == null) return;
-  const activeSlot = transport.running && state.parameterTracks().some((track) => track?.parameterDevice.adapter === "g2" &&
-    track.parameterDevice.slot === slot && !track.sequencerStopped && track.parameterLanes.some(Boolean));
-  nextNordG2Poll = now + (activeSlot ? Math.min(G2_VISIBLE_POLL_MS, latestClockStepMs * 0.75) : G2_VISIBLE_POLL_MS);
-  nordG2Poll = nordG2Playback.runExclusive((device) => nordG2Playback.readDefaults(device, slot))
-    .then((patch) => publishNordG2Slot(ws, slot, patch))
-    .catch(() => {
-      // Retry an unavailable patch on the next poll within the same connection.
-    })
-    .finally(() => { nordG2Poll = null; });
+}
+
+function queueNordG2Discovery() {
+  if (!nordG2Permission) return;
+  for (const track of state.parameterTracks()) {
+    const device = track?.parameterDevice;
+    if (device?.adapter === "g2" && !nordG2Slots.has(device.slot)) nordG2Refresh.add(device.slot);
+  }
 }
 
 async function sendNordG2Patch(ws, { type, slot, requestId, target, value }) {
@@ -296,7 +373,7 @@ async function sendNordG2Patch(ws, { type, slot, requestId, target, value }) {
   if (process.platform !== "darwin" && !process.env.STUDIO_GRID_G2_USB_HELPER) {
     return reply({ error: "The Nord G2 USB helper is currently available on macOS." });
   }
-  if (nordG2Poll) await nordG2Poll;
+  if (nordG2Watch) await nordG2Watch;
   if (nordG2Disconnection) await nordG2Disconnection;
   if (ws.readyState !== ws.OPEN) return;
   if (nordG2Operation) return reply({ error: "A Nord G2 USB request is already in progress." });
@@ -311,7 +388,16 @@ async function sendNordG2Patch(ws, { type, slot, requestId, target, value }) {
       !["area", "module", "parameter", "variation", "type"].every((key) => Number.isInteger(target.address[key])))) {
     return reply({ error: "Select a Nord G2 module parameter first." });
   }
+  if (transport.running && nordG2Connection.connected && nativeParameterSteps.tracks.some((track) =>
+    track?.device.adapter === "g2" && !track.stopped && track.lanes.some((lane) => lane?.live))) {
+    if (testing) return reply({ error: "Stop playback before testing a Nord G2 parameter." });
+    const patch = nordG2Slots.get(slot);
+    if (patch) return reply({ patch });
+    nordG2Refresh.add(slot);
+    return reply({ error: "This Nord G2 slot will be read when playback stops." });
+  }
   nordG2Operation = (async () => {
+    const startWatching = connecting && !nordG2Connection.connected;
     if (connecting) await nordG2Connection.open();
     if (nordG2Permission !== ws) throw new Error("Nord G2 USB access ended.");
     return nordG2Playback.runExclusive(async (device) => {
@@ -321,12 +407,24 @@ async function sendNordG2Patch(ws, { type, slot, requestId, target, value }) {
         if (active) throw new Error("This parameter is currently controlled by a lane. Clear its assignment or test another parameter.");
         return { test: await new NordG2ParameterAdapter(device).testAndRestore(target, value) };
       }
-      return { patch: await nordG2Playback.readDefaults(device, slot) };
+      if (startWatching) {
+        device.notifications = handleNordG2Notification;
+        try {
+          await device.setNotifications(true);
+        } catch (error) {
+          await nordG2Connection.close();
+          throw error;
+        }
+      }
+      const patch = await nordG2Playback.readDefaults(device, slot);
+      nordG2Refresh.delete(slot);
+      return { patch };
     });
   })();
   try {
     const data = await nordG2Operation;
     if (data.patch) publishNordG2Slot(ws, slot, data.patch);
+    if (connecting) queueNordG2Discovery();
     reply(data);
   } catch (error) {
     if (connecting && nordG2Permission === ws && !nordG2Connection.connected) nordG2Permission = null;
@@ -386,6 +484,7 @@ const PATTERN_CONTROL_GRID_X = 15;
 const PATTERN_CONTROL_GRID_Y = 7;
 let clockSource = "internal";
 let externalClockOwner = null;
+let externalBpm = null;
 let clockInputId = "";
 let transport = {
   running: false,
@@ -394,6 +493,9 @@ let transport = {
   tick: 0
 };
 let onTransportChange;
+let playbackGeneration = 0;
+let clockDriver = null;
+let preparedStep = null;
 const eventListeners = new Set(); // track ws subscribed to musical events
 let parameterOutputOwner = null;
 let lastParameterConfig = "";
@@ -687,10 +789,12 @@ wss.on("connection", (ws, request) => {
   }
   ws.send(JSON.stringify({ type: "hello", message: "sgrid web" }));
   broadcastState(ws);
+  broadcastClockStatus(ws);
   broadcastFill(ws);
   broadcastParameterConfig(ws);
   broadcastLedUIFrame(ws);
   ws.on("close", () => {
+    if (lockTraceClients.delete(ws) && !lockTraceClients.size) lockTrace.flush();
     if (fillHolds.delete(ws)) broadcastFill();
     liveBrowsers.delete(ws);
     if (nordG2Permission === ws) void disconnectNordG2();
@@ -706,6 +810,8 @@ wss.on("connection", (ws, request) => {
     if (clearHardwareChainPreview(ws)) renderAndPush();
     if (externalClockOwner === ws) {
       setClockSource("internal");
+    } else if (clockDriver === ws) {
+      stopTick();
     }
   });
 
@@ -806,6 +912,7 @@ function broadcastState(ws = null) {
   const msg = JSON.stringify({
     type: "state",
     tempo: state.tempo,
+    externalBpm,
     swing: state.swing,
     baseDivision: state.baseDivision,
     gateLength: state.gateLength,
@@ -829,6 +936,7 @@ function broadcastState(ws = null) {
     clockInput: clockInputId,
     clockOut: clockOutEnabled,
     clockOutDevice,
+    g2LockLeadMs: nativeLockLead.g2,
     ledLevels: state.ledLevels,
     activePatterns,
     pendingPatterns,
@@ -1187,6 +1295,15 @@ function handleClientMessage(ws, data) {
       transport.bpm = state.tempo;
       broadcastTempo();
       break;
+    case "external_tempo":
+      if (clockSource === "external" && ws === externalClockOwner && Number.isFinite(data.bpm)) {
+        const bpm = Math.max(20, Math.min(300, Math.round(data.bpm * 10) / 10));
+        if (bpm !== externalBpm) {
+          externalBpm = bpm;
+          broadcast({ type: "external_tempo", bpm });
+        }
+      }
+      break;
     case "set_scale":
       {
         const prevLayout = state.isomorphicLayout ? { ...state.isomorphicLayout } : null;
@@ -1257,6 +1374,12 @@ function handleClientMessage(ws, data) {
       else ws.send(JSON.stringify({
         type: "g2_patch", requestId: data.requestId, error: "Open Studio Grid on localhost to access the Nord G2 USB port."
       }));
+      break;
+    case "set_g2_lock_lead":
+      if (localNordClients.has(ws) && isG2LockLeadMs(data.ms) && data.ms !== nativeLockLead.g2) {
+        nativeLockLead.g2 = data.ms;
+        broadcast({ type: "g2_lock_lead", ms: data.ms });
+      }
       break;
     case "live_list_tracks":
     case "live_read_devices":
@@ -1345,21 +1468,23 @@ function handleClientMessage(ws, data) {
       const launcherRoute = isLauncherParameterPage(data.page) ? data.launcherRoute : undefined;
       const route = launcherRoute ?? state.parameterRoute(data.page);
       const confirmBaseline = track.parameterDevice.adapter === "midi" && data.confirmBaseline;
-      if (confirmBaseline && (!route?.outId || route.outId !== data.expectedRoute?.outId ||
+      const confirmRoute = track.parameterDevice.adapter === "midi" && data.assignment && (confirmBaseline || data.expectedRoute?.outId);
+      if (confirmRoute && (!route?.outId || route.outId !== data.expectedRoute?.outId ||
           route.channel !== data.expectedRoute?.channel)) {
         ws.send(JSON.stringify({ type: "parameter_error", error: "The track’s MIDI output changed. Check the track and save again." }));
         break;
       }
       const previous = track.parameterLanes[data.lane];
-      const error = state.setParameterAssignment(data.page, data.lane, data.assignment, launcherRoute);
+      const draft = confirmRoute ? { ...data.assignment, stale: false } : data.assignment;
+      const error = state.setParameterAssignment(data.page, data.lane, draft, launcherRoute);
       if (error) {
         ws.send(JSON.stringify({ type: "parameter_error", error }));
         break;
       }
       if (previous?.native && track.parameterDevice.adapter === "g2") nordG2Playback.release({ ...previous, slot: track.parameterDevice.slot });
       const assignment = track.parameterLanes[data.lane];
-      const verified = confirmBaseline && assignment?.baseline ? assignment.id : null;
-      const preview = verified && !transport.running ? ++nextParameterPreview : null;
+      const verified = confirmRoute ? assignment?.id : null;
+      const preview = verified && confirmBaseline && assignment.baseline && !transport.running ? ++nextParameterPreview : null;
       if (preview) parameterPreviews.set(preview, { client: ws, cc: assignment.cc, value: assignment.baseline.value, channel: route.channel });
       broadcastParameterConfig(null, { verified, preview });
       if (track.parameterDevice.adapter === "live") void abletonPlayback.poll(state.parameterConfig());
@@ -1545,6 +1670,15 @@ function handleClientMessage(ws, data) {
         console.log("[midi-log]", data.data);
       }
       break;
+    case "lock_trace_enable":
+      if (localNordClients.has(ws)) lockTraceClients.add(ws);
+      break;
+    case "lock_trace_batch":
+      if (lockTraceClients.has(ws) && Array.isArray(data.records) && data.records.length <= LOCK_TRACE_BATCH &&
+          Number.isSafeInteger(data.dropped) && data.dropped >= 0 && (data.records.length || data.dropped)) {
+        writeLockTrace(data.records, data.dropped, "renderer");
+      }
+      break;
     case "set_clock_source":
       if (data.source === "internal" || data.source === "external") setClockSource(data.source, ws, data.preserveTransport === true);
       break;
@@ -1561,23 +1695,53 @@ function handleClientMessage(ws, data) {
       broadcastClockInputs();
       break;
     case "transport":
-      {
-        if (data.source && data.source !== clockSource) break;
+      if (!data.source || data.source === clockSource) {
         const action = data.action || data.subtype;
         if (action === "start") {
           if (data.source === "external" || !transport.running || lastReceivedTick == null) {
-            startTick({ tick: data.tick });
+            startTick({ tick: data.tick, initiator: ws });
+            clockDriver = ws;
           }
         } else if (action === "stop") {
-          stopTick();
+          stopTick(ws);
         } else if (action === "continue") {
-          continueTick({ tick: data.tick });
+          continueTick({ tick: data.tick, initiator: ws });
+          clockDriver = ws;
+        }
+      }
+      if (Number.isSafeInteger(data.requestId)) {
+        ws.send(JSON.stringify({ type: "transport_ack", requestId: data.requestId, generation: playbackGeneration, running: transport.running }));
+      }
+      break;
+    case "prepare_step":
+      if (transport.running && data.source === clockSource && (!clockDriver || clockDriver === ws)) {
+        const nextStep = lastReceivedTick == null
+          ? Math.ceil(transport.tick / TICKS_PER_STEP_EXT) * TICKS_PER_STEP_EXT
+          : (Math.floor(lastReceivedTick / TICKS_PER_STEP_EXT) + 1) * TICKS_PER_STEP_EXT;
+        const leadMs = data.atMs - performance.timeOrigin - performance.now();
+        if (!preparedStep && data.tick === nextStep && Number.isFinite(data.atMs) && leadMs > 0 &&
+            leadMs <= g2StepLookaheadMs(nativeLockLead.g2) + 2 &&
+            Number.isFinite(data.intervalMs) && data.intervalMs > 0) {
+          preparedStep = prepareMusicalStep(nextStep, data);
+        }
+      }
+      break;
+    case "native_parameter_deadline":
+      if (ws === parameterOutputOwner && Number.isSafeInteger(data.id) && Number.isFinite(data.atMs)) {
+        const visit = nativeParameterVisits.find((pending) => pending.nativeVisitId === data.id);
+        const at = data.atMs - performance.timeOrigin;
+        if (visit && at > visit.at) {
+          visit.dispatchAt += at - visit.at;
+          visit.at = at;
+          traceLock("deadline-updated", { occurrenceId: visit.occurrenceId, targetAtMs: data.atMs,
+            dispatchAtMs: performance.timeOrigin + visit.dispatchAt });
+          armNativeParameterTimer();
         }
       }
       break;
     case "clockTicks":
       {
-        if ((data.source && data.source !== clockSource) || !transport.running) break;
+        if ((data.source && data.source !== clockSource) || !transport.running || (clockDriver && clockDriver !== ws)) break;
         const ticks = Array.isArray(data.ticks)
           ? data.ticks
           : [{ tick: data.tick, intervalMs: data.intervalMs, atMs: data.atMs }];
@@ -1593,10 +1757,9 @@ function handleClientMessage(ws, data) {
             lastExternalTickIntervalMs = evt.intervalMs;
           }
           if (transport.tick % TICKS_PER_STEP_EXT === 0) {
-            const externalStepMs = transport.mode === "EXTERNAL_MIDI" && Number.isFinite(lastExternalTickIntervalMs)
-              ? lastExternalTickIntervalMs * TICKS_PER_STEP_EXT
-              : null;
-            processTick({ tick: transport.tick, externalStepMs, atMs: evt.atMs });
+            const step = preparedStep?.tick === nextTick ? preparedStep : prepareMusicalStep(nextTick, evt);
+            preparedStep = null;
+            presentMusicalStep(step);
             broadcastClockStatus();
           }
         });
@@ -1741,7 +1904,7 @@ function handleClientMessage(ws, data) {
           snap.setName = deriveSetNameFromFilename(data.filename);
         }
         if (state.loadSnapshot(snap)) {
-          if (data.history !== true) nordG2Slots.clear();
+          queueNordG2Discovery();
           broadcastParameterConfig(null, { reset: true, keepValidation: data.history === true });
           transport.bpm = state.tempo;
           if (typeof snap.autoFill === "boolean") {
@@ -1757,7 +1920,6 @@ function handleClientMessage(ws, data) {
           renderAndPush();
         }
       } else if (state.loadSnapshot({})) {
-        nordG2Slots.clear();
         broadcastParameterConfig(null, { reset: true });
         broadcastState();
         renderAndPush();
@@ -1765,7 +1927,6 @@ function handleClientMessage(ws, data) {
       break;
     case "new_set":
       resetParameterPlayback();
-      nordG2Slots.clear();
       state.resetSet({
         defaultColor: data.defaultColor,
         keepDeviceNames: !!data.keepDeviceNames,
@@ -1832,17 +1993,21 @@ function renderAndPush(force = false) {
   enqueueLedFrame(frame, force || forceRefresh);
 }
 
-function buildMusicalEvents({ tick, midiEvents }) {
+function buildMusicalEvents({ tick, midiEvents, noteDelays }) {
   if (!Array.isArray(midiEvents) || !midiEvents.length) return [];
   const out = [];
   midiEvents.forEach((evt) => {
     if (!evt) return;
+    const occurrenceId = eventOccurrenceId(evt.page, evt.triggerTick ?? tick);
     if (evt.type === "midi_note") {
       const baseTick = Number.isFinite(evt.tick) ? evt.tick : tick;
-      const delayMs = Math.max(0, Number(evt.delayMs) || 0);
+      const delayMs = Math.max(0, Number(evt.delayMs) || 0) + (noteDelays.get(occurrenceId) ?? 0);
       const durMs = Math.max(0, Number(evt.durMs) || 0);
       out.push({
         type: "note_on",
+        occurrenceId,
+        noteId: out.length,
+        triggerTick: evt.triggerTick,
         tick: baseTick,
         offsetMs: delayMs,
         page: evt.page,
@@ -1854,6 +2019,8 @@ function buildMusicalEvents({ tick, midiEvents }) {
       });
       out.push({
         type: "note_off",
+        occurrenceId,
+        noteId: out.length - 1,
         tick: baseTick,
         offsetMs: delayMs + durMs,
         page: evt.page,
@@ -1865,6 +2032,7 @@ function buildMusicalEvents({ tick, midiEvents }) {
       const baseTick = Number.isFinite(evt.tick) ? evt.tick : tick;
       out.push({
         type: "cc",
+        occurrenceId,
         tick: baseTick,
         offsetMs: Math.max(0, Number(evt.delayMs) || 0),
         page: evt.page,
@@ -1877,37 +2045,113 @@ function buildMusicalEvents({ tick, midiEvents }) {
   return out;
 }
 
-function broadcastEvents(events, exclude = null) {
-  if (!events || !events.length) return;
+function eventOccurrenceId(page, baseTick) {
+  return `${playbackGeneration}/${page}/${baseTick}`;
+}
+
+function broadcastEvents(events, clock, changedTracks, exclude = null) {
+  if (!events.length && !changedTracks.length) return;
+  const message = JSON.stringify({ type: "events", events, clock, changedTracks, generation: playbackGeneration });
   eventListeners.forEach((client) => {
     if (client !== exclude && client.readyState === client.OPEN) {
-      client.send(JSON.stringify({ type: "events", events }));
+      client.send(message);
     }
   });
 }
 
-function processTick({ tick, externalStepMs = null, atMs }) {
-  latestClockStepAt = performance.now();
-  latestClockStepMs = externalStepMs ?? 15000 / state.tempo;
-  const { midiEvents, parameterVisits, parameterContextChanged, patternSwitches, barChanges, barPlayheadChanges } =
-    state.tick(followEnabled, externalStepMs, tick);
+function prepareMusicalStep(tick, { atMs, intervalMs }) {
+  const now = performance.timeOrigin + performance.now();
+  const pulseMs = Number.isFinite(intervalMs) && intervalMs > 0 ? intervalMs : lastExternalTickIntervalMs;
+  const externalStepMs = transport.mode === "EXTERNAL_MIDI"
+    ? (pulseMs || 60000 / (state.tempo * PPQN_EXT)) * TICKS_PER_STEP_EXT
+    : null;
+  const duration = externalStepMs ?? 15000 / state.tempo;
+  state.deferStepPresentation = true;
+  let step;
+  try {
+    step = state.tick(followEnabled, externalStepMs, tick);
+  } finally {
+    state.deferStepPresentation = false;
+  }
+  const { midiEvents, parameterVisits, parameterContextChanged, changedTracks, patternSwitches, barChanges, barPlayheadChanges } =
+    step;
   if (parameterContextChanged) broadcastParameterConfig();
-  const tickInt = extToIntTick(tick);
+  const clock = {
+    tick: extToIntTick(tick),
+    atMs: Number.isFinite(atMs) && Math.abs(atMs - now) < 250 ? atMs : now,
+    tickMs: (pulseMs || duration / TICKS_PER_STEP_EXT) / INT_MULT
+  };
+  for (const visit of parameterVisits) {
+    visit.occurrenceId = eventOccurrenceId(visit.page, visit.baseTick);
+    if (visit.pairedPage != null) visit.pairedOccurrenceId = eventOccurrenceId(visit.pairedPage, visit.baseTick);
+  }
+  const nativeNoteVisits = [];
+  const noteDelays = new Map();
+  const preparedAt = performance.now();
   if (nordG2Permission || abletonPlayback.version) {
-    const clientTime = atMs - performance.timeOrigin;
-    const at = Number.isFinite(clientTime) && Math.abs(clientTime - latestClockStepAt) < 100 ?
-      clientTime : latestClockStepAt;
-    nativeParameterClock = { tick: tickInt, at, duration: latestClockStepMs };
     for (const visit of parameterVisits) {
-      if (nativeParameterSteps.tracks[visit.page]) nativeParameterVisits.push(visit);
+      const track = nativeParameterSteps.tracks[visit.page];
+      if (!track) continue;
+      const at = clock.atMs - performance.timeOrigin + (visit.tick - clock.tick) * clock.tickMs + (visit.offsetMs || 0);
+      const withNote = state.midi[visit.page]?.outId &&
+        midiEvents.some((event) => event.type === "midi_note" && event.page === visit.page && event.triggerTick === visit.baseTick);
+      const nativeVisitId = withNote ? ++nextNativeVisitId : undefined;
+      const lead = withNote ? nativeLockLead[track.device.adapter] : 0;
+      const dispatchAt = at - lead;
+      // The first external MIDI pulse can arrive with no lookahead. Give only
+      // its explicitly locked G2 notes the part of the lead we could not prepare.
+      const needsStartupLead = nordG2Permission && nativeParameterClock === null && lead > 0 &&
+        track.device.adapter === "g2" && dispatchAt < preparedAt && track.lanes.some((lane, index) => {
+          const value = track.steps[visit.pattern]?.[index]?.[visit.step]?.lock;
+          return lane && value != null && value !== lane.baseline?.value && nativeParameterSteps.status(visit.page, index).valid;
+        });
+      const startupDelay = needsStartupLead ? preparedAt - dispatchAt : 0;
+      if (startupDelay) noteDelays.set(visit.occurrenceId, startupDelay);
+      nativeParameterVisits.push({ ...visit, at: at + startupDelay, dispatchAt, nativeVisitId });
+      traceLock("native-queued", { occurrenceId: visit.occurrenceId, adapter: track.device.adapter,
+        targetAtMs: at + startupDelay + performance.timeOrigin, dispatchAtMs: dispatchAt + performance.timeOrigin,
+        depth: nativeParameterVisits.length });
+      if (nativeVisitId != null) nativeNoteVisits.push({ ...visit, nativeVisitId, offsetMs: (visit.offsetMs || 0) + startupDelay });
     }
-    // Submit OSC and USB writes without waiting for replies before sending notes.
+    armNativeParameterTimer();
+  }
+  const events = buildMusicalEvents({ tick: clock.tick, midiEvents, noteDelays });
+  const midiParameterVisits = parameterVisits.filter((visit) => !["g2", "live"].includes(state.parameterTrack(visit.page).parameterDevice.adapter))
+    .concat(nativeNoteVisits);
+  if (lockTraceClients.size) {
+    for (const event of [...parameterVisits, ...events]) {
+      traceLock("resolved", { occurrenceId: event.occurrenceId, pairedOccurrenceId: event.pairedOccurrenceId,
+        kind: event.type, page: event.page, note: event.note,
+        targetAtMs: clock.atMs + (event.tick - clock.tick) * clock.tickMs + (event.offsetMs || 0) });
+    }
+  }
+  if (midiParameterVisits.length && parameterOutputOwner && parameterOutputOwner.readyState === parameterOutputOwner.OPEN) {
+    parameterOutputOwner.send(JSON.stringify({ type: "events", events: [...midiParameterVisits, ...events], clock,
+      changedTracks, generation: playbackGeneration }));
+    broadcastEvents(events, clock, changedTracks, parameterOutputOwner);
+  } else {
+    broadcastEvents(events, clock, changedTracks);
+  }
+  return { tick, clock, duration, midiEvents, patternSwitches, barChanges, barPlayheadChanges };
+}
+
+function presentMusicalStep({ clock, duration, midiEvents, patternSwitches, barChanges, barPlayheadChanges }) {
+  const now = performance.now();
+  for (const event of midiEvents) {
+    if (event.type === "midi_note") state.presentMidiNote(event);
+  }
+  if (nordG2Permission || abletonPlayback.version) {
+    const clientTime = clock.atMs - performance.timeOrigin;
+    const at = Number.isFinite(clientTime) && Math.abs(clientTime - now) < 100 ? clientTime : now;
+    nativeParameterClock = { tick: clock.tick, at, duration };
     runNativeParameterSteps();
   }
   if (!slideAnimTimer) manageLedAnimation();
   const ignorePatternControl = !monomeControlsEnabled() && !state.patternControlMode;
   const frame = state.renderMonomeFrame(Date.now(), { uiMode: fullScaleMode, ignorePatternControl, includeMicroHint: false });
   enqueueLedFrame(frame);
+  // The next lookahead can begin before the periodic LED timer sees this pulse.
+  frameTick();
   if (patternSwitches?.length) {
     patternSwitches.forEach((sw) => broadcastPatternStatus(sw.page));
   }
@@ -1916,14 +2160,6 @@ function processTick({ tick, externalStepMs = null, atMs }) {
   }
   if (barPlayheadChanges?.length) {
     barPlayheadChanges.forEach((bc) => broadcastBarPlayhead(bc.page, bc.pattern, bc.bar));
-  }
-  const events = buildMusicalEvents({ tick: tickInt, midiEvents });
-  const midiParameterVisits = parameterVisits.filter((visit) => !["g2", "live"].includes(state.parameterTrack(visit.page).parameterDevice.adapter));
-  if (midiParameterVisits.length && parameterOutputOwner && parameterOutputOwner.readyState === parameterOutputOwner.OPEN) {
-    parameterOutputOwner.send(JSON.stringify({ type: "events", events: [...midiParameterVisits, ...events] }));
-    broadcastEvents(events, parameterOutputOwner);
-  } else {
-    broadcastEvents(events);
   }
 }
 
@@ -1935,7 +2171,10 @@ function setTransportRunning(running) {
 
 function setClockSource(source, owner = null, preserveTransport = false) {
   if (source === "external") externalClockOwner ??= owner;
-  else externalClockOwner = null;
+  else {
+    externalClockOwner = null;
+    externalBpm = null;
+  }
   if (clockSource === source) {
     broadcastClockStatus();
     return;
@@ -1943,6 +2182,7 @@ function setClockSource(source, owner = null, preserveTransport = false) {
   clockSource = source;
   transport.mode = source === "external" ? "EXTERNAL_MIDI" : "INTERNAL";
   if (source === "external" && preserveTransport && transport.running) {
+    clockDriver = owner;
     lastExternalTickIntervalMs = null;
     broadcastClockStatus();
   } else {
@@ -1952,14 +2192,24 @@ function setClockSource(source, owner = null, preserveTransport = false) {
   broadcastClockOutDevice();
 }
 
-function startTick({ tick = 0 } = {}) {
+function advancePlaybackGeneration(initiator) {
+  playbackGeneration++;
+  const message = JSON.stringify({ type: "flush_events", generation: playbackGeneration });
+  wss.clients.forEach((client) => {
+    if (client !== initiator && client.readyState === client.OPEN) client.send(message);
+  });
+  traceLock("generation-reset", { generation: playbackGeneration });
+}
+
+function startTick({ tick = 0, initiator } = {}) {
+  preparedStep = null;
+  advancePlaybackGeneration(initiator);
   resetParameterPlayback();
-  latestClockStepAt = null;
   setTransportRunning(true);
   transport.tick = Math.max(0, Math.floor(tick || 0));
   lastExternalTickIntervalMs = null;
   lastReceivedTick = null;
-  const stepIndex = Math.max(0, Math.floor(transport.tick / TICKS_PER_STEP_EXT));
+  const stepIndex = Math.ceil(transport.tick / TICKS_PER_STEP_EXT);
   state.resetTickCounters();
   state.tickCount = stepIndex % 1024;
   for (let p = 1; p <= 8; p++) {
@@ -1973,6 +2223,9 @@ function startTick({ tick = 0 } = {}) {
 }
 
 function syncStateToTransport() {
+  preparedStep = null;
+  advancePlaybackGeneration();
+  resetParameterPlayback();
   const baseStepIndex = Math.max(0, Math.floor((transport.tick || 0) / TICKS_PER_STEP_EXT));
   const nextStepIndex = baseStepIndex + 1;
   state.resetTickCounters();
@@ -1993,7 +2246,10 @@ function syncStateToTransport() {
   broadcastClockStatus();
 }
 
-function stopTick() {
+function stopTick(initiator) {
+  preparedStep = null;
+  clockDriver = null;
+  advancePlaybackGeneration(initiator);
   resetParameterPlayback();
   setTransportRunning(false);
   transport.tick = 0;
@@ -2005,30 +2261,28 @@ function stopTick() {
   broadcastClockStatus();
 }
 
-function continueTick({ tick = null } = {}) {
-  if (!transport.running && Number.isFinite(tick)) {
-    startTick({ tick });
+function continueTick({ tick = null, initiator } = {}) {
+  if (Number.isFinite(tick)) {
+    startTick({ tick, initiator });
     return;
   }
   setTransportRunning(true);
-  if (Number.isFinite(tick)) {
-    resetParameterPlayback();
-    transport.tick = Math.max(0, Math.floor(tick));
-    state.syncPlayheads(Math.floor(transport.tick / TICKS_PER_STEP_EXT));
-  }
   broadcastClockStatus();
 }
 
-function broadcastClockStatus() {
+function broadcastClockStatus(ws = null) {
   const status = {
     running: transport.running,
     mode: transport.mode,
     clockSource,
     clockInput: clockInputId,
     tick: transport.tick,
-    bpm: transport.bpm
+    bpm: transport.bpm,
+    generation: playbackGeneration
   };
-  broadcast({ type: "clock_status", data: status });
+  const message = { type: "clock_status", data: status };
+  if (ws) ws.send(JSON.stringify(message));
+  else broadcast(message);
 }
 
 function broadcastClockOut() {
@@ -2345,7 +2599,10 @@ function frameTick() {
   }
 }
 
-setInterval(frameTick, FRAME_INTERVAL_MS);
+setInterval(() => {
+  // Edits and animations can enqueue frames during lookahead. Publish them at the pulse with the playhead.
+  if (!preparedStep || performance.timeOrigin + performance.now() > preparedStep.clock.atMs + STEP_LOOKAHEAD_MS) frameTick();
+}, FRAME_INTERVAL_MS);
 setInterval(pushNiSurface, 33).unref();
 
 function pauseLEDOutput(flag = true) {
@@ -2383,7 +2640,7 @@ export function startServer(port = PORT, options = {}) {
   return new Promise((resolve) => {
     server.listen(port, () => {
       console.log(`sgrid web listening on http://localhost:${port}`);
-      const poll = setInterval(pollNordG2Slots, G2_CLOCK_POLL_CHECK_MS);
+      const poll = setInterval(watchNordG2Slots, 15);
       poll.unref();
       const sample = setInterval(runNativeParameterSteps, 5);
       sample.unref();

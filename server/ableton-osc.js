@@ -82,8 +82,9 @@ export class AbletonOSC {
     return true;
   }
 
-  setParameter(address, value) {
+  setParameter(address, value, completed) {
     return this.send("/live/device/set/parameter/value", [...address, value], (error) => {
+      completed?.(error);
       if (error) this.close();
     });
   }

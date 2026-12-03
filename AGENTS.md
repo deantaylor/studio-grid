@@ -127,6 +127,9 @@ Key areas
 ## Notes
 - This file is intended to stay short and factual. Expand by adding focused subsections when you learn a new module or behavior.
 
+## Implementation principle
+
+- Use the simplest, leanest solution that meets the requirements. Reuse existing code and prefer direct control flow. Add abstractions, background work, or fallback paths only when a concrete requirement or verified failure calls for them.
 
 ## Git Workflow & Agent Isolation
 

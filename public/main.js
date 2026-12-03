@@ -1,5 +1,9 @@
 import { mountFill, mountTrigEditor, trigKeyLabel } from "./trig-ui.js";
 import { AudioEventScheduler } from "./scheduler.js";
+import {
+  DEFAULT_G2_LOCK_LEAD_MS, ExternalMidiClock, g2StepLookaheadMs, isG2LockLeadMs, MAX_G2_LOCK_LEAD_MS, STEP_LOOKAHEAD_MS
+} from "./midi-clock.js";
+import { LockTrace } from "./lock-trace.js";
 import { ParameterPlayback } from "./parameter-playback.js";
 import { mountParameterUI } from "./parameter-ui.js";
 import { mountNordG2Browser } from "./nord-g2-browser.js";
@@ -13,6 +17,7 @@ let draftParameterInput = "";
 let parameterLearnArmed = false;
 let launcherPlayhead = null;
 let midiParameterStepTime;
+let midiParameterVisit;
 let parameterConfig;
 const parameterInputs = new Map();
 const parameterPlayback = new ParameterPlayback({
@@ -21,9 +26,20 @@ const parameterPlayback = new ParameterPlayback({
   send: (id, bytes) => {
     const out = midiAccess?.outputs.get(id);
     if (out?.state !== "connected") throw new Error("MIDI output disconnected");
-    sendMIDISafe(out, bytes, midiParameterStepTime ?? performance.now(), { keepTimestamp: midiParameterStepTime != null });
+    const at = midiParameterStepTime ?? performance.now();
+    sendMIDISafe(out, bytes, at, { keepTimestamp: midiParameterStepTime != null, event: midiParameterVisit });
+    return { at };
   },
-  sendG1: (lane, value) => parameterUI?.writeG1(lane, value, midiParameterStepTime) ?? false,
+  sendG1(lane, value) {
+    const at = midiParameterStepTime;
+    if (!parameterUI?.writeG1(lane, value, at)) return false;
+    const out = parameterUI.g1Output();
+    if (at != null) rememberQueuedOutput(out, at);
+    lockTrace?.record("midi-submit", { adapter: "g1", port: out?.id, occurrenceId: midiParameterVisit?.occurrenceId,
+      pairedOccurrenceId: midiParameterVisit?.pairedOccurrenceId,
+      targetAtMs: performance.timeOrigin + (at ?? performance.now()), bytes: 12, value, laneId: lane.id });
+    return true;
+  },
   invalidate: (page) => scheduler?.removeParameterSteps(page),
   report: (message) => { log(message); showToast(message); }
 });
@@ -261,6 +277,8 @@ const clockInputSel = document.getElementById("clock-input");
 const clockToggleBtn = document.getElementById("clock-toggle-btn");
 const clockOutToggle = document.getElementById("clock-out-enable");
 const clockOutPortSel = document.getElementById("clock-out-port");
+const g2LockLeadInput = document.getElementById("g2-lock-lead");
+g2LockLeadInput.max = String(MAX_G2_LOCK_LEAD_MS);
 const baseNoteLenSel = document.getElementById("base-note-length");
 const gateLengthSel = document.getElementById("gate-length");
 const scaleRootSel = document.getElementById("scale-root");
@@ -908,24 +926,27 @@ if (swingInput) swingInput.value = swing;
 // unified setters so either UI (main or settings) keeps things in sync
 function updateTempo(val, opts = {}) {
   const broadcast = opts.broadcast !== false;
+  if (broadcast && clockSource !== "internal") return;
   const next = Math.max(20, Math.min(300, Number(val) || tempo));
   tempo = next;
-  displayTempoVal = next;
-  const display = formatTempoDisplay(displayTempoVal);
-  if (tempoInput) tempoInput.value = display;
-  if (settingsTempoInput) settingsTempoInput.value = display;
+  if (clockSource === "internal") showTempo(next);
   if (clockSource === "internal" && running) {
     const period = 60 / (tempo * PPQN_EXT);
     if (period !== internalTickPeriodSec) {
-      const now = getNowSec();
-      const position = internalTickPeriodSec > 0 ? (now - internalStartTimeSec) / internalTickPeriodSec : transportTickExt;
-      internalStartTimeSec = now - position * period;
+      const next = Math.max(internalNextTick, internalClockOutTick, lastPreparedTick + 1);
+      internalStartTimeSec += next * (internalTickPeriodSec - period);
       internalTickPeriodSec = period;
     }
   }
   if (broadcast) {
     ws?.readyState === WebSocket.OPEN && ws.send(JSON.stringify({ type: "tempo", bpm: tempo }));
   }
+}
+
+function showTempo(value) {
+  const display = formatTempoDisplay(value);
+  if (tempoInput) tempoInput.value = display;
+  if (settingsTempoInput) settingsTempoInput.value = display;
 }
 
 function lockTempoPrecision(opts = {}) {
@@ -1026,6 +1047,7 @@ let clockInputs = [];
 let clockInputId = "";
 let clockOutEnabled = false;
 let clockOutPortId = "";
+let g2LockLeadMs = DEFAULT_G2_LOCK_LEAD_MS;
 let deviceColors = Array(9).fill(defaultDeviceColor);
 deviceColors[0] = "";
 let deviceColorOverrides = Array(9).fill(false);
@@ -1044,6 +1066,11 @@ const NON_DIRTY_WS_TYPES = new Set([
   "midi_log",
   "transport",
   "clockTicks",
+  "prepare_step",
+  "native_parameter_deadline",
+  "lock_trace_enable",
+  "lock_trace_batch",
+  "external_tempo",
   "get_step_state",
   "get_steps_state",
   "begin_note_press",
@@ -1071,6 +1098,7 @@ const NON_DIRTY_WS_TYPES = new Set([
   "g2_read_patch",
   "g2_connect",
   "g2_disconnect",
+  "set_g2_lock_lead",
   "set_parameter_device",
   "g2_bind_lane",
   "g2_test_parameter",
@@ -1119,16 +1147,15 @@ const DEFAULT_LED_LEVELS = {
 };
 let ledLevels = { ...DEFAULT_LED_LEVELS };
 let midiClockIn = null;
-let lastTempoPush = 0;
-let lastTempoMs = 0;
-let lastTempoVal = 120;
-let displayTempoVal = 120;
-let lastTempoDisplayMs = 0;
+const externalClock = new ExternalMidiClock();
+let reportedExternalBpm = null;
+let lastShownExternalBpm = null;
 let audioTimeOriginMs = 0;
 let scheduler = null;
 let internalTickPeriodSec = 0;
 let internalClockTimer = null;
 let internalNextTick = 0;
+let internalClockOutTick = 0;
 let internalStartTimeSec = 0;
 let externalTick = 0;
 const monitoredClockInputs = new Set();
@@ -1136,12 +1163,8 @@ let lastMidiClockAt = null;
 let midiClockWatchdog = null;
 let externalStopped = false;
 let pendingClockSource = null;
-let externalTickTimes = new Map();
-let lastExternalTickMs = null;
-let externalIntervalEstMs = null;
-let externalPredictedTickMs = null;
-let externalWarmupTicks = 0;
 let lastSentExternalTick = -1;
+let lastPreparedTick = -1;
 let externalStartSent = false;
 let autoStartPending = false;
 let autoStartFirstMs = 0;
@@ -1155,6 +1178,11 @@ const deviceTabHoldFired = new Set();
 const DEVICE_TAB_HOLD_MS = 300;
 const activeNotes = new Map();
 const lastScheduledNoteOff = new Map();
+const queuedMidiOutputs = new Map();
+let midiFlushGeneration = 0;
+let playbackGeneration = null;
+let pendingTransportRequest = null;
+let nextTransportRequest = 0;
 let uiScale = 1; //default Scale UI
 let uiScaleInitialized = false;
 // pattern lengths not tracked client-side
@@ -1195,19 +1223,23 @@ let patternControlActive = false;
 let resetNamesOnNextState = false;
 let barFlashTimer = null;
 const MIN_MIDI_LEAD_MS = 5;
-const EXT_CLOCK_ALPHA = 0.05;
-const EXT_CLOCK_PHASE_ALPHA = 0.15;
-const EXT_CLOCK_OUTLIER_FRAC = 0.25;
-const EXT_CLOCK_WARMUP_TICKS = 24;
 const CLOCK_DEBUG = new URLSearchParams(window.location.search).has("clockDebug")
   || window.localStorage.getItem("clockDebug") === "1";
 const MIDI_LOG = new URLSearchParams(window.location.search).has("midiLog")
   || window.localStorage.getItem("midiLog") === "1";
+const lockTrace = new URLSearchParams(window.location.search).has("lockTrace") || localStorage.getItem("lockTrace") === "1"
+  ? new LockTrace((records, dropped) => {
+    if (ws?.readyState !== WebSocket.OPEN || ws.bufferedAmount > 64 * 1024) return false;
+    ws.send(JSON.stringify({ type: "lock_trace_batch", records, dropped }));
+  }) : null;
 const CLOCK_DEBUG_REPORT_MS = 5000;
 const clockDebug = CLOCK_DEBUG ? {
   lastReportMs: 0,
   lastServerLogMs: 0,
   extObs: makeStats(),
+  inputCallback: makeStats(),
+  phaseError: makeStats(),
+  targetLead: makeStats(),
   extEst: makeStats(),
   leadClock: makeStats(),
   leadNote: makeStats()
@@ -1506,11 +1538,13 @@ function connectWS() {
     return rawSend(data);
   };
   ws.onopen = () => {
+    if (lockTrace) ws.send(JSON.stringify({ type: "lock_trace_enable" }));
     if (wsStatus) wsStatus.textContent = "WS: connected";
     log("WS connected");
     resetLastSentState();
     if (hasActiveMidiClock()) {
       sendClockSource("external");
+      sendExternalTempo(externalClock.displayBpm);
       if (running) sendClockTransport("start", externalTick);
     }
     ws.send(JSON.stringify({ type: "subscribe_events" }));
@@ -1545,6 +1579,10 @@ function connectWS() {
     console.error(e);
   };
   ws.onclose = () => {
+    playbackGeneration = null;
+    pendingTransportRequest = null;
+    stopInternalClockLoop();
+    flushPlayback();
     hardwareChainPreviewEnd = null;
     parameterPlayback.reset({ clearValidation: true });
     parameterPlayback.owner = false;
@@ -1628,6 +1666,7 @@ function connectWS() {
     } else if (msg.type === "state") {
       if (typeof msg.patternControlMode === "boolean") setPatternLauncherActive(msg.patternControlMode);
       tempo = msg.tempo || tempo;
+      reportedExternalBpm = msg.externalBpm ?? null;
       swing = msg.swing || swing;
       baseDivision = msg.baseDivision || baseDivision;
       if (typeof msg.gateLength === "number") {
@@ -1705,9 +1744,10 @@ function connectWS() {
       if (msg.clockSource && !pendingClockSource) clockSource = msg.clockSource;
       if (typeof msg.clockOut === "boolean") clockOutEnabled = msg.clockOut;
       if (msg.clockOutDevice) clockOutPortId = msg.clockOutDevice;
+      if (isG2LockLeadMs(msg.g2LockLeadMs)) showG2LockLead(msg.g2LockLeadMs);
       if (msg.ledLevels) ledLevels = { ...ledLevels, ...msg.ledLevels };
       if (typeof msg.clockInput === "string") clockInputId = msg.clockInput;
-      if (clockSource === "internal" && running) {
+      if (clockSource === "internal" && running && !internalClockTimer) {
         internalTickPeriodSec = 60 / (tempo * PPQN_EXT);
         internalStartTimeSec = getNowSec() - transportTickExt * internalTickPeriodSec;
       }
@@ -1751,6 +1791,8 @@ function connectWS() {
       } else if (!undoInitialized) {
         queueUndoSnapshot({ force: true, replace: true });
       }
+    } else if (msg.type === "g2_lock_lead") {
+      if (isG2LockLeadMs(msg.ms)) showG2LockLead(msg.ms);
     } else if (msg.type === "page_change") {
       if (typeof msg.page === "number") {
         serverCurrentPage = msg.page;
@@ -1770,9 +1812,11 @@ function connectWS() {
     } else if (msg.type === "grid_status") {
       handleGridStatus(!!msg.connected, msg);
     } else if (msg.type === "tempo") {
-      tempo = msg.bpm || tempo;
-      updateTempo(tempo, { broadcast: false });
+      updateTempo(msg.bpm, { broadcast: false });
       applySeqTypeUI();
+    } else if (msg.type === "external_tempo") {
+      reportedExternalBpm = msg.bpm;
+      if (clockSource === "external" && externalClock.displayBpm == null) showTempo(reportedExternalBpm);
     } else if (msg.type === "swing") {
       swing = msg.swing || swing;
       updateSwing(swing, { broadcast: false });
@@ -1810,7 +1854,7 @@ function connectWS() {
       }
     } else if (msg.type === "midi_config") {
       if (msg.page >= 1 && msg.page <= 8 && msg.cfg) {
-        if (midiSettings[msg.page]?.outId !== msg.cfg.outId) panicAll();
+        if (midiSettings[msg.page]?.outId !== msg.cfg.outId) flushPlayback();
         midiSettings[msg.page] = msg.cfg;
         lastSentState.midiSettings[msg.page] = { ...msg.cfg };
         if (msg.page === currentPage) applyPageMidi();
@@ -1876,11 +1920,17 @@ function connectWS() {
     } else if (msg.type === "clock_out_device") {
       clockOutPortId = msg.id || "";
       applyClockOutUI();
+    } else if (msg.type === "transport_ack") {
+      if (msg.requestId !== pendingTransportRequest) return;
+      pendingTransportRequest = null;
+      playbackGeneration = msg.generation;
+      if (msg.running !== running) setRunningState(msg.running);
     } else if (msg.type === "clock_status") {
       const status = msg.data || {};
       if (pendingClockSource && status.clockSource !== pendingClockSource) return;
+      playbackGeneration = status.generation ?? playbackGeneration;
       pendingClockSource = null;
-      if (typeof status.running === "boolean" && status.running !== running) setRunningState(status.running);
+      if (pendingTransportRequest == null && typeof status.running === "boolean" && status.running !== running) setRunningState(status.running);
       const clockChanged = (status.clockSource && status.clockSource !== clockSource)
         || (typeof status.clockInput === "string" && status.clockInput !== clockInputId);
       if (status.clockSource) clockSource = status.clockSource;
@@ -2070,6 +2120,7 @@ function connectWS() {
       showUnavailableLiveTarget();
     } else if (msg.type === "parameter_output_owner") {
       parameterPlayback.owner = true;
+      if (parameterConfig) configureParameterPlayback(parameterConfig);
       parameterUI?.updateStatus();
     } else if (msg.type === "parameter_reset") {
       parameterPlayback.reset();
@@ -2088,10 +2139,25 @@ function connectWS() {
       parameterUI?.error(msg.error);
     } else if (msg.type === "events") {
       ensureScheduler();
-      scheduler?.enqueue(linkParameterStepNotes(msg.events || []));
+      if (!parameterPlayback.owner || !running || pendingTransportRequest != null ||
+          (msg.generation != null && msg.generation !== playbackGeneration)) return;
+      const now = performance.timeOrigin + performance.now();
+      const clock = msg.clock && Math.abs(msg.clock.atMs - now) > 250 ? { ...msg.clock, atMs: now } : msg.clock;
+      if (clock && msg.changedTracks?.length) {
+        const discarded = scheduler.cancelTracks(msg.changedTracks, clock.tick);
+        lockTrace?.record("tracks-cancelled", { pages: msg.changedTracks, tick: clock.tick, count: discarded });
+      }
+      scheduler.enqueue(linkParameterStepNotes(msg.events || []), clock);
+      lockTrace?.record("renderer-queued", { generation: msg.generation, tick: clock?.tick,
+        count: msg.events?.length, depth: scheduler.queue.length });
       scheduler?.tick();
+    } else if (msg.type === "flush_events") {
+      playbackGeneration = msg.generation ?? playbackGeneration;
+      flushPlayback();
+      parameterPlayback.reset();
+      lastPreparedTick = transportTickExt;
     } else if (msg.type === "live_note") {
-      if (Number.isFinite(msg.note)) {
+      if (parameterPlayback.owner && Number.isFinite(msg.note)) {
         sendLiveMidiNote(msg.page || currentPage, msg.note, 96, !!msg.on);
       }
     } else if (msg.type === "base_division") {
@@ -2129,7 +2195,7 @@ function refreshMIDIDevices() {
   const prevSelectedId = midiSel.value || (midiOut && midiOut.id) || "";
   const prevClockOutId = clockOutPortId;
   if (prevSelectedId && midiAccess?.outputs && !midiAccess.outputs.get(prevSelectedId)) {
-    panicAll();
+    flushPlayback();
   }
   midiSel.innerHTML = "";
   midiSel.append(new Option("None", ""));
@@ -2171,7 +2237,7 @@ function refreshMIDIDevices() {
     }
   }
   midiSel.onchange = () => {
-    panicAll();
+    flushPlayback();
     midiOut = midiAccess.outputs.get(midiSel.value) || null;
     log(midiOut ? `MIDI out selected: ${midiOut.name}` : "MIDI out cleared");
     midiSettings[currentPage].outId = midiOut ? midiOut.id : "";
@@ -2197,13 +2263,16 @@ function refreshMIDIDevices() {
   if (outs.length) log(`Available MIDI outs: ${outs.join(", ")}`);
   sendNiMidiOutputs();
   parameterPlayback.refreshPorts();
+  if (parameterConfig) configureParameterPlayback(parameterConfig);
   refreshParameterInputs();
   parameterUI?.updateStatus();
   parameterUI?.render();
 }
 
 function handleParameterMIDI(event) {
-  parameterUI?.receive(parameterPlayback.receive(event.currentTarget.id, event.data));
+  const observation = parameterPlayback.receive(event.currentTarget.id, event.data,
+    lockTrace && ((feedback) => lockTrace.record("midi-feedback", { adapter: "midi", ...feedback })));
+  parameterUI?.receive(observation);
   parameterUI?.render();
 }
 
@@ -2253,35 +2322,41 @@ function stop() {
 
 function sendClockTransport(action, tick) {
   if (ws?.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify({ type: "transport", source: clockSource, action, tick }));
+    pendingTransportRequest = ++nextTransportRequest;
+    ws.send(JSON.stringify({ type: "transport", source: clockSource, action, tick, requestId: pendingTransportRequest }));
   }
 }
 
 function startInternalTransport() {
   ensureScheduler();
   internalTickPeriodSec = 60 / (tempo * PPQN_EXT);
-  internalStartTimeSec = getNowSec();
+  internalStartTimeSec = getNowSec() + stepLookaheadMs() / 1000;
   internalNextTick = 0;
+  internalClockOutTick = 0;
+  lastPreparedTick = -1;
   setTransportTickExt(0);
   scheduler?.clear();
   setRunningState(true);
   sendClockTransport("start", 0);
-  if (clockOutEnabled) sendMidiClockTransport("start");
+  if (clockOutEnabled) sendMidiClockTransport("start", audioTimeToPerfMs(internalStartTimeSec));
   startInternalClockLoop();
+  pumpClockLookahead();
 }
 
 function stopInternalTransport() {
   stopInternalClockLoop();
   setRunningState(false);
   setTransportTickExt(0);
-  scheduler?.clear();
   sendClockTransport("stop");
   if (clockOutEnabled) sendMidiClockTransport("stop");
-  panicAll();
 }
 
 function setRunningState(isRunning) {
-  if (!isRunning && running) parameterPlayback.reset();
+  if (!isRunning && running) {
+    stopInternalClockLoop();
+    flushPlayback();
+    parameterPlayback.reset();
+  }
   running = !!isRunning;
   parameterUI?.render();
   parameterUI?.updateStatus();
@@ -2344,27 +2419,17 @@ function flashPlayingBar() {
   }, 120);
 }
 
-function resolveTickTime(tickInt) {
+function resolveTickTime(tickInt, clock) {
+  if (Number.isFinite(clock?.atMs) && Number.isFinite(clock.tickMs)) {
+    return (clock.atMs - performance.timeOrigin - audioTimeOriginMs + (tickInt - clock.tick) * clock.tickMs) / 1000;
+  }
   if (clockSource === "internal" && internalTickPeriodSec > 0) {
     return internalStartTimeSec + (tickInt / INT_MULT) * internalTickPeriodSec;
   }
-  const tickExt = intToExtTick(tickInt);
-  const baseTickExt = Math.floor(tickExt);
-  const baseTime = externalTickTimes.get(baseTickExt);
-  const extIntervalMs = Number.isFinite(externalIntervalEstMs) ? externalIntervalEstMs : null;
-  const extTickPeriodSec = extIntervalMs
-    ? (extIntervalMs / 1000)
-    : (tempo > 0 ? 60 / (tempo * PPQN_EXT) : null);
-  if (Number.isFinite(baseTime) && Number.isFinite(extTickPeriodSec)) {
-    return baseTime + (tickExt - baseTickExt) * extTickPeriodSec;
+  if (externalClock.intervalMs && externalClock.phaseMs != null) {
+    return (externalClock.phaseMs - audioTimeOriginMs + (intToExtTick(tickInt) - lastSentExternalTick) * externalClock.intervalMs) / 1000;
   }
-  if (clockSource === "external" && Number.isFinite(extTickPeriodSec)) {
-    if (Number.isFinite(externalPredictedTickMs) && audioTimeOriginMs) {
-      const lastTickSec = (externalPredictedTickMs - audioTimeOriginMs) / 1000;
-      return lastTickSec + (tickExt - transportTickExt) * extTickPeriodSec;
-    }
-  }
-  return baseTime;
+  return null;
 }
 
 function getNowSec() {
@@ -2411,10 +2476,16 @@ function maybeReportClockDebug(nowMs) {
     "[clock-debug]",
     "extObs:", summarizeStats(clockDebug.extObs),
     "extEst:", summarizeStats(clockDebug.extEst),
+    "inputCallback:", summarizeStats(clockDebug.inputCallback),
+    "phaseError:", summarizeStats(clockDebug.phaseError),
+    "targetLead:", summarizeStats(clockDebug.targetLead),
     "leadClock:", summarizeStats(clockDebug.leadClock),
     "leadNote:", summarizeStats(clockDebug.leadNote)
   );
   resetStats(clockDebug.extObs);
+  resetStats(clockDebug.inputCallback);
+  resetStats(clockDebug.phaseError);
+  resetStats(clockDebug.targetLead);
   resetStats(clockDebug.extEst);
   resetStats(clockDebug.leadClock);
   resetStats(clockDebug.leadNote);
@@ -2422,10 +2493,21 @@ function maybeReportClockDebug(nowMs) {
 
 function ensureScheduler() {
   if (scheduler) return;
-  scheduler = new AudioEventScheduler(() => getNowSec(), { lookaheadMs: 15, scheduleAheadMs: 150 });
+  scheduler = new AudioEventScheduler(() => getNowSec(), { lookaheadMs: 10, scheduleAheadMs: 150 });
   scheduler.setTickTimeResolver(resolveTickTime);
-  scheduler.start(scheduleMidiEvent, () => {
+  let lastParameterSample = -Infinity;
+  scheduler.start((event, target) => {
+    try {
+      scheduleMidiEvent(event, target);
+    } catch (error) {
+      lockTrace?.record("midi-send-failed", { occurrenceId: event.occurrenceId, kind: event.type, error: error.message });
+    }
+  }, () => {
     if (!running) return;
+    pumpClockLookahead();
+    const now = performance.now();
+    if (now - lastParameterSample < 15) return;
+    lastParameterSample = now;
     const position = getInterpolatedTransportTickInt();
     parameterPlayback.sample(clockSource === "external" ? Math.min(position, extToIntTick(externalTick)) : position);
     parameterUI?.updateStatus();
@@ -2443,7 +2525,40 @@ function startInternalClockLoop() {
       handleInternalTick(internalNextTick, tickTime);
       internalNextTick += 1;
     }
-  }, 10);
+    pumpClockLookahead();
+  }, 5);
+}
+
+function stepLookaheadMs() {
+  const activeG2 = parameterConfig?.tracks.some((track) =>
+    track?.device.adapter === "g2" && !track.stopped && track.lanes.some((lane) => lane?.live));
+  return activeG2 ? g2StepLookaheadMs(g2LockLeadMs) : STEP_LOOKAHEAD_MS;
+}
+
+function pumpClockLookahead() {
+  if (!running || ws?.readyState !== WebSocket.OPEN) return;
+  const nowMs = performance.now();
+  const horizon = nowMs + STEP_LOOKAHEAD_MS;
+  const internal = clockSource === "internal";
+  if (internal ? !internalClockTimer : !externalClock.ready || externalClock.phaseMs == null || lastSentExternalTick < 0 || externalStopped) return;
+  const nextTick = internal ? internalNextTick : externalTick;
+  const nextStep = Math.ceil(nextTick / TICKS_PER_STEP_EXT) * TICKS_PER_STEP_EXT;
+  const intervalMs = internal ? internalTickPeriodSec * 1000 : externalClock.intervalMs;
+  const atMs = audioTimeToPerfMs(resolveTickTime(extToIntTick(nextStep)));
+  if (nextStep > lastPreparedTick && atMs > nowMs && atMs <= nowMs + stepLookaheadMs()) {
+    lastPreparedTick = nextStep;
+    ws.send(JSON.stringify({ type: "prepare_step", source: clockSource, tick: nextStep,
+      atMs: performance.timeOrigin + atMs, intervalMs }));
+  }
+  if (internal && clockOutEnabled) {
+    internalClockOutTick = Math.max(internalClockOutTick, internalNextTick);
+    let pulseAtMs = audioTimeToPerfMs(resolveTickTime(extToIntTick(internalClockOutTick)));
+    while (pulseAtMs <= horizon) {
+      sendMidiClockPulse(pulseAtMs);
+      internalClockOutTick++;
+      pulseAtMs += intervalMs;
+    }
+  }
 }
 
 function stopInternalClockLoop() {
@@ -2459,9 +2574,6 @@ function handleInternalTick(tick, tickTimeSec) {
         tick, intervalMs: internalTickPeriodSec * 1000, atMs: performance.timeOrigin + audioTimeToPerfMs(tickTimeSec)
       }] }));
   }
-  if (clockOutEnabled) {
-    sendMidiClockPulse(audioTimeToPerfMs(tickTimeSec));
-  }
 }
 
 function getMidiOutForPage(page) {
@@ -2476,149 +2588,198 @@ function getMidiChannelForPage(page, fallbackChan) {
 }
 
 function noteKey(out, channel) {
-  return `${out?.id || "none"}:${channel || 1}`;
+  return JSON.stringify([out?.id || "", channel || 1]);
 }
 
 function noteEventKey(out, channel, note) {
   return `${noteKey(out, channel)}:${note}`;
 }
 
-function trackNoteOn(out, channel, note) {
+function trackNoteOn(out, channel, note, at = performance.now()) {
   if (!out) return;
   const key = noteKey(out, channel);
-  if (!activeNotes.has(key)) activeNotes.set(key, new Set());
-  activeNotes.get(key).add(note);
+  if (!activeNotes.has(key)) activeNotes.set(key, new Map());
+  activeNotes.get(key).set(note, at);
 }
 
-function trackNoteOff(out, channel, note) {
+function trackNoteOff(out, channel, note, at = Infinity) {
   if (!out) return;
   const key = noteKey(out, channel);
   const notes = activeNotes.get(key);
-  if (!notes) return;
+  if (!notes || notes.get(note) > at) return;
   notes.delete(note);
   if (!notes.size) activeNotes.delete(key);
 }
 
+function trackScheduledNoteOff(out, channel, note, at) {
+  const generation = midiFlushGeneration;
+  setTimeout(() => {
+    if (generation === midiFlushGeneration) trackNoteOff(out, channel, note, at);
+  }, Math.max(0, at - performance.now()));
+}
+
 function linkParameterStepNotes(events) {
-  const steps = new Map();
-  const launcherSteps = new Map();
-  const noteGroups = new Map();
+  const visits = new Map();
+  const launcherVisits = new Map();
+  const groups = new Map();
   const notes = new Map();
   for (const event of events) {
     if (event.type === "parameter_step") {
       const track = parameterPlayback.tracks[event.page];
-      if (isLauncherParameterPage(event.page)) {
-        const lane = track?.lanes[0];
-        if (lane && !lane.native && track.steps[event.pattern]?.[0]?.[event.step]?.lock != null &&
-            parameterPlayback.status(event.page, 0).valid) {
-          const route = JSON.stringify([lane.outId, lane.channel, event.tick]);
-          if (!launcherSteps.has(route)) launcherSteps.set(route, []);
-          launcherSteps.get(route).push(event);
-        }
-      } else if (getMidiOutForPage(event.page) && track?.lanes.some((lane, index) =>
+      if (event.nativeVisitId != null || track?.lanes.some((lane, index) =>
         lane && (!lane.native || lane.adapter === "g1") && parameterPlayback.status(event.page, index).valid)) {
-        steps.set(`${event.page}/${event.tick}`, event);
+        if (event.pairedOccurrenceId != null) {
+          const lane = track.lanes[0];
+          const key = JSON.stringify([lane.outId, lane.channel, event.tick, event.offsetMs || 0]);
+          if (!launcherVisits.has(key)) launcherVisits.set(key, []);
+          launcherVisits.get(key).push(event);
+        } else {
+          const id = event.occurrenceId;
+          if (!visits.has(id)) visits.set(id, []);
+          visits.get(id).push(event);
+        }
       }
-    } else if (event.type === "note_on" && !event.offsetMs) {
+    } else if (event.type === "note_on") {
+      const note = {};
+      notes.set(event.noteId, note);
+      event.timing = note;
       const out = getMidiOutForPage(event.page);
       if (!out) continue;
       const channel = getMidiChannelForPage(event.page, event.channel);
-      const route = JSON.stringify([out.id, channel, event.tick]);
-      const launcher = launcherSteps.get(route);
-      const track = steps.get(`${event.page}/${event.tick}`);
-      if (!launcher && !track) continue;
-      if (!noteGroups.has(route)) noteGroups.set(route, { outId: out.id, notes: [] });
-      const group = noteGroups.get(route);
-      if (track) track.noteStep = group;
-      if (launcher) launcher.forEach((step) => { step.noteStep = group; });
-      event.noteStep = group;
-      group.notes.push({ channel, note: event.note });
-      notes.set(`${event.page}/${event.tick}/${event.channel}/${event.note}`, group);
+      const offsetMs = event.offsetMs || 0;
+      const matching = visits.get(event.occurrenceId)?.filter((step) => step.tick === event.tick && (step.offsetMs || 0) === offsetMs);
+      const launcher = launcherVisits.get(JSON.stringify([out.id, channel, event.tick, offsetMs]));
+      if (!matching?.length && !launcher) continue;
+      const key = JSON.stringify([out.id, event.tick, offsetMs]);
+      if (!groups.has(key)) groups.set(key, { out, notes: [] });
+      const group = groups.get(key);
+      matching?.forEach((visit) => { visit.noteStep = group; });
+      launcher?.forEach((visit) => { visit.noteStep = group; });
+      note.step = group;
+      group.notes.push({ channel, pitch: event.note });
     } else if (event.type === "note_off") {
-      const step = notes.get(`${event.page}/${event.tick}/${event.channel}/${event.note}`);
-      if (step) event.noteStep = step;
+      event.timing = notes.get(event.noteId);
+      if (event.timing) event.timing.endOffsetMs = event.offsetMs || 0;
     }
   }
   return events;
 }
 
 function scheduleMidiEvent(evt, targetTimeSec) {
+  if (clockDebug && evt.type === "note_on") {
+    updateStats(clockDebug.targetLead, audioTimeToPerfMs(targetTimeSec) - performance.now());
+  }
   if (evt.type === "parameter_step") {
     if (running) {
       const step = evt.noteStep;
       if (step) {
         if (step.midiTime == null) {
           step.midiTime = Math.max(audioTimeToPerfMs(targetTimeSec), performance.now());
-          const out = midiAccess?.outputs.get(step.outId);
-          if (out) {
-            for (const { channel, note } of step.notes) {
-              const lastOff = lastScheduledNoteOff.get(noteEventKey(out, channel, note));
-              if (Number.isFinite(lastOff) && step.midiTime <= lastOff + 0.5) step.midiTime = lastOff + 1;
-            }
+          for (const { channel, pitch } of step.notes) {
+            const lastOff = lastScheduledNoteOff.get(noteEventKey(step.out, channel, pitch));
+            if (Number.isFinite(lastOff) && step.midiTime <= lastOff + 0.5) step.midiTime = lastOff + 1;
           }
         }
-        midiParameterStepTime = step.midiTime;
       }
+      if (evt.nativeVisitId != null) {
+        if (step && step.midiTime > audioTimeToPerfMs(targetTimeSec) && ws?.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: "native_parameter_deadline", id: evt.nativeVisitId,
+            atMs: performance.timeOrigin + step.midiTime }));
+        }
+        return;
+      }
+      midiParameterStepTime = step?.midiTime ?? Math.max(audioTimeToPerfMs(targetTimeSec), performance.now());
+      midiParameterVisit = evt;
       try {
         parameterPlayback.visit(evt);
       } finally {
         midiParameterStepTime = undefined;
+        midiParameterVisit = undefined;
       }
     }
     return;
   }
   const out = getMidiOutForPage(evt.page);
-  if (!out) return;
+  if (out?.state !== "connected") {
+    lockTrace?.record("midi-output-unavailable", { occurrenceId: evt.occurrenceId, kind: evt.type, page: evt.page });
+    return;
+  }
   const channel = getMidiChannelForPage(evt.page, evt.channel);
   const nowPerf = performance.now();
-  const sharedMidiTime = evt.type === "note_on" ? evt.noteStep?.midiTime : undefined;
+  const sharedMidiTime = evt.type === "note_on" ? evt.timing?.step?.midiTime : undefined;
   let targetPerf = sharedMidiTime ?? audioTimeToPerfMs(targetTimeSec);
   if (evt.type === "note_on") {
     const key = noteEventKey(out, channel, evt.note);
     const lastOff = lastScheduledNoteOff.get(key);
-    if (Number.isFinite(lastOff) && targetPerf <= lastOff + 0.5) {
+    if (sharedMidiTime == null && Number.isFinite(lastOff) && targetPerf <= lastOff + 0.5) {
       targetPerf = lastOff + 1;
     }
+  }
+  if (evt.type === "note_off" && evt.timing?.onTime != null) {
+    targetPerf = Math.max(targetPerf, evt.timing.onTime + evt.timing.minGateMs);
   }
   const ts = sharedMidiTime != null ? targetPerf : Math.max(targetPerf, nowPerf);
   if (evt.type === "note_on") {
     const status = 0x90 + (channel - 1);
     const vel = Math.max(0, Math.min(127, Math.round(evt.velocity || 0)));
-    sendMIDISafe(out, [status, evt.note, vel], ts, { keepTimestamp: sharedMidiTime != null });
-    trackNoteOn(out, channel, evt.note);
+    sendMIDISafe(out, [status, evt.note, vel], ts, { keepTimestamp: sharedMidiTime != null, event: evt });
+    if (evt.timing) {
+      evt.timing.onTime = ts;
+      const gateMs = Math.max(0, evt.timing.endOffsetMs - (evt.offsetMs || 0));
+      evt.timing.minGateMs = Math.min(1, gateMs);
+      const end = audioTimeToPerfMs(targetTimeSec) + gateMs;
+      lastScheduledNoteOff.set(noteEventKey(out, channel, evt.note), Math.max(ts + evt.timing.minGateMs, end));
+    }
+    trackNoteOn(out, channel, evt.note, ts);
   } else if (evt.type === "note_off") {
     const status = 0x80 + (channel - 1);
-    sendMIDISafe(out, [status, evt.note, 0], ts);
+    sendMIDISafe(out, [status, evt.note, 0], ts, { event: evt });
     const key = noteEventKey(out, channel, evt.note);
-    lastScheduledNoteOff.set(key, ts);
-    const delay = Math.max(0, ts - performance.now());
-    setTimeout(() => trackNoteOff(out, channel, evt.note), delay);
+    lastScheduledNoteOff.set(key, Math.max(ts, lastScheduledNoteOff.get(key) ?? 0));
+    trackScheduledNoteOff(out, channel, evt.note, ts);
   } else if (evt.type === "cc") {
     const status = 0xb0 + (channel - 1);
     const ccNum = Math.max(0, Math.min(127, Math.round(evt.cc || 0)));
     const ccVal = Math.max(0, Math.min(127, Math.round(evt.value || 0)));
-    sendMIDISafe(out, [status, ccNum, ccVal], ts);
+    sendMIDISafe(out, [status, ccNum, ccVal], ts, { event: evt });
   }
 }
 
 function panicAll() {
-  if (!midiAccess) return;
+  midiFlushGeneration++;
+  const now = performance.now();
+  for (const [out, until] of queuedMidiOutputs) {
+    if (until > now && out.state === "connected") out.clear?.();
+  }
+  queuedMidiOutputs.clear();
+  lastScheduledNoteOff.clear();
   activeNotes.forEach((notes, key) => {
-    const [outId, chanStr] = key.split(":");
-    const out = midiAccess.outputs.get(outId);
-    const channel = Math.max(1, Math.min(16, Number(chanStr) || 1));
-    if (!out) return;
-    notes.forEach((note) => {
+    const [outId, channel] = JSON.parse(key);
+    const out = midiAccess?.outputs.get(outId);
+    if (out?.state !== "connected") return;
+    for (const note of notes.keys()) {
       const status = 0x80 + (channel - 1);
-      sendMIDISafe(out, [status, note, 0], performance.now());
-    });
+      sendMIDISafe(out, [status, note, 0]);
+    }
     sendMIDISafe(out, [0xb0 + (channel - 1), 123, 0], performance.now());
     sendMIDISafe(out, [0xb0 + (channel - 1), 120, 0], performance.now());
   });
   activeNotes.clear();
 }
 
-function sendMIDISafe(out, bytes, ts, { keepTimestamp = false } = {}) {
+function flushPlayback() {
+  scheduler?.clear();
+  panicAll();
+  if (internalClockTimer && internalTickPeriodSec > 0) {
+    internalClockOutTick = Math.max(internalNextTick, Math.ceil((getNowSec() - internalStartTimeSec) / internalTickPeriodSec));
+  }
+}
+
+function rememberQueuedOutput(out, at) {
+  if (out && at > performance.now()) queuedMidiOutputs.set(out, Math.max(at, queuedMidiOutputs.get(out) ?? 0));
+}
+
+function sendMIDISafe(out, bytes, ts, { keepTimestamp = false, event } = {}) {
   if (!out || !Array.isArray(bytes) || !bytes.length) return;
   const status = bytes[0] & 0xf0;
   if (status === 0xc0) {
@@ -2659,6 +2820,10 @@ function sendMIDISafe(out, bytes, ts, { keepTimestamp = false } = {}) {
     }
   }
   out.send(bytes, sendTime);
+  lockTrace?.record("midi-submit", { adapter: "midi", port: out.id, occurrenceId: event?.occurrenceId,
+    pairedOccurrenceId: event?.pairedOccurrenceId, kind: event?.type, message: bytes, bytes: bytes.length,
+    targetAtMs: performance.timeOrigin + (sendTime ?? performance.now()) });
+  rememberQueuedOutput(out, sendTime);
   if (MIDI_LOG && status === 0xb0) {
     console.log("[midi-log]", {
       kind: "cc", port: out.name || out.id, channel: (bytes[0] & 0x0f) + 1,
@@ -2696,9 +2861,8 @@ function sendMIDI(page, pitch, vel, durMs, delayMs, chan) {
   const offTs = now + Math.max(0, delayMs + durMs);
   sendMIDISafe(out, [statusOn, pitch, vel], onTs);
   sendMIDISafe(out, [statusOff, pitch, 0], offTs);
-  trackNoteOn(out, channel, pitch);
-  const delay = Math.max(0, offTs - performance.now());
-  setTimeout(() => trackNoteOff(out, channel, pitch), delay);
+  trackNoteOn(out, channel, pitch, onTs);
+  trackScheduledNoteOff(out, channel, pitch, offTs);
 }
 
 function sendMIDICC(page, cc, value, delayMs, chan) {
@@ -2726,13 +2890,12 @@ function sendMidiClockPulse(timestampMs) {
   sendMIDISafe(out, [0xf8], ts);
 }
 
-function sendMidiClockTransport(kind) {
+function sendMidiClockTransport(kind, at = performance.now()) {
   if (!clockOutEnabled) return;
   const out = getClockOutput();
   if (!out) return;
-  const status = kind === "start" ? 0xfa : (kind === "stop" ? 0xfc : null);
-  if (status == null) return;
-  sendMIDISafe(out, [status], window.performance.now());
+  const status = { start: 0xfa, continue: 0xfb, stop: 0xfc }[kind];
+  if (status != null) sendMIDISafe(out, [status], at);
 }
 
 function currentNoteChainView() {
@@ -3209,6 +3372,7 @@ function log(msg) {
 if (tempoInput) {
   const commitTempo = () => updateTempo(tempoInput.value);
   const nudgeTempo = (delta) => {
+    if (clockSource !== "internal") return;
     const cur = Number(tempoInput.value);
     const safe = Number.isFinite(cur) ? Math.round(cur + delta) : Math.round(tempo);
     tempoInput.value = safe;
@@ -3248,6 +3412,7 @@ if (settingsTempoInput) {
     updateTempo(settingsTempoInput.value);
   };
   const nudgeSettingsTempo = (delta) => {
+    if (clockSource !== "internal") return;
     const cur = Number(settingsTempoInput.value);
     const safe = Number.isFinite(cur) ? Math.round(cur + delta) : Math.round(tempo);
     settingsTempoInput.value = safe;
@@ -3288,12 +3453,15 @@ document.addEventListener("click", (event) => {
   clockSourceTopWrap.classList.add("hidden");
 });
 
-function resetExternalTiming() {
-  externalTickTimes = new Map();
-  lastExternalTickMs = null;
-  externalIntervalEstMs = null;
-  externalPredictedTickMs = null;
-  externalWarmupTicks = 0;
+function resetExternalTiming({ keepClock = false } = {}) {
+  if (!keepClock) {
+    externalClock.reset();
+    reportedExternalBpm = null;
+    lastShownExternalBpm = null;
+  } else {
+    externalClock.phaseMs = null;
+  }
+  lastPreparedTick = -1;
   lastSentExternalTick = -1;
   externalStartSent = false;
   autoStartPending = false;
@@ -3308,13 +3476,14 @@ function updateClockSource(next, { preserveTransport = false } = {}) {
   if (!preserveTransport && running) {
     setRunningState(false);
     if (clockOutEnabled) sendMidiClockTransport("stop");
+  } else {
+    flushPlayback();
+    parameterPlayback.reset();
   }
   resetExternalTiming();
   externalTick = nextTick;
   externalStopped = false;
   setTransportTickExt(nextTick);
-  scheduler?.clear();
-  panicAll();
   clockSource = next;
   sendClockSource(next, { preserveTransport });
   if (next === "internal") lockTempoPrecision({ broadcast: true });
@@ -3356,9 +3525,8 @@ function applyClockSourceUI() {
   if (tempoStepperWrap) {
     tempoStepperWrap.dataset.stepperHidden = "false";
   }
-  if (clockSource === "external" && tempoInput) {
-    tempoInput.value = formatTempoDisplay(tempo);
-  }
+  showTempo(clockSource === "external" ? externalClock.displayBpm ?? reportedExternalBpm ?? tempo : tempo);
+  if (settingsTempoInput) settingsTempoInput.readOnly = clockSource === "external";
   const transportBtn = document.getElementById("transport-toggle");
   if (transportBtn) transportBtn.classList.remove("hidden");
 }
@@ -3412,12 +3580,14 @@ function checkMidiClock() {
 
 function stopExternalTransport() {
   setRunningState(false);
-  resetExternalTiming();
+  resetExternalTiming({ keepClock: true });
   externalStopped = true;
-  scheduler?.clear();
   sendClockTransport("stop");
   if (clockOutEnabled) sendMidiClockTransport("stop");
-  panicAll();
+}
+
+function sendExternalTempo(bpm) {
+  if (bpm != null && ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "external_tempo", bpm }));
 }
 
 function handleClockMessage(evt) {
@@ -3439,14 +3609,14 @@ function handleClockMessage(evt) {
   }
 
   if (status === 0xfa) {
+    flushPlayback();
     parameterPlayback.reset();
     ensureScheduler();
-    resetExternalTiming();
+    resetExternalTiming({ keepClock: true });
     externalTick = 0;
     externalStopped = false;
     externalStartSent = true;
     setTransportTickExt(0);
-    scheduler?.clear();
     setRunningState(true);
     sendClockTransport("start", 0);
     if (clockOutEnabled) sendMidiClockTransport("start");
@@ -3457,21 +3627,23 @@ function handleClockMessage(evt) {
     return;
   }
   if (status === 0xfb) {
+    resetExternalTiming({ keepClock: true });
     externalStopped = false;
     externalStartSent = true;
     setRunningState(true);
     sendClockTransport("continue", externalTick);
-    if (clockOutEnabled) sendMidiClockTransport("start");
+    if (clockOutEnabled) sendMidiClockTransport("continue");
     return;
   }
   if (status === 0xf2) {
+    flushPlayback();
     parameterPlayback.reset();
     const tick = (((data2 || 0) << 7) | (data1 || 0)) * TICKS_PER_STEP_EXT;
     setTransportTickExt(tick);
     externalTick = tick;
     lastSentExternalTick = tick - 1;
-    externalPredictedTickMs = null;
-    externalWarmupTicks = 0;
+    lastPreparedTick = tick - 1;
+    externalClock.phaseMs = null;
     autoStartPending = false;
     if (running) sendClockTransport("continue", tick);
     return;
@@ -3479,42 +3651,18 @@ function handleClockMessage(evt) {
   ensureScheduler();
   const nowMs = Number.isFinite(evt.timeStamp) ? evt.timeStamp : performance.now();
   if (!audioTimeOriginMs) audioTimeOriginMs = nowMs;
-  const intervalObsMs = lastExternalTickMs ? (nowMs - lastExternalTickMs) : null;
-  lastExternalTickMs = nowMs;
-  if (Number.isFinite(intervalObsMs) && intervalObsMs > 0) {
-    if (externalWarmupTicks < EXT_CLOCK_WARMUP_TICKS) {
-      externalIntervalEstMs = intervalObsMs;
-      externalWarmupTicks += 1;
-    } else if (!Number.isFinite(externalIntervalEstMs)) {
-      externalIntervalEstMs = intervalObsMs;
-    } else {
-      const maxDev = externalIntervalEstMs * EXT_CLOCK_OUTLIER_FRAC;
-      const clampedObs = Math.min(externalIntervalEstMs + maxDev, Math.max(externalIntervalEstMs - maxDev, intervalObsMs));
-      externalIntervalEstMs = externalIntervalEstMs + EXT_CLOCK_ALPHA * (clampedObs - externalIntervalEstMs);
-    }
+  const intervalObsMs = externalClock.pulse(nowMs);
+  const intervalMs = externalClock.intervalMs;
+  if (externalClock.displayBpm != null && externalClock.displayBpm !== lastShownExternalBpm) {
+    lastShownExternalBpm = externalClock.displayBpm;
+    showTempo(lastShownExternalBpm);
+    sendExternalTempo(lastShownExternalBpm);
   }
-  let predictedMs = externalPredictedTickMs;
-  if (!Number.isFinite(predictedMs)) {
-    predictedMs = nowMs;
-  } else if (Number.isFinite(externalIntervalEstMs)) {
-    predictedMs += externalIntervalEstMs;
-  } else if (Number.isFinite(intervalObsMs)) {
-    predictedMs += intervalObsMs;
-  } else {
-    predictedMs = nowMs;
-  }
-  const phaseError = nowMs - predictedMs;
-  if (Number.isFinite(phaseError)) {
-    predictedMs += phaseError * EXT_CLOCK_PHASE_ALPHA;
-  }
-  externalPredictedTickMs = predictedMs;
-  const nowSecObserved = (nowMs - audioTimeOriginMs) / 1000;
-  const intervalMs = (externalWarmupTicks && externalWarmupTicks <= EXT_CLOCK_WARMUP_TICKS)
-    ? intervalObsMs
-    : (Number.isFinite(externalIntervalEstMs) ? externalIntervalEstMs : intervalObsMs);
   if (clockDebug) {
     updateStats(clockDebug.extObs, intervalObsMs);
-    updateStats(clockDebug.extEst, externalIntervalEstMs);
+    updateStats(clockDebug.extEst, intervalMs);
+    updateStats(clockDebug.inputCallback, performance.now() - nowMs);
+    updateStats(clockDebug.phaseError, nowMs - externalClock.phaseMs);
     maybeReportClockDebug(nowMs);
   }
 
@@ -3522,14 +3670,6 @@ function handleClockMessage(evt) {
   if (externalTick <= lastSentExternalTick) {
     externalTick += 1;
     return;
-  }
-  // Anchor tick times to observed clock to avoid cumulative drift in note gating.
-  externalTickTimes.set(externalTick, nowSecObserved);
-  if (externalTickTimes.size > 1024) {
-    const cutoff = externalTick - 512;
-    externalTickTimes.forEach((_, key) => {
-      if (key < cutoff) externalTickTimes.delete(key);
-    });
   }
 
   if (!running && !externalStopped) {
@@ -3558,40 +3698,14 @@ function handleClockMessage(evt) {
     ws.send(JSON.stringify({
       type: "clockTicks",
       source: "external",
-      ticks: [{ tick: externalTick, intervalMs, atMs: performance.timeOrigin + (externalPredictedTickMs ?? nowMs) }]
+      ticks: [{ tick: externalTick, intervalMs, atMs: performance.timeOrigin + (externalClock.ready ? externalClock.phaseMs : nowMs) }]
     }));
 
   if (clockOutEnabled) sendMidiClockPulse(nowMs);
   if (!externalStopped) {
     lastSentExternalTick = externalTick;
     externalTick += 1;
-  }
-
-  if (Number.isFinite(intervalMs)) {
-    const bpmEstimate = 60000 / (intervalMs * PPQN_EXT);
-    if (Number.isFinite(bpmEstimate)) {
-      const smoothed = lastTempoMs ? (0.7 * lastTempoVal + 0.3 * bpmEstimate) : bpmEstimate;
-      lastTempoMs = nowMs;
-      lastTempoVal = smoothed;
-      tempo = Math.max(20, Math.min(300, smoothed));
-      const displaySmoothed = lastTempoDisplayMs
-        ? (0.85 * displayTempoVal + 0.15 * tempo)
-        : tempo;
-      const nowUiMs = nowMs;
-      const diff = Math.abs(displaySmoothed - displayTempoVal);
-      if (diff >= 0.2 || (nowUiMs - lastTempoDisplayMs) > 400) {
-        displayTempoVal = displaySmoothed;
-        lastTempoDisplayMs = nowUiMs;
-        const display = formatTempoDisplay(displayTempoVal);
-        if (tempoInput) tempoInput.value = display;
-        if (settingsTempoInput) settingsTempoInput.value = display;
-      }
-      const nowTs = Date.now();
-      if (nowTs - lastTempoPush > 300) {
-        lastTempoPush = nowTs;
-        ws?.readyState === WebSocket.OPEN && ws.send(JSON.stringify({ type: "tempo", bpm: tempo }));
-      }
-    }
+    pumpClockLookahead();
   }
 }
 document.getElementById("export").onclick = () => {
@@ -4134,8 +4248,35 @@ function applyIsomorphicLayoutUI() {
   if (isoBaseLabel) isoBaseLabel.textContent = formatMidiNote(isomorphicLayout.base ?? 24);
 }
 
+function showG2LockLead(value) {
+  g2LockLeadMs = value;
+  g2LockLeadInput.value = String(value);
+}
+
+function sendG2LockLead(value) {
+  if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "set_g2_lock_lead", ms: value }));
+}
+
+g2LockLeadInput.addEventListener("change", () => {
+  const value = g2LockLeadInput.valueAsNumber;
+  if (!isG2LockLeadMs(value)) {
+    showG2LockLead(g2LockLeadMs);
+    return;
+  }
+  showG2LockLead(value);
+  sendG2LockLead(value);
+  cachedConfig = { ...cachedConfig, g2LockLeadMs: value };
+  try {
+    localStorage.setItem(LOCAL_CONFIG_KEY, JSON.stringify(cachedConfig));
+  } catch {
+    log("Unable to save config");
+  }
+});
+
 function syncSettingsInputs() {
-  if (settingsTempoInput) settingsTempoInput.value = formatTempoDisplay(tempo);
+  if (settingsTempoInput) settingsTempoInput.value = formatTempoDisplay(
+    clockSource === "external" ? externalClock.displayBpm ?? reportedExternalBpm ?? tempo : tempo
+  );
   if (uiScaleSel) uiScaleSel.value = String(uiScale || 1);
   if (clockSourceSel) clockSourceSel.value = clockSource || "internal";
   if (clockInputSel && clockInputId) {
@@ -4145,6 +4286,7 @@ function syncSettingsInputs() {
   }
   if (clockOutToggle) clockOutToggle.checked = !!clockOutEnabled;
   if (clockOutPortSel && clockOutPortId) clockOutPortSel.value = clockOutPortId;
+  g2LockLeadInput.value = String(g2LockLeadMs);
   if (autoFillToggle) autoFillToggle.checked = !!autoFillBars;
   if (autoLoadToggle) autoLoadToggle.checked = !!autoLoadSet;
   if (patternControlLatchToggle) patternControlLatchToggle.checked = !!patternControlLatch;
@@ -4507,6 +4649,7 @@ if (settingsSaveCfg) {
         clockInput: clockInputId,
         clockOut: !!clockOutEnabled,
         clockOutDevice: clockOutPortId,
+        g2LockLeadMs,
         showLog: !!(showLogToggle && showLogToggle.checked),
         autoFill: !!autoFillBars,
         autoLoadSet: !!autoLoadSet,
@@ -4541,6 +4684,8 @@ if (settingsSaveCfg) {
 }
 if (settingsRestoreCfg) {
   settingsRestoreCfg.onclick = () => {
+    showG2LockLead(DEFAULT_G2_LOCK_LEAD_MS);
+    sendG2LockLead(g2LockLeadMs);
     clockOutEnabled = false;
     applyClockOutUI();
     sendClockOutIfChanged(clockOutEnabled);
@@ -5220,12 +5365,9 @@ function getInterpolatedTransportTickExt() {
     return (nowSec - internalStartTimeSec) / internalTickPeriodSec;
   }
   if (clockSource === "external" && tempo > 0) {
-    if (!Number.isFinite(externalPredictedTickMs) || !audioTimeOriginMs) return transportTickExt;
-    const lastTickSec = (externalPredictedTickMs - audioTimeOriginMs) / 1000;
-    const tickPeriodSec = Number.isFinite(externalIntervalEstMs)
-      ? (externalIntervalEstMs / 1000)
-      : (60 / (tempo * PPQN_EXT));
-    return transportTickExt + Math.max(0, (nowSec - lastTickSec) / tickPeriodSec);
+    if (externalClock.phaseMs == null || !externalClock.intervalMs || !audioTimeOriginMs) return transportTickExt;
+    const lastTickSec = (externalClock.phaseMs - audioTimeOriginMs) / 1000;
+    return lastSentExternalTick + Math.max(0, (nowSec - lastTickSec) * 1000 / externalClock.intervalMs);
   }
   return transportTickExt;
 }
@@ -7918,6 +8060,7 @@ function loadSavedConfig() {
     const rawLegacy = localStorage.getItem("sgrid_led_config");
     const parsed = rawFull ? JSON.parse(rawFull) : (rawLegacy ? { ledLevels: JSON.parse(rawLegacy) } : null);
     if (!parsed || typeof parsed !== "object") return;
+    if (isG2LockLeadMs(parsed.g2LockLeadMs)) showG2LockLead(parsed.g2LockLeadMs);
     if (parsed.whiteMode) applyWhiteMode(parsed.whiteMode, { skipRefresh: true });
     if (parsed.colorMode) applyColorMode(parsed.colorMode, { skipRefresh: true });
     if (typeof parsed.rainbowChainSweep === "boolean") rainbowChainSweep = parsed.rainbowChainSweep;
@@ -8029,6 +8172,7 @@ function loadSavedConfig() {
 
 function pushSavedConfigToServer() {
   if (!cachedConfig || !ws || ws.readyState !== WebSocket.OPEN) return;
+  if (isG2LockLeadMs(cachedConfig.g2LockLeadMs)) sendG2LockLead(cachedConfig.g2LockLeadMs);
   if (cachedConfig.ledLevels) {
     sendLedLevelsIfChanged(cachedConfig.ledLevels);
   }
@@ -8835,7 +8979,7 @@ parameterUI = mountParameterUI({
     const now = getNowSec();
     return scheduler?.queue.some((event) => {
       if (event.type !== "parameter_step") return false;
-      const time = resolveTickTime(event.tick);
+      const time = resolveTickTime(event.tick, event.clock);
       return Number.isFinite(time) && time < now + 0.02;
     }) ?? false;
   },
@@ -8861,6 +9005,9 @@ parameterUI = mountParameterUI({
   report: showToast
 });
 parameterUI.render();
-window.addEventListener("pagehide", () => parameterPlayback.reset());
+window.addEventListener("pagehide", () => {
+  parameterPlayback.reset();
+  lockTrace?.flush();
+});
 
 // studio grid frontend logic: handles UI, WebSocket sync, WebMIDI, rendering the grid canvas, and local config caching.

@@ -8,10 +8,18 @@ const fingerprint = (lane) => JSON.stringify([lane.id, lane.liveTrack, lane.nati
 const sameValue = (a, b) => Number.isFinite(a) && Number.isFinite(b) &&
   Math.abs(a - b) <= Math.max(0.000001, Math.abs(b) * 0.000001);
 
+function matchesWrite(entry, observed, sent) {
+  if (sameValue(observed, sent)) return true;
+  // Some Live parameters truncate fractional writes to whole units even without is_quantized.
+  return entry.max - entry.min > 1 && Number.isInteger(entry.min) && Number.isInteger(entry.max) &&
+    observed === Math.trunc(Math.fround(sent));
+}
+
 export class AbletonPlayback {
-  constructor({ changed, status, now = () => performance.now(), open = (options) => new AbletonOSC(options) }) {
+  constructor({ changed, status, trace = () => {}, now = () => performance.now(), open = (options) => new AbletonOSC(options) }) {
     this.changed = changed;
     this.status = status;
+    this.trace = trace;
     this.now = now;
     this.open = open;
     this.entries = new Map();
@@ -179,7 +187,10 @@ export class AbletonPlayback {
     if (!Number.isFinite(value) || value < entry.min || value > entry.max) return false;
     const now = this.now();
     entry.echoes = entry.echoes.filter(({ until }) => until >= now);
-    if (entry.echoes.some((echo) => sameValue(echo.value, value)) || (snapshot && sameValue(entry.lastWrite, value))) return false;
+    const echo = entry.echoes.findLast((candidate) => matchesWrite(entry, value, candidate.value));
+    const matchesRecent = !!echo || matchesWrite(entry, value, entry.lastWrite);
+    this.trace("live-observed", { ...echo?.context, address: entry.address, version: entry.version, value, snapshot, matchesRecent });
+    if (matchesRecent) return false;
     if (sameValue(entry.baseline, value) && entry.lastWrite == null) return false;
     entry.lastWrite = null;
     entry.baseline = value;
@@ -213,7 +224,7 @@ export class AbletonPlayback {
     return config;
   }
 
-  write(lane, stepValue, { kind }) {
+  write(lane, stepValue, { kind, occurrenceId, pairedOccurrenceId, targetAtMs }) {
     const entry = this.entries.get(fingerprint(lane));
     const now = this.now();
     if (!this.version || !entry || entry.invalid || lane.live?.version !== entry.version ||
@@ -222,10 +233,15 @@ export class AbletonPlayback {
     let value = restore ? entry.baseline : entry.min + (entry.max - entry.min) * stepValue / 127;
     if (!restore && entry.quantized) value = Math.max(entry.min, Math.min(entry.max, Math.round(value)));
     if (sameValue(entry.lastWrite, value)) return true;
-    if (!this.bridge.setParameter(entry.address, value)) return false;
+    const context = { kind, occurrenceId, pairedOccurrenceId, targetAtMs,
+      address: entry.address, version: entry.version, value };
+    this.trace("osc-submit", context);
+    if (!this.bridge.setParameter(entry.address, value, (error) => {
+      this.trace(error ? "osc-send-failed" : "osc-send-complete", { ...context, error: error?.message });
+    })) return false;
     entry.lastWrite = value;
     entry.echoes = entry.echoes.filter(({ until }) => until >= now);
-    entry.echoes.push({ value, until: now + ECHO_MS });
+    entry.echoes.push({ value, until: now + ECHO_MS, context });
     return true;
   }
 }

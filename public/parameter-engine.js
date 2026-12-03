@@ -14,9 +14,9 @@ export class ParameterEngine {
     this.sampleStart = 0;
   }
 
-  register(id, address, baseline) {
+  register(id, address, baseline, { allowWithoutBaseline = false } = {}) {
     this.parameters.set(id, {
-      address, baseline, observed: null, desired: null, lastSent: null,
+      address, baseline, allowWithoutBaseline, observed: null, desired: null, lastSent: null,
       modified: false, suspended: false, slide: null, sampledPosition: null
     });
   }
@@ -73,13 +73,16 @@ export class ParameterEngine {
     state.suspended = true;
   }
 
-  write(id, raw, kind, timestamp, { force = false } = {}) {
+  write(id, raw, kind, timestamp, { force = false, context } = {}) {
     const state = this.parameters.get(id);
-    if (!state || state.baseline == null || state.suspended) return false;
+    if (!state || raw == null || state.suspended || (state.baseline == null && !state.allowWithoutBaseline)) return false;
     const value = this.adapter.normalize(raw, state.address);
     state.desired = value;
-    if (!force && state.lastSent === value) return true;
-    if (!this.adapter.write(state.address, value, { kind, timestamp })) return false;
+    // The G2 worker deduplicates completed writes. A queued slide can be dropped
+    // and must never suppress a boundary or default with the same value.
+    const g2Boundary = state.address?.adapter === "g2" && (kind === "boundary" || kind === "default");
+    if (!force && !g2Boundary && state.lastSent === value) return true;
+    if (!this.adapter.write(state.address, value, { kind, timestamp, ...context })) return false;
     state.lastSent = value;
     state.modified = value !== state.baseline;
     return true;
@@ -90,21 +93,26 @@ export class ParameterEngine {
     if (!state) return true;
     state.slide = null;
     if (!state.modified) return true;
+    if (state.baseline == null) {
+      state.modified = false;
+      state.lastSent = null;
+      return true;
+    }
     return this.write(id, state.baseline, "restore", timestamp);
   }
 
-  visit(id, { step, length, hasNote, position, positionAfter, steps, trigs }) {
+  visit(id, { step, length, hasNote, position, positionAfter, steps, trigs, context }) {
     const state = this.parameters.get(id);
-    if (!state || state.baseline == null || state.suspended) return;
+    if (!state || state.suspended || (state.baseline == null && !state.allowWithoutBaseline)) return;
     const source = steps[step];
     if (source?.lock == null) {
       if (state.slide && position >= state.slide.end) state.slide = null;
-      if (state.slide) this.sampleParameter(id, state, position);
-      else if (hasNote) this.write(id, state.baseline, "default", position);
+      if (state.slide) this.sampleParameter(id, state, position, context);
+      else if (hasNote && state.baseline != null) this.write(id, state.baseline, "default", position, { context });
       return;
     }
     state.slide = null;
-    this.write(id, source.lock, "boundary", position);
+    this.write(id, source.lock, "boundary", position, { context });
     if (!source.slide) return;
     const distance = nextParameterLockDistance(steps, step, length);
     if (!distance || state.suspended) return;
@@ -120,12 +128,12 @@ export class ParameterEngine {
     }
   }
 
-  sampleParameter(id, state, position) {
+  sampleParameter(id, state, position, context) {
     const { slide } = state;
     if (!slide || position < state.sampledPosition || position <= slide.start || position >= slide.end) return;
     state.sampledPosition = position;
     const progress = (position - slide.start) / (slide.end - slide.start);
-    this.write(id, slide.from + (slide.to - slide.from) * progress, "intermediate", position);
+    this.write(id, slide.from + (slide.to - slide.from) * progress, "intermediate", position, { context });
   }
 
   sample(position) {

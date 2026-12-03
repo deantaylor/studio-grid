@@ -51,7 +51,7 @@ export class ParameterPlayback {
           return sent;
         }
         const sent = sendG2({ page: lane.page, lane: lane.index, id: lane.id, address: key, value,
-          restore: timing.kind === "restore", useDefault: timing.kind === "default" }, lane);
+          restore: timing.kind === "restore", useDefault: timing.kind === "default" }, lane, timing);
         if (sent) this.laneTimes.set(key, now);
         return sent;
       }
@@ -73,8 +73,9 @@ export class ParameterPlayback {
       this.failedWrite(lane, "MIDI output disconnected");
       return false;
     }
+    let sentAt;
     try {
-      this.send(lane.outId, bytes);
+      sentAt = this.send(lane.outId, bytes)?.at;
     } catch {
       this.failedWrite(lane, "MIDI transmission failed");
       return false;
@@ -84,7 +85,7 @@ export class ParameterPlayback {
     if (lane.echo && lane.inputId) {
       const input = feedbackKey({ inputId: lane.inputId, inputChannel: lane.channel, inputCC: lane.cc });
       const echoes = (this.echoes.get(input) || []).filter(({ at }) => now - at < ECHO_WINDOW_MS);
-      echoes.push({ value: bytes[2], at: now });
+      echoes.push({ value: bytes[2], at: Number.isFinite(sentAt) ? Math.max(now, sentAt) : now });
       this.echoes.set(input, echoes);
     }
     return true;
@@ -144,31 +145,32 @@ export class ParameterPlayback {
         currentBaselines.add(validation);
         const previous = this.entries.get(key);
         const collision = !!(lane.native || lane.outId) && claimed.has(address);
-        const confirmed = this.owner && verified === lane.id && !!lane.baseline && !!lane.outId &&
+        const confirmed = this.owner && verified === lane.id && !!lane.outId &&
           this.available(lane.outId) && !collision && !lane.stale;
         if (lane.stale) this.validated.delete(validation);
         if (confirmed) {
-          this.validated.add(validation);
+          if (lane.baseline) this.validated.add(validation);
           this.uncertain.delete(address);
         }
-        const valid = this.owner && !!lane.baseline && !lane.stale && !collision &&
-          (lane.native ? !!lane.live : this.validated.has(validation)) && !this.uncertain.has(address);
+        const valid = this.owner && !lane.stale && !collision && !this.uncertain.has(address) &&
+          (lane.native ? !!lane.live && !!lane.baseline : !!lane.outId && this.available(lane.outId));
+        const baseline = valid && (lane.native || this.validated.has(validation)) ? lane.baseline?.value ?? null : null;
         const registration = JSON.stringify([lane.native ? {
           ...lane, baseline: undefined,
           live: lane.live && { version: lane.live.version, variation: lane.live.variation }
-        } : lane, valid]);
+        } : lane, valid, lane.native ? null : baseline]);
         const contextChanged = previous && (this.tracks[page].pattern !== track.pattern ||
           this.tracks[page].stopped !== track.stopped);
         const oldState = confirmed && previous ? this.engine.getState(key) : null;
-        const rebase = confirmed && !preview && !reset && !contextChanged && previous?.lane.id === lane.id &&
-          parameterAddressKey(previous.lane) === address && oldState?.baseline != null && !oldState.suspended;
+        const rebase = confirmed && baseline != null && !preview && !reset && !contextChanged && previous?.lane.id === lane.id &&
+          parameterAddressKey(previous.lane) === address && oldState?.allowWithoutBaseline && !oldState.suspended;
         if (!previous || previous.registration !== registration) {
           if (rebase) {
             this.engine.rebase(key, { ...lane, page, index }, lane.baseline.value);
           } else {
             this.invalidate(page);
             if (previous && !reset) this.release(key, previous);
-            this.engine.register(key, { ...lane, page, index }, valid && !this.uncertain.has(address) ? lane.baseline.value : null);
+            this.engine.register(key, { ...lane, page, index }, baseline, { allowWithoutBaseline: valid && !lane.native });
           }
         } else {
           if (["g1", "live"].includes(lane.adapter) && valid && lane.live.observation !== previous.lane.live?.observation) {
@@ -191,7 +193,7 @@ export class ParameterPlayback {
         nextKeys.add(key);
         this.entries.set(key, { lane, registration, collision });
         if (preview && this.owner && verified === lane.id) {
-          previewSent = confirmed && this.engine.write(key, lane.baseline.value, "preview", undefined, { force: true });
+          previewSent = confirmed && baseline != null && this.engine.write(key, baseline, "preview", undefined, { force: true });
         }
       });
     });
@@ -210,15 +212,18 @@ export class ParameterPlayback {
     return previewSent;
   }
 
-  visit({ page, pattern, step, length, hasNote, tick, baseTick, stepTicks, swingTicks, firstStepTicks = stepTicks }) {
+  visit({ page, pattern, step, length, hasNote, tick, baseTick, stepTicks, swingTicks, firstStepTicks = stepTicks,
+    occurrenceId, pairedOccurrenceId, targetAtMs, noteDeadline }) {
     const track = this.tracks[page];
     if (!this.owner || !track || track.stopped || pattern !== track.pattern) return;
     const positionAfter = (distance) => baseTick + firstStepTicks + (distance - 1) * stepTicks +
       (((step + distance) % length) % 2 ? swingTicks : 0);
+    const context = occurrenceId == null ? undefined : { occurrenceId, pairedOccurrenceId, targetAtMs, noteDeadline };
     track.lanes.forEach((lane, index) => {
       if (!lane) return;
       this.engine.visit(laneKey(page, index), {
-        step, length, hasNote, position: tick, positionAfter, trigs: track.trigs?.[pattern], steps: track.steps[pattern]?.[index] || {}
+        step, length, hasNote, position: tick, positionAfter, context,
+        trigs: track.trigs?.[pattern], steps: track.steps[pattern]?.[index] || {}
       });
     });
   }
@@ -230,13 +235,13 @@ export class ParameterPlayback {
   refreshPorts() {
     for (const [key, entry] of this.entries) {
       const state = this.engine.getState(key);
-      if (!entry.lane.native && !this.available(entry.lane.outId) && state.baseline != null && !state.suspended) {
+      if (!entry.lane.native && !this.available(entry.lane.outId) && state?.allowWithoutBaseline && !state.suspended) {
         this.markUncertain(key, entry, "MIDI output disconnected");
       }
     }
   }
 
-  receive(inputId, bytes) {
+  receive(inputId, bytes, trace) {
     const cc = parseControlChange(bytes);
     if (!cc) {
       if (bytes?.length === 2 && (bytes[0] & 0xf0) === 0xc0) {
@@ -252,7 +257,9 @@ export class ParameterPlayback {
     }
     const key = feedbackKey({ inputId, inputChannel: cc.channel, inputCC: cc.cc });
     const now = this.now();
-    if (this.echoes.get(key)?.some(({ value, at }) => value === cc.value && now - at < ECHO_WINDOW_MS)) return null;
+    const matchesRecent = !!this.echoes.get(key)?.some(({ value, at }) => value === cc.value && now >= at && now - at < ECHO_WINDOW_MS);
+    if (trace) trace({ ...cc, inputId, matchesRecent });
+    if (matchesRecent) return null;
     const observation = { ...cc, inputId, source: "observed", at: Date.now() };
     for (const [id, entry] of this.entries) {
       if (feedbackKey(entry.lane) === key) this.engine.observe(id, observation);
@@ -268,8 +275,10 @@ export class ParameterPlayback {
       observed: state?.observed,
       lastSent: state?.lastSent,
       collision: entry?.collision,
+      suspended: !!state?.suspended || !!entry && (entry.lane.stale || this.uncertain.has(parameterAddressKey(entry.lane))),
       automating: !!(state?.modified || state?.slide),
-      valid: !!state && state.baseline != null && !state.suspended
+      valid: !!state && !state.suspended && (state.baseline != null || state.allowWithoutBaseline),
+      defaultConfirmed: state?.baseline != null && !state.suspended
     };
   }
 }
