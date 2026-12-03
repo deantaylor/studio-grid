@@ -112,8 +112,8 @@ export class ParameterEngine {
       return;
     }
     state.slide = null;
-    this.write(id, source.lock, "boundary", position, { context });
-    if (!source.slide) return;
+    const sent = this.write(id, source.lock, "boundary", position, { context });
+    if (!source.slide || (!sent && state.address?.adapter === "live")) return;
     const distance = nextParameterLockDistance(steps, step, length);
     if (!distance || state.suspended) return;
     const target = trigs?.[(step + distance) % length];

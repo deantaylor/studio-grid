@@ -241,13 +241,20 @@ function testParameter(data) {
   activeTest.schedule(100);
 }
 
+function writeParameter(data) {
+  // A saved address is pinned to this Live object before playback.
+  var target = object(data.parameterId);
+  if (Number(target.id) !== data.parameterId || target.type !== "DeviceParameter" || !canWrite(target)) throw Error("The parameter is unavailable for editing.");
+  target.set("value", requestedValue(target, data.value));
+}
+
 function request(json) {
   var data;
   try {
     data = JSON.parse(json);
     if (!ready) init();
     if (!ready) throw Error("Open the bridge as a device in a Live Set.");
-    if (data.op === "hello") reply(data.target, { protocol: 2, device: ownDevice, liveCatalog: true });
+    if (data.op === "hello") reply(data.target, { protocol: 2, device: ownDevice, liveCatalog: true, batchWrites: true });
     else if (data.op === "tracks") reply(data.target, tracks());
     else if (data.op === "deviceNames") reply(data.target, trackDevices(data.track).map(function (entry) { return entry.name; }));
     else if (data.op === "parameters") reply(data.target, readParameters(data.track, data.device, data.start));
@@ -261,12 +268,18 @@ function request(json) {
       var parameter = addressedParameter(data);
       reply(data.target, { id: Number(parameter.id), value: Number(scalar(parameter, "value")) });
     } else if (data.op === "set") {
-      // The server pins Live's object ID after resolving the saved address. Never
-      // resolve a realtime write to a different object if the track has moved.
-      var target = object(data.parameterId);
-      if (Number(target.id) !== data.parameterId || target.type !== "DeviceParameter" || !canWrite(target)) throw Error("The parameter is unavailable for editing.");
-      target.set("value", requestedValue(target, data.value));
+      writeParameter(data);
       reply(data.target, true);
+    } else if (data.op === "setBatch") {
+      var errors = data.writes.map(function (write) {
+        try {
+          writeParameter(write);
+          return null;
+        } catch (error) {
+          return error.message;
+        }
+      });
+      reply(data.target, errors);
     } else if (data.op === "listen") {
       observeParameter(data);
       reply(data.target, true);

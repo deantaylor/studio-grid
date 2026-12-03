@@ -335,10 +335,12 @@ test("Max for Live reads assigned targets on binding and layout changes and rece
   callbacks.onValue([0, 0, 2, 20]);
   callbacks.onValue([...target, 30]); // The initial subscription response arrives after the first write.
   assert.equal(controller.write(lane(), 50, { kind: "intermediate" }), false);
-  assert.equal(controller.write(lane(), 90, { kind: "boundary" }), true);
+  assert.equal(controller.write(lane(), 90, { kind: "boundary" }), false);
   now += 1500;
   callbacks.onValue([...target, 70]); // Live can report an older lock after the usual echo window.
   acknowledgements[0]();
+  assert.equal(controller.write(lane(), 90, { kind: "boundary", noteDeadline: true, targetAtMs: performance.timeOrigin + now - 20 }), false);
+  assert.equal(controller.write(lane(), 90, { kind: "boundary" }), true);
   acknowledgements[1]();
   callbacks.onValue([...target, 90]);
   assert.equal(lane().live.value, 30);

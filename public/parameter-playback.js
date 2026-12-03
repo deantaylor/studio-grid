@@ -18,7 +18,7 @@ const traversalKey = (track, swing) => JSON.stringify([
 export class ParameterPlayback {
   constructor({
     send, sendG2 = () => false, sendG1 = () => false, sendLive = () => false, now, available, invalidate, report,
-    intermediateIntervalMs = INTERMEDIATE_INTERVAL_MS,
+    enabled = true, intermediateIntervalMs = INTERMEDIATE_INTERVAL_MS,
     portIntermediatesPerSecond = PORT_INTERMEDIATES_PER_SECOND
   }) {
     this.now = now;
@@ -29,6 +29,7 @@ export class ParameterPlayback {
     this.intermediateIntervalMs = intermediateIntervalMs;
     this.portIntermediatesPerSecond = portIntermediatesPerSecond;
     this.owner = false;
+    this.enabled = enabled;
     this.tracks = [];
     this.entries = new Map();
     this.validated = new Set();
@@ -75,7 +76,7 @@ export class ParameterPlayback {
     }
     let sentAt;
     try {
-      sentAt = this.send(lane.outId, bytes)?.at;
+      sentAt = this.send(lane.outId, bytes, { kind })?.at;
     } catch {
       this.failedWrite(lane, "MIDI transmission failed");
       return false;
@@ -122,6 +123,12 @@ export class ParameterPlayback {
       this.validated.clear();
       for (const key of this.entries.keys()) this.engine.suspend(key);
     }
+  }
+
+  setEnabled(enabled) {
+    if (this.enabled === enabled) return;
+    this.enabled = enabled;
+    if (!enabled) this.reset();
   }
 
   releaseAdapter(adapter) {
@@ -215,7 +222,7 @@ export class ParameterPlayback {
   visit({ page, pattern, step, length, hasNote, tick, baseTick, stepTicks, swingTicks, firstStepTicks = stepTicks,
     occurrenceId, pairedOccurrenceId, targetAtMs, noteDeadline }) {
     const track = this.tracks[page];
-    if (!this.owner || !track || track.stopped || pattern !== track.pattern) return;
+    if (!this.enabled || !this.owner || !track || track.stopped || pattern !== track.pattern) return;
     const positionAfter = (distance) => baseTick + firstStepTicks + (distance - 1) * stepTicks +
       (((step + distance) % length) % 2 ? swingTicks : 0);
     const context = occurrenceId == null ? undefined : { occurrenceId, pairedOccurrenceId, targetAtMs, noteDeadline };
@@ -229,7 +236,7 @@ export class ParameterPlayback {
   }
 
   sample(position) {
-    if (this.owner && Number.isFinite(position)) this.engine.sample(position);
+    if (this.enabled && this.owner && Number.isFinite(position)) this.engine.sample(position);
   }
 
   refreshPorts() {

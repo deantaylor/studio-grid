@@ -1,4 +1,20 @@
-const { contextBridge, ipcRenderer } = require("electron");
+const { contextBridge, ipcRenderer, webFrame } = require("electron");
+
+// Style the desktop window chrome without changing the browser version.
+webFrame.insertCSS(`
+  html, body { scrollbar-width: none !important; }
+  html::-webkit-scrollbar, body::-webkit-scrollbar { display: none !important; }
+  body::before {
+    content: "";
+    position: fixed;
+    inset: 0 0 auto;
+    height: 28px;
+    z-index: 10000;
+    background: var(--bg, #151515);
+    -webkit-app-region: drag;
+    user-select: none;
+  }
+`, { cssOrigin: "user" });
 
 contextBridge.exposeInMainWorld("electronAPI", {
   resizeForScale: (scale) => ipcRenderer.send("ui-scale-changed", scale),

@@ -1,6 +1,8 @@
 import dgram from "node:dgram";
 
 const HOST = "127.0.0.1";
+const LEGACY_WRITE_LIMIT = 8;
+const BATCH_SIZE = 40;
 
 export class MaxForLiveBridge {
   constructor({ port = 11002, onValue = () => {}, onLayout = () => {} } = {}) {
@@ -10,6 +12,9 @@ export class MaxForLiveBridge {
     this.socket = dgram.createSocket("udp4");
     this.pending = new Map();
     this.targets = new Map();
+    this.legacyPages = new Map();
+    this.writesInFlight = 0;
+    this.batches = new Map();
     this.next = 0;
     this.socket.on("message", (bytes, remote) => {
       if (remote.address !== HOST || remote.port !== this.port) return;
@@ -58,6 +63,7 @@ export class MaxForLiveBridge {
     if (this.device != null && this.device !== details.device) throw new Error("The Live device changed.");
     this.device = details.device;
     this.liveCatalog = details.liveCatalog === true;
+    this.batchWrites = details.batchWrites === true;
     return "2";
   }
 
@@ -109,9 +115,15 @@ export class MaxForLiveBridge {
   async parameterDetails(address) {
     if (this.liveCatalog) return this.readTarget("parameterDetails", address);
     const [track, device, parameter] = address;
-    // The original frozen v2 device can start its parameter page at the assigned index.
-    const { parameters } = await this.request("parameters", { track, device, start: parameter });
-    const details = parameters[0];
+    // Share parameter pages across assignments to the same device on the original frozen bridge.
+    const start = parameter - parameter % 48;
+    const key = [track, device, start].join("/");
+    if (!this.legacyPages.has(key)) {
+      this.legacyPages.set(key, this.request("parameters", { track, device, start })
+        .finally(() => this.legacyPages.delete(key)));
+    }
+    const { parameters } = await this.legacyPages.get(key);
+    const details = parameters[parameter - start];
     if (!details || details.index !== parameter) throw new Error("The Live parameter is no longer available.");
     const { value } = await this.readTarget("value", address);
     return { ...details, value };
@@ -119,11 +131,49 @@ export class MaxForLiveBridge {
 
   async parameterValue(address) { return [(await this.readTarget("value", address)).value]; }
 
-  setParameter(address, value, completed) {
+  setParameter(address, value, completed, { kind } = {}) {
     const parameterId = this.targets.get(address.join("/"));
     if (this.closed || !parameterId) return false;
-    this.request("set", { parameterId, value }).then(() => completed?.(), (error) => completed?.(error));
+    const timed = kind && kind !== "restore";
+    const slide = kind === "intermediate";
+    const write = { parameterId, value };
+    if (timed && this.batchWrites) return this.queueBatch(slide ? "slide" : "step", write, completed);
+
+    // Keep room for step boundaries while slides are active. A missed step never
+    // queues behind a slow reply and arrives during a later step.
+    if (timed && this.writesInFlight >= (slide ? LEGACY_WRITE_LIMIT / 2 : LEGACY_WRITE_LIMIT)) return false;
+    this.writesInFlight++;
+    this.request("set", write).then(() => completed?.(), (error) => completed?.(error))
+      .finally(() => { this.writesInFlight--; });
     return true;
+  }
+
+  queueBatch(group, write, completed) {
+    let batch = this.batches.get(group);
+    if (!batch) {
+      batch = { writes: [], callbacks: [] };
+      this.batches.set(group, batch);
+      queueMicrotask(() => this.flushBatch(group, batch));
+    }
+    if (batch.sent || batch.writes.length >= BATCH_SIZE) return false;
+    batch.writes.push(write);
+    batch.callbacks.push(completed);
+    return true;
+  }
+
+  async flushBatch(group, batch) {
+    batch.sent = true;
+    let errors;
+    try {
+      errors = await this.request("setBatch", { writes: batch.writes });
+      if (!Array.isArray(errors) || errors.length !== batch.writes.length) throw new Error("Invalid Max for Live batch reply.");
+    } catch (error) {
+      errors = batch.writes.map(() => error.message);
+    }
+    this.batches.delete(group);
+    batch.callbacks.forEach((completed, index) => {
+      completed?.(errors[index] ? new Error(errors[index]) : undefined);
+    });
   }
 
   listenParameter(address, enabled) {

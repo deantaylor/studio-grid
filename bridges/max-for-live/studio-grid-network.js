@@ -5,13 +5,19 @@ const host = "127.0.0.1";
 const socket = dgram.createSocket("udp4");
 const pending = new Map();
 let next = 0;
-const operations = new Set(["hello", "tracks", "deviceNames", "parameters", "parameterDetails", "watchLayout", "value", "set", "listen", "test", "unlistenAll"]);
+const operations = new Set(["hello", "tracks", "deviceNames", "parameters", "parameterDetails", "watchLayout", "value", "set", "setBatch", "listen", "test", "unlistenAll"]);
 const index = (value) => Number.isSafeInteger(value) && value >= 0;
+
+function validWrite(write) {
+  return index(write?.parameterId) && write.parameterId > 0 && Number.isFinite(write.value);
+}
 
 function valid(request) {
   if (!Number.isSafeInteger(request?.id) || !operations.has(request.op)) return false;
   if (["hello", "tracks", "watchLayout", "unlistenAll"].includes(request.op)) return true;
-  if (request.op === "set") return index(request.parameterId) && request.parameterId > 0 && Number.isFinite(request.value);
+  if (request.op === "set") return validWrite(request);
+  if (request.op === "setBatch") return Array.isArray(request.writes) && request.writes.length > 0 &&
+    request.writes.length <= 40 && request.writes.every(validWrite);
   if (!index(request.track)) return false;
   if (request.op === "deviceNames") return true;
   if (!index(request.device)) return false;

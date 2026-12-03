@@ -32,6 +32,7 @@ let disconnectNordG2 = () => {};
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const BASE_WIDTH = 1080;
 const BASE_HEIGHT = 690;
+const WINDOW_BACKGROUND = "#151515";
 const SETS_DIR_PARTS = ["studio-grid", "sets"];
 
 function buildAppMenu() {
@@ -231,6 +232,11 @@ function createWindow() {
   const win = new BrowserWindow({
     width: BASE_WIDTH,
     height: BASE_HEIGHT,
+    backgroundColor: WINDOW_BACKGROUND,
+    titleBarStyle: "hidden",
+    ...(process.platform !== "darwin" && {
+      titleBarOverlay: { color: WINDOW_BACKGROUND, symbolColor: "#e6e1d4", height: 28 }
+    }),
     show: false,
     useContentSize: true,
     resizable: false,

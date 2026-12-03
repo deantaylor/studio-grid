@@ -21,11 +21,12 @@ export function liveG2Target(patch, lane) {
 
 // Playback uses discovered patch context and incoming parameter changes.
 export class NordG2Playback {
-  constructor({ connect, report, trace = () => {}, allowSlide = () => true }) {
+  constructor({ connect, report, trace = () => {}, allowSlide = () => true, allowWrite = () => true }) {
     this.connect = connect;
     this.report = report;
     this.trace = trace;
     this.allowSlide = allowSlide;
+    this.allowWrite = allowWrite;
     this.pending = new Map();
     this.owned = new Map();
     this.epochs = new Map();
@@ -157,6 +158,7 @@ export class NordG2Playback {
   }
 
   pump() {
+    if (!this.allowWrite()) this.pending.clear();
     if (this.operation) return;
     const restoring = [...this.owned.values()].some(({ restore }) => restore);
     const finish = () => {
@@ -199,7 +201,7 @@ export class NordG2Playback {
       }
       if (failures.length) throw new Error(failures.join(" "));
       while (this.pending.size) {
-        if ([...this.owned.values()].some(({ restore }) => restore)) break;
+        if (!this.allowWrite() || [...this.owned.values()].some(({ restore }) => restore)) break;
         const idleMs = performance.now() - this.lastWriteAt;
         if (idleMs >= G2_USB_WRITE_PAUSE_MS) this.burstWrites = 0;
         // Keep the four-write limit across pump runs without pausing after every partial burst.

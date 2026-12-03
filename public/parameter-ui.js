@@ -107,7 +107,7 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
   }).observe(reveal);
 
   function edit(target, changes) {
-    send({ type: "set_parameter_step", ...target, ...changes });
+    if (laneAt(target)) send({ type: "set_parameter_step", ...target, ...changes });
   }
 
   function targetAt(index) {
@@ -177,7 +177,7 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
     };
     row.append(number, wrap, clear);
     assignmentList.append(row);
-    buildSelect(picker);
+    buildSelect(picker, { searchLabel: "Search parameters" });
     return { number, picker, clear };
   });
   const laneButtons = Array.from({ length: PARAMETER_LANE_COUNT }, (_, index) => {
@@ -197,14 +197,14 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
     button.type = "button";
     button.className = "parameter-step";
     button.append(document.createElement("span"));
-    let adjusted = false;
-    let adjustedClickSequence = false;
+    let lastRelease = null;
+    let previousRelease = null;
     button.onpointerdown = (event) => {
-      if (event.button !== 0 || pointer) return;
-      adjusted = false;
+      const target = targetAt(index);
+      if (event.button !== 0 || pointer || button.disabled || !laneAt(target)) return;
       const absolute = event.metaKey || event.ctrlKey;
       if (absolute) event.preventDefault();
-      pointer = { id: event.pointerId, button, target: targetAt(index), y: event.clientY, absolute };
+      pointer = { id: event.pointerId, button, target, y: event.clientY, absolute };
       button.setPointerCapture(event.pointerId);
     };
     button.onpointermove = (event) => {
@@ -215,8 +215,9 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
       updatePointer(event, button);
       const { target, value } = pointer;
       pointer = null;
-      adjusted = value !== undefined;
-      if (adjusted) {
+      previousRelease = lastRelease;
+      lastRelease = { ...target, adjusted: value !== undefined };
+      if (lastRelease.adjusted) {
         edit(target, { lock: value });
         render();
       }
@@ -226,20 +227,20 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
       pointer = null;
       render();
     };
-    button.onclick = (event) => {
-      adjustedClickSequence = adjusted || (event.detail === 2 && adjustedClickSequence);
-    };
     button.ondblclick = () => {
-      if (adjustedClickSequence) return;
+      const releases = [previousRelease, lastRelease];
+      previousRelease = lastRelease = null;
       const target = targetAt(index);
-      const lane = laneAt(target);
-      const lock = button.classList.contains("locked") ? null : parameterValue(lane, lane?.baseline?.value ?? 0);
-      edit(target, { lock });
+      if (releases.some((release) => release && (release.adjusted ||
+          release.page !== target.page || release.pattern !== target.pattern ||
+          release.lane !== target.lane || release.step !== target.step))) return;
+      const step = playback.tracks[target.page]?.steps[target.pattern]?.[target.lane]?.[target.step];
+      if (!button.disabled && step?.lock != null) edit(target, { lock: null });
     };
     button.oncontextmenu = (event) => {
       event.preventDefault();
       event.stopPropagation();
-      openStepMenu(button, index);
+      if (!button.disabled && laneAt(targetAt(index))) openStepMenu(button, index);
     };
     button.onkeydown = (event) => {
       event.stopPropagation();
@@ -260,9 +261,10 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
 
   columns.addEventListener("wheel", (event) => {
     if (!pointer || !event.deltaY) return;
-    event.preventDefault();
     const { button, target } = pointer;
     const lane = laneAt(target);
+    if (!lane || button.disabled) return;
+    event.preventDefault();
     pointer.wheeled = true;
     const value = Number(button.dataset.value || lane?.native?.min || 0);
     pointer.value = parameterValue(lane, value + Math.sign(event.deltaY));
@@ -274,7 +276,7 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
     menu.hidden = true;
   };
   conditionsMenu.onclick = () => {
-    if (context) editTrig(context.target);
+    if (context && laneAt(context.target)) editTrig(context.target);
     menu.hidden = true;
   };
   document.addEventListener("pointerdown", (event) => {
@@ -311,6 +313,11 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
     const target = laneTarget(page, selected);
     const track = playback.tracks[target.page];
     const lane = track?.lanes[target.lane];
+    if (!lane) {
+      pointer = null;
+      context = null;
+      menu.hidden = true;
+    }
     const laneStatus = playback.status(target.page, target.lane);
     const baseline = lane?.baseline?.value;
     const displayedBaseline = lane?.adapter === "live" && lane.live
@@ -345,15 +352,16 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
       const abs = bar * 16 + index;
       const step = steps?.[abs];
       const locked = step?.lock != null;
-      const disabled = abs >= length;
+      const inPattern = abs < length;
+      const disabled = !inPattern || !lane;
       if (button.disabled !== disabled) button.disabled = disabled;
-      const sliding = locked && !!step.slide && !disabled;
+      const sliding = locked && !!step.slide && inPattern;
       const conditional = locked && !!track?.trigs?.[pattern]?.[abs];
       button.classList.toggle("trig-conditioned", conditional);
       button.classList.toggle("sliding", sliding);
-      button.classList.toggle("playing", !disabled && index === playheadColumn);
+      button.classList.toggle("playing", inPattern && index === playheadColumn);
       const value = locked ? parameterValue(lane, step.lock) : baseline;
-      const title = `Step ${abs + 1}, ${locked ? `lock ${value}` : baselineLabel}${sliding ? ", slide" : ""}${conditional ? ", conditional" : ""}`;
+      const title = `Step ${abs + 1}, ${!lane ? "lane unassigned" : locked ? `lock ${value}` : baselineLabel}${sliding ? ", slide" : ""}${conditional ? ", conditional" : ""}`;
       if (button.title !== title) {
         button.title = title;
         button.setAttribute("aria-label", title);
@@ -362,8 +370,10 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
     });
   }
 
-  toggle.onclick = () => {
-    const expanded = reveal.inert;
+  toggle.onclick = () => send({ type: "set_parameter_playback_enabled", enabled: reveal.inert });
+
+  function setExpanded(expanded) {
+    if (reveal.inert === !expanded) return;
     if (!expanded) {
       if (reveal.contains(document.activeElement) || document.activeElement === menu) toggle.focus();
       menu.hidden = true;
@@ -372,7 +382,7 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
     reveal.inert = !expanded;
     toggle.setAttribute("aria-expanded", String(expanded));
     render();
-  };
+  }
 
   function syncInputListening() {
     listen({ armed: learning, inputId: feedback?.inputId });
@@ -913,7 +923,9 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
   };
 
   return {
-    render, updateStatus, open,
+    render,
+    setExpanded,
+    updateStatus, open,
     adapterConnected: (adapter) => adapter === "live" ? ableton.connected() : adapter === "g1" ? g1.connected() : adapter === "g2" && g2Authorized,
     refreshG1: g1.read,
     resolveG1: g1.resolve,

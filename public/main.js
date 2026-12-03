@@ -21,21 +21,48 @@ let midiParameterStepTime;
 let midiParameterVisit;
 let parameterConfig;
 const parameterInputs = new Map();
+const queuedParameterTimes = new WeakMap();
+const queuedParameterRestores = new WeakMap();
+
+function parameterOutputTime(out, kind) {
+  const now = performance.now();
+  // Web MIDI may already have a lock queued. Its default must follow it on the wire.
+  return kind === "restore" ? Math.max(now, (queuedParameterTimes.get(out) ?? -Infinity) + 0.1) : midiParameterStepTime ?? now;
+}
+
+function trackParameterOutput(out, at, restore) {
+  const now = performance.now();
+  if (!out || at <= now) return;
+  queuedParameterTimes.set(out, Math.max(at, queuedParameterTimes.get(out) ?? 0));
+  if (restore) {
+    const pending = (queuedParameterRestores.get(out) ?? []).filter((entry) => entry.at > now);
+    pending.push({ at, restore });
+    queuedParameterRestores.set(out, pending);
+  }
+}
+
 const parameterPlayback = new ParameterPlayback({
+  enabled: false,
   now: () => performance.now(),
   available: (id) => midiAccess?.outputs.get(id)?.state === "connected",
-  send: (id, bytes) => {
+  send: (id, bytes, { kind }) => {
     const out = midiAccess?.outputs.get(id);
     if (out?.state !== "connected") throw new Error("MIDI output disconnected");
-    const at = midiParameterStepTime ?? performance.now();
-    sendMIDISafe(out, bytes, at, { keepTimestamp: midiParameterStepTime != null, event: midiParameterVisit });
+    const at = parameterOutputTime(out, kind);
+    const event = midiParameterVisit;
+    const keepTimestamp = midiParameterStepTime != null;
+    const write = (time) => sendMIDISafe(out, bytes, time, { keepTimestamp, event });
+    write(at);
+    trackParameterOutput(out, at, kind === "restore" ? write : null);
     return { at };
   },
-  sendG1(lane, value) {
-    const at = midiParameterStepTime;
-    if (!parameterUI?.writeG1(lane, value, at)) return false;
-    const out = parameterUI.g1Output();
-    if (at != null) rememberQueuedOutput(out, at);
+  sendG1(lane, value, { kind }) {
+    const out = parameterUI?.g1Output();
+    const at = parameterOutputTime(out, kind);
+    const write = (time) => parameterUI?.writeG1(lane, value, time);
+    if (!write(at)) return false;
+    trackParameterOutput(out, at, kind === "restore" ? write : null);
+    rememberQueuedOutput(out, at);
     lockTrace?.record("midi-submit", { adapter: "g1", port: out?.id, occurrenceId: midiParameterVisit?.occurrenceId,
       pairedOccurrenceId: midiParameterVisit?.pairedOccurrenceId,
       targetAtMs: performance.timeOrigin + (at ?? performance.now()), bytes: 12, value, laneId: lane.id });
@@ -385,17 +412,33 @@ function updateCustomSelect(select) {
   trigger.disabled = select.disabled;
 }
 
+function filterCustomSelect({ search, listbox, noResults }) {
+  const terms = search.value.toLowerCase().trim().split(/\s+/).filter(Boolean);
+  let matches = 0;
+  for (const option of listbox.querySelectorAll(".custom-select-option")) {
+    option.hidden = terms.length > 0 && (!option.dataset.value ||
+      !terms.every((term) => option.dataset.search.includes(term)));
+    if (!option.hidden) matches++;
+  }
+  for (const group of listbox.querySelectorAll('[role="group"]')) {
+    group.hidden = !group.querySelector(".custom-select-option:not([hidden])");
+  }
+  noResults.hidden = matches > 0;
+  if (terms.length) listbox.scrollTop = 0;
+}
+
 function rebuildCustomSelect(select) {
   const custom = select.__customSelect;
   if (!custom) return;
-  const { menu } = custom;
-  menu.innerHTML = "";
-  function appendOption(opt, container) {
+  const { listbox, search } = custom;
+  listbox.replaceChildren();
+  function appendOption(opt, container, groupLabel = "") {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "custom-select-option";
     btn.textContent = opt.textContent;
     btn.dataset.value = opt.value;
+    if (search) btn.dataset.search = `${groupLabel} ${opt.textContent}`.toLowerCase();
     btn.setAttribute("role", "option");
     btn.dataset.clickOnUp = "true";
     if (opt.disabled || (opt.parentElement.tagName === "OPTGROUP" && opt.parentElement.disabled)) {
@@ -406,7 +449,7 @@ function rebuildCustomSelect(select) {
       if (select.disabled || btn.disabled) return;
       select.value = opt.value;
       select.dispatchEvent(new Event("change", { bubbles: true }));
-      if (menu.contains(document.activeElement) && !custom.trigger.disabled) custom.trigger.focus();
+      if (custom.menu.contains(document.activeElement) && !custom.trigger.disabled) custom.trigger.focus();
       closeCustomSelect(select);
     };
     container.appendChild(btn);
@@ -421,12 +464,13 @@ function rebuildCustomSelect(select) {
       heading.textContent = entry.label;
       heading.setAttribute("aria-hidden", "true");
       group.appendChild(heading);
-      for (const option of entry.children) appendOption(option, group);
-      menu.appendChild(group);
+      for (const option of entry.children) appendOption(option, group, entry.label);
+      listbox.appendChild(group);
     } else if (entry.tagName === "OPTION") {
-      appendOption(entry, menu);
+      appendOption(entry, listbox);
     }
   }
+  if (search) filterCustomSelect(custom);
   updateCustomSelect(select);
 }
 
@@ -435,7 +479,13 @@ function closeCustomSelect(select) {
   if (!wrap) return;
   wrap.classList.remove("is-open");
   const custom = select.__customSelect;
-  if (custom) custom.trigger.setAttribute("aria-expanded", "false");
+  if (custom) {
+    custom.trigger.setAttribute("aria-expanded", "false");
+    if (custom.search?.value) {
+      custom.search.value = "";
+      filterCustomSelect(custom);
+    }
+  }
 }
 
 function closeAllCustomSelects() {
@@ -455,6 +505,11 @@ function openCustomSelect(select) {
   const rect = custom.trigger.getBoundingClientRect();
   if (rect.bottom + menuHeight > window.innerHeight && rect.top - menuHeight > 0) {
     wrap.classList.add("opens-up");
+  }
+  if (custom.search) {
+    custom.listbox.scrollTop = 0;
+    custom.search.focus();
+    return;
   }
   const selected = custom.menu.querySelector(".custom-select-option.is-selected:not(:disabled)") ||
     custom.menu.querySelector(".custom-select-option:not(:disabled)");
@@ -485,7 +540,8 @@ function handleCustomSelectKeydown(e, select) {
 }
 
 function handleCustomSelectMenuKeydown(e, select) {
-  const options = Array.from(e.currentTarget.querySelectorAll(".custom-select-option:not(:disabled)"));
+  const { search } = select.__customSelect;
+  const options = Array.from(e.currentTarget.querySelectorAll(".custom-select-option:not(:disabled):not([hidden])"));
   const currentIndex = options.findIndex((el) => el === document.activeElement);
   if (e.key === "ArrowDown") {
     e.preventDefault();
@@ -493,16 +549,20 @@ function handleCustomSelectMenuKeydown(e, select) {
     if (next) next.focus();
   } else if (e.key === "ArrowUp") {
     e.preventDefault();
-    const prev = options[Math.max(0, currentIndex - 1)] || options[options.length - 1];
-    if (prev) prev.focus();
+    if (search && currentIndex === 0) search.focus();
+    else (currentIndex < 0 && search ? options.at(-1) : options[Math.max(0, currentIndex - 1)])?.focus();
+  } else if (search && e.target === search && e.key === "Enter") {
+    e.preventDefault();
+    if (search.value.trim() && options.length === 1) options[0].click();
   } else if (e.key === "Escape") {
     e.preventDefault();
+    e.stopPropagation();
     closeCustomSelect(select);
     select.__customSelect?.trigger.focus();
   }
 }
 
-function buildCustomSelect(select) {
+function buildCustomSelect(select, { searchLabel } = {}) {
   const wrap = select.closest(".select-wrap");
   if (!wrap || wrap.classList.contains("custom-select")) return;
   wrap.classList.add("custom-select");
@@ -515,7 +575,27 @@ function buildCustomSelect(select) {
   trigger.setAttribute("aria-expanded", "false");
   const menu = document.createElement("div");
   menu.className = "custom-select-menu";
-  menu.setAttribute("role", "listbox");
+  let listbox = menu;
+  let search, noResults;
+  if (searchLabel) {
+    menu.classList.add("is-searchable");
+    search = document.createElement("input");
+    search.type = "search";
+    search.className = "custom-select-search";
+    search.placeholder = searchLabel;
+    search.setAttribute("aria-label", searchLabel);
+    search.autocomplete = "off";
+    search.spellcheck = false;
+    listbox = document.createElement("div");
+    listbox.className = "custom-select-results";
+    noResults = document.createElement("div");
+    noResults.className = "custom-select-no-results";
+    noResults.setAttribute("role", "status");
+    noResults.textContent = "No matching parameters";
+    menu.append(search, listbox, noResults);
+    search.addEventListener("input", () => filterCustomSelect(select.__customSelect));
+  }
+  listbox.setAttribute("role", "listbox");
   wrap.appendChild(trigger);
   wrap.appendChild(menu);
   let fieldLabel;
@@ -528,7 +608,7 @@ function buildCustomSelect(select) {
     caret.setAttribute("aria-hidden", "true");
     wrap.appendChild(caret);
   }
-  select.__customSelect = { trigger, menu, fieldLabel };
+  select.__customSelect = { trigger, menu, fieldLabel, listbox, search, noResults };
   customSelects.add(select);
   rebuildCustomSelect(select);
   trigger.addEventListener("click", (e) => {
@@ -1027,6 +1107,7 @@ const NOTE_SCROLLBAR_THUMB_FRACTION = 1 / 5;
 let noteViewOffsets = Array.from({ length: 9 }, () => 0);
 const noteViewPitches = Array.from({ length: 9 }, () => []);
 let noteScrollbarDrag = null;
+let noteGridDrag = null;
 
 function resetOctaveOverlayUI() {
   if (octaveAnchorPress) clearTimeout(octaveAnchorPress.timer);
@@ -1070,6 +1151,7 @@ const NON_DIRTY_WS_TYPES = new Set([
   "clockTicks",
   "prepare_step",
   "native_parameter_deadline",
+  "set_parameter_playback_enabled",
   "lock_trace_enable",
   "lock_trace_batch",
   "external_tempo",
@@ -1188,6 +1270,7 @@ let pendingTransportRequest = null;
 let nextTransportRequest = 0;
 let uiScale = 1; //default Scale UI
 let uiScaleInitialized = false;
+let parameterWindowSize = null;
 // pattern lengths not tracked client-side
 let barViews = Array.from({ length: 9 }, () => Array(9).fill(0));
 let barPlayheads = Array.from({ length: 9 }, () => Array(9).fill(null));
@@ -2124,6 +2207,9 @@ function connectWS() {
       renderFrame(frames[currentPage]);
       parameterUI?.updateStatus();
       showUnavailableLiveTarget();
+    } else if (msg.type === "parameter_playback_enabled") {
+      parameterPlayback.setEnabled(msg.enabled);
+      parameterUI?.setExpanded(msg.enabled);
     } else if (msg.type === "parameter_output_owner") {
       parameterPlayback.owner = true;
       if (parameterConfig) configureParameterPlayback(parameterConfig);
@@ -2538,6 +2624,7 @@ function startInternalClockLoop() {
 function stepLookaheadMs() {
   const active = (adapter) => parameterConfig?.tracks.some((track) =>
     track?.device.adapter === adapter && !track.stopped && track.lanes.some((lane) => lane?.live));
+  if (!parameterPlayback.enabled) return STEP_LOOKAHEAD_MS;
   return stepLookaheadForLockLeadMs(Math.max(active("g2") ? g2LockLeadMs : 0, active("live") ? liveLockLeadMs : 0));
 }
 
@@ -2631,6 +2718,7 @@ function linkParameterStepNotes(events) {
   const notes = new Map();
   for (const event of events) {
     if (event.type === "parameter_step") {
+      if (!parameterPlayback.enabled) continue;
       const track = parameterPlayback.tracks[event.page];
       if (event.nativeVisitId != null || track?.lanes.some((lane, index) =>
         lane && (!lane.native || lane.adapter === "g1") && parameterPlayback.status(event.page, index).valid)) {
@@ -2676,7 +2764,7 @@ function scheduleMidiEvent(evt, targetTimeSec) {
     updateStats(clockDebug.targetLead, audioTimeToPerfMs(targetTimeSec) - performance.now());
   }
   if (evt.type === "parameter_step") {
-    if (running) {
+    if (running && parameterPlayback.enabled) {
       const step = evt.noteStep;
       if (step) {
         if (step.midiTime == null) {
@@ -2755,7 +2843,16 @@ function panicAll() {
   midiFlushGeneration++;
   const now = performance.now();
   for (const [out, until] of queuedMidiOutputs) {
-    if (until > now && out.state === "connected") out.clear?.();
+    if (until > now && out.state === "connected") {
+      out.clear?.();
+      queuedParameterTimes.delete(out);
+      const restores = queuedParameterRestores.get(out);
+      queuedParameterRestores.delete(out);
+      for (const { at, restore } of restores ?? []) {
+        if (at <= now) continue;
+        try { restore(now); } catch { log("MIDI output disconnected during default restoration"); }
+      }
+    }
   }
   queuedMidiOutputs.clear();
   lastScheduledNoteOff.clear();
@@ -2953,6 +3050,7 @@ function updateGridNoteCursor() {
     && ((hit.x * (CELL_SIZE + CELL_GAP) + CELL_SIZE) - hit.relX) * hit.scaleX <= CHAIN_HANDLE_WIDTH_PX;
   canvas.classList.toggle("chain-handle-hover", handle);
   canvas.classList.toggle("note-cell-hover", editable && !handle);
+  canvas.classList.toggle("note-grid-grab", !gridPointerActive && canScrollNoteView() && hit?.inBounds && !hit.inCell);
 }
 
 function chainShorteningPreview() {
@@ -6014,6 +6112,7 @@ function clearSelection() {
 }
 
 function cancelSelectionActions() {
+  finishNoteGridDrag();
   selectionBoxActive = false;
   selectionDragActive = false;
   selectionRenderOffset = null;
@@ -6601,6 +6700,7 @@ function previewGridNoteDrag(press, hit) {
 }
 
 function beginGridPointer(e) {
+  if (e.button === 0) canvas.focus({ preventScroll: true });
   gridPointerActive = true;
   gridPointerId = e.pointerId;
   updateGridNoteCursor();
@@ -6617,6 +6717,56 @@ function beginGridPointer(e) {
   octaveControls.style.display = "none";
   microControls.style.display = "none";
 }
+
+function startNoteGridDrag(event, hit) {
+  if (!canScrollNoteView() || gridPointerActive || octaveAnchorPress || event.shiftKey ||
+      event.metaKey || event.ctrlKey || event.altKey || !(hit.scaleY > 0)) return false;
+  beginGridPointer(event);
+  noteGridDrag = {
+    page: currentPage,
+    startY: event.clientY,
+    offset: noteViewOffsets[currentPage] || 0,
+    rowHeight: (CELL_SIZE + CELL_GAP) * hit.scaleY
+  };
+  canvas.classList.add("note-grid-drag");
+  event.preventDefault();
+  return true;
+}
+
+function moveNoteGridDrag(event) {
+  const { page, startY, offset, rowHeight } = noteGridDrag;
+  if (page !== currentPage || !canScrollNoteView()) {
+    finishNoteGridDrag();
+    return;
+  }
+  const rows = (event.clientY - startY) / rowHeight;
+  setNoteViewOffsetFromUI(offset + Math.sign(rows) * Math.round(Math.abs(rows)));
+}
+
+function finishNoteGridDrag() {
+  if (!noteGridDrag) return;
+  const pointer = gridPointerId;
+  noteGridDrag = null;
+  gridPointerActive = false;
+  gridPointerId = null;
+  canvas.classList.remove("note-grid-drag");
+  if (pointer != null && canvas.hasPointerCapture(pointer)) canvas.releasePointerCapture(pointer);
+}
+
+document.addEventListener("pointermove", (event) => {
+  if (!noteGridDrag || event.pointerId !== gridPointerId) return;
+  if (event.pointerType === "mouse" && !(event.buttons & 1)) finishNoteGridDrag();
+  else moveNoteGridDrag(event);
+}, true);
+document.addEventListener("pointerup", (event) => {
+  if (!noteGridDrag || event.pointerId !== gridPointerId) return;
+  moveNoteGridDrag(event);
+  finishNoteGridDrag();
+  trackGridNoteHover(event);
+}, true);
+document.addEventListener("pointercancel", (event) => {
+  if (noteGridDrag && event.pointerId === gridPointerId) finishNoteGridDrag();
+}, true);
 
 function startRightSelectionIfDragged(e) {
   if (selectionBoxActive) return;
@@ -6663,6 +6813,7 @@ canvas.addEventListener("pointerdown", (e) => {
     return;
   }
   const playable = isPlayableCell(hit);
+  if (!hit.inCell && startNoteGridDrag(e, hit)) return;
   if (playable && octaveAnchors[currentPage].has(hit.y * WIDTH + hit.x)) {
     resetOctaveOverlayUI();
     const page = currentPage;
@@ -6752,7 +6903,7 @@ canvas.addEventListener("pointermove", (e) => {
     trackGridNoteHover(e);
     return;
   }
-  if (e.pointerId !== gridPointerId) return;
+  if (noteGridDrag || e.pointerId !== gridPointerId) return;
   const hit = getGridHit(e.clientX, e.clientY);
   if (rightGridPress) {
     if (!isCurrentNoteChainView(rightGridPress.view)) {
@@ -6886,6 +7037,10 @@ canvas.addEventListener("pointerup", (e) => {
 
 function cancelGridPointer(e) {
   if (e.pointerId !== gridPointerId) return;
+  if (noteGridDrag) {
+    if (e.type !== "lostpointercapture" || !(e.buttons & 1)) finishNoteGridDrag();
+    return;
+  }
   if (e.type === "lostpointercapture" && ((pendingGridNote && (e.buttons & 1)) || (rightGridPress && (e.buttons & 2)))) {
     try {
       canvas.setPointerCapture(e.pointerId);
@@ -6922,12 +7077,29 @@ canvas.addEventListener("pointerleave", () => {
   updateGridNoteCursor();
 });
 
+gridWrap.addEventListener("pointerdown", () => gridWrap.classList.add("pointer-focus"), true);
+document.addEventListener("keydown", (event) => {
+  const navigatesGrid = !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey &&
+    ["ArrowUp", "ArrowDown", "PageUp", "PageDown"].includes(event.key);
+  if (event.key === "Tab" || navigatesGrid) gridWrap.classList.remove("pointer-focus");
+}, true);
+document.addEventListener("selectstart", (event) => {
+  if (!isTextEditingTarget(event.target)) event.preventDefault();
+}, true);
+gridWrap.addEventListener("dragstart", (event) => {
+  if (!isTextEditingTarget(event.target)) event.preventDefault();
+}, true);
+
 const selectionDragRoots = [gridWrap, gridPanel, mainPanel, document.body].filter(Boolean);
 selectionDragRoots.forEach((root) => {
   root.addEventListener("pointerdown", (e) => {
     if (e.button !== 0 || patternControlActive) return;
-    if (e.target === canvas) return;
+    if (e.target === canvas || noteScrollbar.contains(e.target)) return;
     if (e.target.closest("button, input, select, textarea")) return;
+    if (root === gridWrap && startNoteGridDrag(e, getGridHit(e.clientX, e.clientY))) {
+      e.stopPropagation();
+      return;
+    }
     if (gridPanel) {
       const rect = gridPanel.getBoundingClientRect();
       const withinBand = e.clientY >= rect.top && e.clientY <= rect.bottom;
@@ -7378,16 +7550,15 @@ function applyScaleUI() {
 function fitWindowToParameterStrip() {
   if (!window.electronAPI?.resizeForScale) return;
   const shell = document.getElementById("app-shell");
-  const height = Math.max(shell.offsetHeight, BASE_WINDOW_HEIGHT);
-  window.electronAPI.resizeForScale({
-    scale: uiScale,
-    width: Math.round(BASE_WINDOW_WIDTH * uiScale),
-    height: Math.ceil(height * uiScale),
-    keepPosition: true
-  });
+  const width = Math.round(BASE_WINDOW_WIDTH * uiScale);
+  const height = Math.ceil(Math.max(shell.offsetHeight, BASE_WINDOW_HEIGHT) * uiScale);
+  if (parameterWindowSize?.width === width && parameterWindowSize?.height === height) return;
+  parameterWindowSize = { width, height };
+  window.electronAPI.resizeForScale({ scale: uiScale, width, height, keepPosition: true });
 }
 
 function applyUiScale(val) {
+  parameterWindowSize = null;
   const num = Math.max(0.75, Math.min(1.25, Number(val) || 1));
   const prev = uiScale;
   uiScale = num;
@@ -7448,10 +7619,12 @@ function adjustTranspose(delta) {
   setOctaveTranspose(Math.round((transposes[currentPage] ?? 0) / 12) + delta);
 }
 
+function canScrollNoteView() {
+  return activeUiPage !== 0 && !patternControlActive && !isomorphicModes[currentPage] && sequencerTypes[currentPage] !== "cc";
+}
+
 function setNoteViewOffsetFromUI(offset) {
-  if (patternControlActive) return;
-  const type = sequencerTypes[currentPage] || "mono";
-  if (type === "cc") return;
+  if (!canScrollNoteView()) return;
   if (ws?.readyState !== WebSocket.OPEN) return;
   const current = noteViewOffsets[currentPage] || 0;
   const next = Math.max(NOTE_VIEW_ROW_SHIFT_MIN, Math.min(NOTE_VIEW_ROW_SHIFT_MAX, Math.round(offset)));
@@ -7470,8 +7643,7 @@ function renderNoteScrollbar() {
   const rows = getStepRows();
   const offscreenPitches = noteViewPitches[currentPage].filter((pitch) => pitch < offset || pitch >= offset + rows);
   const dragging = noteScrollbarDrag?.page === currentPage;
-  const hidden = activeUiPage === 0 || isomorphicModes[currentPage] || sequencerTypes[currentPage] === "cc"
-    || (!dragging && offscreenPitches.length === 0);
+  const hidden = !canScrollNoteView() || (!dragging && offscreenPitches.length === 0);
   noteScrollbar.classList.toggle("hidden", hidden);
   if (hidden) return;
   const range = NOTE_VIEW_ROW_SHIFT_MAX - NOTE_VIEW_ROW_SHIFT_MIN;
@@ -8519,6 +8691,10 @@ function closeColorModal() {
 }
 if (colorClose) colorClose.onclick = closeColorModal;
 if (defaultColorClose) defaultColorClose.onclick = closeDefaultColorModal;
+function isTextEditingTarget(element) {
+  return !!(element?.isContentEditable || element?.closest?.("input, textarea, select"));
+}
+
 function isTypingTarget(el) {
   if (!el) return false;
   const tag = (el.tagName || "").toLowerCase();
@@ -8532,6 +8708,10 @@ document.addEventListener("keydown", (e) => {
     return;
   }
   const key = String(e.key || "").toLowerCase();
+  if ((e.metaKey || e.ctrlKey) && key === "a" && !isTextEditingTarget(e.target)) {
+    e.preventDefault();
+    return;
+  }
   if ((e.metaKey || e.ctrlKey) && key === "z" && !e.shiftKey) {
     if (isTypingTarget(e.target)) return;
     e.preventDefault();
@@ -8550,10 +8730,12 @@ document.addEventListener("keydown", (e) => {
     adjustTranspose(e.key === "ArrowUp" ? 1 : -1);
     return;
   }
-  if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
-    if (isTypingTarget(e.target)) return;
+  if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && canScrollNoteView() &&
+      ["ArrowUp", "ArrowDown", "PageUp", "PageDown"].includes(e.key)) {
+    if (isTypingTarget(e.target) || e.target.closest?.("dialog[open]")) return;
     e.preventDefault();
-    shiftNoteView(e.key === "ArrowUp" ? 1 : -1);
+    const rows = e.key.startsWith("Page") ? getStepRows() : 1;
+    shiftNoteView(e.key.endsWith("Up") ? rows : -rows);
     return;
   }
   if (e.code === "Space" || e.key === " ") {

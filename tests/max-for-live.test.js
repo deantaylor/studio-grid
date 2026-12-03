@@ -138,6 +138,22 @@ test("the companion discovers a nested parameter and reads back both the test an
   await assert.rejects(bridge.testParameter({ track: 0, device: 2, parameter: 0, value: 860 }), /without active Live automation/);
   assert.deepEqual(writes, [360, 640, 360]);
 
+  frequency.automation_state = 0;
+  const second = [1, 0, 0];
+  await bridge.parameterDetails(second);
+  const completed = (address, value) => new Promise((resolve, reject) => {
+    assert.equal(bridge.setParameter(address, value, (error) => error ? reject(error) : resolve(), { kind: "boundary" }), true);
+  });
+  const requests = [];
+  const request = bridge.request.bind(bridge);
+  bridge.request = (op, ...args) => {
+    requests.push(op);
+    return request(op, ...args);
+  };
+  await Promise.all([completed(address, 420), completed(second, 520)]);
+  assert.deepEqual(requests, ["setBatch"]);
+  assert.deepEqual(writes.slice(-2), [420, 520]);
+
   objects.set(52, { name: "Chorus", can_have_chains: 0 });
   objects.get(41).devices.push("id", 52);
   watch(["devices", "id", 51, "id", 52]);
@@ -145,4 +161,55 @@ test("the companion discovers a nested parameter and reads back both the test an
   for (let attempt = 0; !layouts.length && attempt < 50; attempt++) await delay(10);
   assert.deepEqual(layouts, ["layout"]);
   assert.equal((await bridge.deviceNames(0)).at(-1), "Instrument Rack / Synth / Chorus");
+});
+
+test("the frozen legacy bridge bounds outstanding lock writes and preserves room for note boundaries", async () => {
+  const bridge = new MaxForLiveBridge();
+  const outstanding = [];
+  bridge.request = (op, { parameterId }) => new Promise(resolve => outstanding.push({ op, parameterId, resolve }));
+  try {
+    for (let parameter = 0; parameter < 20; parameter++) bridge.targets.set(`0/0/${parameter}`, parameter + 1);
+    const send = (parameter, kind = "boundary") => bridge.setParameter([0, 0, parameter], 42, undefined, { kind });
+    for (let parameter = 0; parameter < 4; parameter++) assert.equal(send(parameter, "intermediate"), true);
+    assert.equal(send(4, "intermediate"), false);
+    for (let parameter = 5; parameter < 9; parameter++) assert.equal(send(parameter), true);
+    for (let parameter = 9; parameter < 19; parameter++) assert.equal(send(parameter), false);
+    assert.deepEqual(outstanding.map(({ parameterId }) => parameterId), [1, 2, 3, 4, 6, 7, 8, 9]);
+    outstanding[0].resolve(true);
+    await delay(0);
+    assert.equal(outstanding.length, 8, "Obsolete writes never drain later");
+    assert.equal(send(19), true);
+    assert.equal(outstanding.at(-1).parameterId, 20);
+  } finally {
+    for (const { resolve } of outstanding) resolve(true);
+    bridge.close();
+  }
+});
+
+test("the batched bridge skips new steps while an older batch is still outstanding", async () => {
+  const bridge = new MaxForLiveBridge();
+  bridge.batchWrites = true;
+  const submitted = [];
+  bridge.request = (op, { writes }) => new Promise(resolve => submitted.push({ op, writes, resolve }));
+  try {
+    bridge.targets.set("0/0/0", 1);
+    bridge.targets.set("0/0/1", 2);
+    const send = (parameter, value) => bridge.setParameter([0, 0, parameter], value, undefined, { kind: "boundary" });
+    assert.equal(send(0, 10), true);
+    assert.equal(send(1, 20), true);
+    await Promise.resolve();
+    assert.equal(submitted.length, 1);
+    assert.equal(submitted[0].op, "setBatch");
+    assert.deepEqual(submitted[0].writes, [{ parameterId: 1, value: 10 }, { parameterId: 2, value: 20 }]);
+    for (let value = 21; value <= 40; value++) assert.equal(send(1, value), false);
+    submitted[0].resolve([null, null]);
+    await Promise.resolve();
+    assert.equal(submitted.length, 1);
+    assert.equal(send(1, 60), true);
+    await Promise.resolve();
+    assert.deepEqual(submitted[1].writes, [{ parameterId: 2, value: 60 }]);
+  } finally {
+    for (const { writes, resolve } of submitted) resolve(writes.map(() => null));
+    bridge.close();
+  }
 });

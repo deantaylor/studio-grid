@@ -6,7 +6,7 @@ The bridge listens on localhost UDP port 11002. Studio Grid prefers it when conn
 
 ## Use the native device
 
-Add the frozen `Studio Grid Bridge.amxd` to a Live MIDI track. The bundled frozen device contains the original v2 scripts and works with the quieter Studio Grid playback path. To enable automatic track and device refresh and targeted reads when binding assignments, build and freeze the current source using the steps below. In Live, the frozen device was verified to start its localhost listener, expose the track catalog, and acknowledge a same-value write with feedback. A Live Set save and reopen has yet to be verified.
+Add the frozen `Studio Grid Bridge.amxd` to a Live MIDI track. The bundled frozen device contains the original v2 scripts and works with the quieter Studio Grid playback path. Studio Grid also limits outstanding playback writes when using that device. Build and freeze the current source to batch simultaneous lock writes, enable automatic track and device refresh, and read only the assigned parameter when binding. In Live, the frozen device was verified to start its localhost listener, expose the track catalog, and acknowledge a same-value write with feedback. A Live Set save and reopen has yet to be verified.
 
 ## Build the device in Max
 

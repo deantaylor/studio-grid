@@ -203,6 +203,7 @@ const nordG2Playback = new NordG2Playback({
   connect: nordG2Connection.run,
   trace: traceLock,
   allowSlide: () => !g2BoundaryImminent(G2_USB_WRITE_PAUSE_MS),
+  allowWrite: () => nativeParameterSteps.enabled,
   report: (error) => {
     for (const slot of nordG2Slots.keys()) nordG2Refresh.add(slot);
     nordG2Slots.clear();
@@ -229,6 +230,7 @@ function liveLockLeadMs() {
 const G2_NOTIFICATION_GUARD_MS = 4;
 
 const nativeParameterSteps = new ParameterPlayback({
+  enabled: false,
   now: () => performance.now(),
   available: () => false,
   invalidate(page) {
@@ -820,6 +822,7 @@ wss.on("connection", (ws, request) => {
   broadcastState(ws);
   broadcastClockStatus(ws);
   broadcastFill(ws);
+  ws.send(JSON.stringify({ type: "parameter_playback_enabled", enabled: nativeParameterSteps.enabled }));
   broadcastParameterConfig(ws);
   broadcastLedUIFrame(ws);
   ws.on("close", () => {
@@ -1551,7 +1554,15 @@ function handleClientMessage(ws, data) {
       fillLatched = !fillLatched;
       broadcastFill();
       break;
+    case "set_parameter_playback_enabled":
+      if (eventListeners.has(ws) && typeof data.enabled === "boolean" && data.enabled !== nativeParameterSteps.enabled) {
+        nativeParameterSteps.setEnabled(data.enabled);
+        if (!data.enabled) nordG2Playback.stop();
+        broadcast({ type: "parameter_playback_enabled", enabled: data.enabled });
+      }
+      break;
     case "set_parameter_step": {
+      if (!Number.isInteger(data.lane) || !state.parameterTrack(data.page)?.parameterLanes[data.lane]) break;
       const edit = {};
       if (data.lock === null || (Number.isInteger(data.lock) && data.lock >= 0 && data.lock <= 127)) edit.lock = data.lock;
       if (typeof data.slide === "boolean") edit.slide = data.slide;
@@ -2114,8 +2125,8 @@ function prepareMusicalStep(tick, { atMs, intervalMs }) {
   } finally {
     state.deferStepPresentation = false;
   }
-  const { midiEvents, parameterVisits, parameterContextChanged, changedTracks, patternSwitches, barChanges, barPlayheadChanges } =
-    step;
+  const { midiEvents, parameterContextChanged, changedTracks, patternSwitches, barChanges, barPlayheadChanges } = step;
+  const parameterVisits = nativeParameterSteps.enabled ? step.parameterVisits : [];
   if (parameterContextChanged) broadcastParameterConfig();
   const clock = {
     tick: extToIntTick(tick),

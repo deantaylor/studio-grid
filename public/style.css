@@ -205,6 +205,8 @@ html, body {
   overflow: hidden;
 }
 
+html { background-color: var(--bg); }
+
 html.full-scale {
   --scale-rows: 8;
 }
@@ -217,6 +219,14 @@ body {
   font-size: 12px;
   font-weight: 400;
   line-height: 12px;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+:is(input, textarea, [contenteditable="true"], [contenteditable="plaintext-only"]) {
+  -webkit-user-select: text;
+  user-select: text;
 }
 
 .note-label {
@@ -1235,6 +1245,10 @@ canvas#grid {
   grid-column: 2;
   touch-action: none;
 }
+canvas#grid:focus { outline: none; }
+.grid-wrap:not(.pointer-focus) canvas#grid:focus { outline: 2px solid var(--ring, currentColor); }
+canvas#grid.note-grid-grab { cursor: grab; }
+canvas#grid.note-grid-drag { cursor: grabbing; }
 canvas#grid.note-cell-hover {
   cursor: pointer;
 }
@@ -1251,6 +1265,8 @@ canvas#grid.chain-dragging {
   max-width: var(--grid-width);
   position: relative;
   margin: 0 auto var(--spacing-24);
+  touch-action: none;
+  -webkit-touch-callout: none;
 }
 .note-scrollbar {
   position: absolute;
@@ -1297,7 +1313,7 @@ canvas#grid.chain-dragging {
 .note-scrollbar:focus {
   outline: none;
 }
-.note-scrollbar:focus-visible::before {
+.grid-wrap:not(.pointer-focus) .note-scrollbar:focus::before {
   background: var(--overlay-strong);
 }
 .cc-config,
@@ -2209,7 +2225,10 @@ button.color-swatch:active {
 }
 /* studio grid styles: layout, components, grid visuals, modals, and responsive tweaks */
 
-body:has(#parameter-strip:not([hidden])) { overflow-y: auto; }
+body:has(#parameter-strip:not([hidden])) {
+  overflow-y: auto;
+  scrollbar-color: var(--muted) var(--bg);
+}
 
 #parameter-strip {
   --parameter-reveal-duration: 300ms;
@@ -2232,6 +2251,16 @@ body:has(#parameter-strip:not([hidden])) { overflow-y: auto; }
   color: var(--label);
   background: transparent;
   font-size: var(--spacing-16);
+  -webkit-tap-highlight-color: transparent;
+}
+
+#parameter-toggle:focus {
+  outline: none;
+  box-shadow: none;
+}
+
+#parameter-toggle:focus-visible i {
+  color: var(--fg);
 }
 
 #parameter-toggle::after {
@@ -2349,6 +2378,8 @@ body:has(#parameter-strip:not([hidden])) { overflow-y: auto; }
   --base: var(--surface);
   background: var(--base);
   touch-action: none;
+  /* The canvas changes columns immediately. The strip playhead must do the same. */
+  transition: none;
 }
 
 .parameter-step > span {
@@ -2415,6 +2446,23 @@ dialog.modal .custom-select-menu {
   overflow-y: auto;
   scrollbar-width: thin;
   scrollbar-color: var(--muted) var(--panel);
+}
+dialog.modal .custom-select-menu.is-searchable { overflow: hidden; }
+.custom-select-search {
+  flex: none;
+  min-width: 0;
+  margin: var(--spacing-4) var(--spacing-8);
+}
+.custom-select-results {
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--muted) var(--panel);
+}
+.custom-select-no-results {
+  color: var(--muted);
+  font-size: 12px;
+  padding: var(--spacing-8);
 }
 dialog.modal .custom-select-option { flex: none; }
 dialog.modal .btn:disabled { opacity: 0.5; }

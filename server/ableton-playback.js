@@ -266,7 +266,7 @@ export class AbletonPlayback {
     return config;
   }
 
-  write(lane, stepValue, { kind, occurrenceId, pairedOccurrenceId, targetAtMs }) {
+  write(lane, stepValue, { kind, occurrenceId, pairedOccurrenceId, targetAtMs, noteDeadline }) {
     const entry = this.entries.get(fingerprint(lane));
     const now = this.now();
     if (!this.version || !entry || entry.invalid || lane.live?.version !== entry.version ||
@@ -276,12 +276,21 @@ export class AbletonPlayback {
     if (!restore && entry.quantized) value = Math.max(entry.min, Math.min(entry.max, Math.round(value)));
     const waitsForAck = this.bridge.assignedOnly;
     if (waitsForAck && sameValue(entry.lastWrite ?? entry.baseline, value)) return true;
-    // Send the newest slide value once Live has processed outstanding writes.
-    if (waitsForAck && kind === "intermediate" && entry.echoes.some(({ until }) => until === Infinity)) return false;
     const context = { kind, occurrenceId, pairedOccurrenceId, targetAtMs,
       address: entry.address, version: entry.version, value };
+    if (waitsForAck && kind !== "restore") {
+      if (noteDeadline && performance.timeOrigin + now > targetAtMs + 4) {
+        this.trace("live-write-skipped", { ...context, reason: "note-deadline-passed" });
+        return false;
+      }
+      const pending = entry.echoes.some((echo) => echo.until === Infinity &&
+        (kind === "intermediate" || echo.context.kind !== "intermediate"));
+      if (pending) {
+        this.trace("live-write-skipped", { ...context, reason: "parameter-write-in-flight" });
+        return false;
+      }
+    }
     const echo = { value, until: waitsForAck ? Infinity : now + ECHO_MS, context };
-    this.trace("osc-submit", context);
     if (!this.bridge.setParameter(entry.address, value, (error) => {
       if (waitsForAck) echo.until = this.now() + ECHO_MS;
       this.trace(error ? "osc-send-failed" : "osc-send-complete", { ...context, error: error?.message });
@@ -290,7 +299,11 @@ export class AbletonPlayback {
         entry.invalid = true;
         this.changed();
       }
-    })) return false;
+    }, { kind })) {
+      if (waitsForAck) this.trace("live-write-skipped", { ...context, reason: "bridge-write-limit" });
+      return false;
+    }
+    this.trace("osc-submit", context);
     entry.lastWrite = value;
     entry.echoes = entry.echoes.filter(({ until }) => until >= now);
     entry.echoes.push(echo);

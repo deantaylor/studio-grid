@@ -704,3 +704,96 @@ test("older lane output overrides migrate to the track route and leave the old d
   assert.equal("outId" in saved, false);
   assert.equal("channel" in saved, false);
 });
+
+test("removing a lock twice leaves it empty, including an explicit zero with a slide", () => {
+  const state = routedState();
+  const pattern = state.pages[1].patterns[1];
+  assert.equal(state.setParameterAssignment(1, 0, assignment(0)), null);
+  const remove = { lock: null };
+  state.setParameterStep(1, 1, 0, 3, lock(0, true));
+  state.setTrig(1, 1, 3, { condition: "first" });
+  state.setParameterStep(1, 1, 0, 3, remove);
+  assert.equal(pattern.parameterSteps[0][3], undefined);
+  assert.equal(pattern.steps[3].trig, undefined);
+  state.setParameterStep(1, 1, 0, 3, remove);
+  assert.equal(pattern.parameterSteps[0][3], undefined);
+});
+
+test("minimizing restores the default and preserves programmed locks without replaying muted steps", () => {
+  const state = routedState();
+  const lane = assignment(0);
+  assert.equal(state.setParameterAssignment(1, 0, lane), null);
+  state.setParameterStep(1, 1, 0, 0, lock(10, true));
+  state.setParameterStep(1, 1, 0, 4, lock(100));
+  Object.assign(state.pages[1].patterns[1].steps[0], { on: true, degree: 2 });
+  const { playback, writes, invalidations, time } = host();
+  playback.configure(state.parameterConfig(), { verified: lane.id });
+  playback.setEnabled(false);
+  const { midiEvents, parameterVisits: [first] } = checkStep(state, playback, 0);
+  assert.equal(midiEvents.length, 1);
+  assert.equal(writes.length, 0);
+
+  playback.setEnabled(true);
+  playback.visit(first);
+  assert.equal(playback.status(1, 0).automating, true);
+  const before = invalidations.length;
+  playback.setEnabled(false);
+  playback.setEnabled(false);
+  playback.sample(48);
+  playback.visit(first);
+  assert.equal(playback.status(1, 0).automating, false);
+  assert.equal(playback.status(1, 0).defaultConfirmed, true);
+  assert.equal(invalidations.length, before + 1);
+  assert.deepEqual(writes.map(({ bytes }) => bytes[2]), [10, 76]);
+
+  playback.setEnabled(true);
+  time(40);
+  playback.sample(48);
+  assert.deepEqual(writes.map(({ bytes }) => bytes[2]), [10, 76]);
+  playback.visit({ ...first, step: 4, tick: 96, baseTick: 96 });
+  assert.deepEqual(writes.map(({ bytes }) => bytes[2]), [10, 76, 100]);
+  assert.deepEqual(state.pages[1].patterns[1].parameterSteps[0][0], lock(10, true));
+});
+
+test("minimizing restores each native route to its default while transport continues", () => {
+  const writes = [];
+  const record = (adapter, value, restore) => (writes.push([adapter, value, restore]), true);
+  const playback = new ParameterPlayback({
+    send() {}, now: () => 0, available: () => true, invalidate() {}, report: assert.fail,
+    sendG1: (_lane, value, { kind }) => record("g1", value, kind === "restore"),
+    sendG2: ({ value, restore }) => record("g2", value, restore),
+    sendLive: (_lane, value, { kind }) => record("live", value, kind === "restore")
+  });
+  playback.owner = true;
+  const tracks = ["g1", "g2", "live"].map((adapter) => ({
+    device: { adapter }, pattern: 1, steps: [null, [{ 0: lock(99) }]],
+    lanes: [{
+      adapter, id: adapter, slot: 0, liveTrack: { index: 0 },
+      native: { area: 0, module: 1, device: 0, parameter: 0, min: 0, max: 127 },
+      baseline: { value: 76 }, live: { version: 1 }
+    }]
+  }));
+  playback.configure({ tracks, reserved: [] });
+  tracks.forEach((_, page) => playback.visit({ page, pattern: 1, step: 0, length: 16, tick: 0 }));
+  playback.setEnabled(false);
+  tracks.forEach((_, page) => playback.visit({ page, pattern: 1, step: 0, length: 16, tick: 24 }));
+  assert.deepEqual(writes, [
+    ["g1", 99, false], ["g2", 99, false], ["live", 99, false],
+    ["g1", 76, true], ["g2", 76, true], ["live", 76, true]
+  ]);
+});
+
+test("a Live slide cannot start from a lock rejected by the write limit", () => {
+  const writes = [];
+  const engine = new ParameterEngine({
+    normalize: ccValue,
+    write: (_address, value, { kind }) => (writes.push([kind, value]), value !== 20)
+  });
+  engine.register("lane", { adapter: "live" }, 76);
+  const steps = { 0: lock(20, true), 4: lock(80) };
+  visit(engine, steps, 0);
+  engine.sample(2);
+  assert.deepEqual(writes, [["boundary", 20]]);
+  visit(engine, steps, 4);
+  assert.deepEqual(writes, [["boundary", 20], ["boundary", 80]]);
+});
