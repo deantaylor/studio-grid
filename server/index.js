@@ -1172,7 +1172,7 @@ function handleClientMessage(ws, data) {
             || view.bar * 16 + x >= pattern.length_steps) break;
         const opts = { uiMode: fullScaleMode };
         const anchor = state.getStepInfo(x, y, opts);
-        if (!anchor.exists || anchor.octaveAnchor) break;
+        if (!anchor.exists) break;
         gridNotePresses.set(ws, { x, y, view, pattern, wasOn: anchor.on });
         if (!anchor.on) {
           tapGridNote(x, y, opts);
@@ -2575,7 +2575,6 @@ function broadcastLedUIFrame(ws, noteChains = getNoteChainFrame(), gridPlayhead 
     noteChains,
     gridPlayhead,
     launcherPlayhead,
-    octaveAnchors: inPatternControl ? [] : state.octaveAnchorCells({ uiMode: fullScaleMode }),
     octaveOverlays: inPatternControl ? Array.from({ length: 9 }, () => []) : state.octaveOverlaySnapshot({ uiMode: fullScaleMode }),
     deviceHasData: state.pages.map((p, idx) => (idx === 0 ? null : state.deviceHasData(idx))),
     deviceStopped: state.pages.map((p, idx) => (idx === 0 ? null : !!p?.sequencerStopped))

@@ -958,7 +958,6 @@ const microLeftBtn = microControls.querySelector('[data-delta="-1"]');
 const microRightBtn = microControls.querySelector('[data-delta="1"]');
 let hoveredStep = null;
 let octaveHoverTimer = null;
-let octaveAnchorPress = null;
 let isOverOctaveControls = false;
 let isOverMicroControls = false;
 let pendingOctaveHover = null;
@@ -1099,7 +1098,6 @@ let isomorphicLayout = { base: 48, stepX: 1, stepY: 3 };
 const BLANK_FRAME = new Array(WIDTH * HEIGHT).fill(0);
 let launcherFrame = BLANK_FRAME;
 let suppressFrameUntilNext = Array(9).fill(false);
-const octaveAnchors = Array.from({ length: 9 }, () => new Set());
 let transposes = Array.from({ length: 9 }, () => 0);
 const NOTE_VIEW_ROW_SHIFT_MIN = -14;
 const NOTE_VIEW_ROW_SHIFT_MAX = 14;
@@ -1110,8 +1108,6 @@ let noteScrollbarDrag = null;
 let noteGridDrag = null;
 
 function resetOctaveOverlayUI() {
-  if (octaveAnchorPress) clearTimeout(octaveAnchorPress.timer);
-  octaveAnchorPress = null;
   if (octaveHoverTimer) clearTimeout(octaveHoverTimer);
   octaveHoverTimer = null;
   pendingOctaveHover = null;
@@ -1736,7 +1732,6 @@ function connectWS() {
         frames[targetPage] = incoming.slice();
         gridPlayheads[targetPage] = msg.gridPlayhead;
         noteChainFrame = msg.noteChains;
-        octaveAnchors[targetPage] = new Set(msg.octaveAnchors || []);
         frameReady[targetPage] = true;
         suppressFrameUntilNext[targetPage] = false;
       }
@@ -3038,7 +3033,7 @@ function updateGridNoteCursor() {
   const hit = gridHoverHit;
   const { page, pattern, bar } = currentNoteChainView();
   const length = patternLengths[page]?.[pattern] || WIDTH;
-  const editable = !gridPointerActive && !octaveAnchorPress && isPlayableCell(hit)
+  const editable = !gridPointerActive && isPlayableCell(hit)
     && isCurrentNoteChainView(noteChainFrame) && Array.isArray(noteChainFrame.activeCells)
     && bar * WIDTH + hit.x < length;
   const active = editable && noteChainFrame.activeCells.includes(hit.y * WIDTH + hit.x);
@@ -6142,7 +6137,6 @@ function clearSelectedNotes() {
 
 function getSelectionTargetsForEdit(target) {
   if (!target) return [];
-  if (target.octaveAnchor) return [target];
   const selection = selectionByPage[currentPage];
   if (selection && selection.size) {
     const key = cellKey(target.x, target.y);
@@ -6525,7 +6519,7 @@ function applySelectionSlide(nextVal) {
 }
 
 canvas.addEventListener("mousemove", (e) => {
-  if (patternControlActive || gridPointerActive || octaveAnchorPress) return;
+  if (patternControlActive || gridPointerActive) return;
   if (canvas.classList.contains("chain-handle-hover")) {
     clearTimeout(octaveHoverTimer);
     octaveHoverTimer = null;
@@ -6574,7 +6568,7 @@ canvas.addEventListener("mousemove", (e) => {
     return;
   }
 
-  if (!isActiveGridNote(x, y) && !octaveAnchors[currentPage].has(y * WIDTH + x)) {
+  if (!isActiveGridNote(x, y)) {
     hoveredStep = null;
     if (!isOverOctaveControls) octaveControls.style.display = "none";
     if (!isOverMicroControls) microControls.style.display = "none";
@@ -6719,7 +6713,7 @@ function beginGridPointer(e) {
 }
 
 function startNoteGridDrag(event, hit) {
-  if (!canScrollNoteView() || gridPointerActive || octaveAnchorPress || event.shiftKey ||
+  if (!canScrollNoteView() || gridPointerActive || event.shiftKey ||
       event.metaKey || event.ctrlKey || event.altKey || !(hit.scaleY > 0)) return false;
   beginGridPointer(event);
   noteGridDrag = {
@@ -6775,7 +6769,7 @@ function startRightSelectionIfDragged(e) {
 }
 
 canvas.addEventListener("pointerdown", (e) => {
-  if ((e.button !== 0 && e.button !== 2) || octaveAnchorPress) return;
+  if (e.button !== 0 && e.button !== 2) return;
   const hit = getGridHit(e.clientX, e.clientY);
   if (!hit.inBounds) return;
   if (e.button === 2) {
@@ -6814,19 +6808,6 @@ canvas.addEventListener("pointerdown", (e) => {
   }
   const playable = isPlayableCell(hit);
   if (!hit.inCell && startNoteGridDrag(e, hit)) return;
-  if (playable && octaveAnchors[currentPage].has(hit.y * WIDTH + hit.x)) {
-    resetOctaveOverlayUI();
-    const page = currentPage;
-    const { x, y, rect, scaleX, scaleY } = hit;
-    const timer = setTimeout(() => {
-      if (currentPage !== page || !octaveAnchors[page].has(y * WIDTH + x)) return;
-      showOctaveControls({ x, y, rectLeft: rect.left, rectTop: rect.top, scaleX, scaleY, octaveAnchor: true });
-    }, NOTE_EDIT_HOLD_MS);
-    octaveAnchorPress = { pointerId: e.pointerId, timer };
-    canvas.setPointerCapture(e.pointerId);
-    e.preventDefault();
-    return;
-  }
   const selection = selectionByPage[currentPage];
   const hasSelection = selection && selection.size > 0;
   const key = playable ? cellKey(hit.x, hit.y) : null;
@@ -6882,14 +6863,6 @@ canvas.addEventListener("pointerdown", (e) => {
     e.preventDefault();
   }
 });
-
-for (const eventName of ["pointerup", "pointercancel", "lostpointercapture"]) {
-  canvas.addEventListener(eventName, (event) => {
-    if (octaveAnchorPress?.pointerId !== event.pointerId) return;
-    clearTimeout(octaveAnchorPress.timer);
-    octaveAnchorPress = null;
-  });
-}
 
 function trackGridNoteHover(e) {
   if (e.pointerType === "touch" || gridPointerActive) return;
@@ -7209,8 +7182,8 @@ function showOctaveControls(hover) {
   }
   const seqType = sequencerTypes[currentPage] || "mono";
   const allowOctave = seqType !== "drum" && seqType !== "cc";
-  const { x, y, rectLeft, rectTop, scaleX, scaleY, octaveAnchor } = hover;
-  hoveredStep = { x, y, octaveAnchor };
+  const { x, y, rectLeft, rectTop, scaleX, scaleY } = hover;
+  hoveredStep = { x, y };
   lastOctaveTarget = hoveredStep;
   if (!allowOctave) {
     if (!isOverOctaveControls) octaveControls.style.display = "none";
@@ -7235,8 +7208,7 @@ function showOctaveControls(hover) {
   octaveControls.style.left = `${left}px`;
   octaveControls.style.top = `${top}px`;
   octaveControls.style.display = "flex";
-  if (octaveAnchor) microControls.style.display = "none";
-  else showMicroControls(hover);
+  showMicroControls(hover);
 }
 
 function showMicroControls(hover) {
@@ -7288,8 +7260,7 @@ function showOctaveControlsFromOverlay(msg) {
     rectLeft: rect.left,
     rectTop: rect.top,
     scaleX,
-    scaleY,
-    octaveAnchor: msg.octaveAnchor
+    scaleY
   };
   showOctaveControls(hover);
   // keep arrows visible until user exits (mouse leave or edit exit); no auto-hide timer
@@ -7432,10 +7403,6 @@ if (seqTypeSel) {
 
 function handleOctaveOverlayMessage(msg) {
   const page = Number.isFinite(msg.page) ? msg.page : currentPage;
-  if (msg.clearAll) {
-    octaveAnchors[page].clear();
-    if (page === currentPage) renderFrame(frames[page]);
-  }
   if (page !== currentPage) return;
   if (msg.clearAll || msg.clear || msg.changed) {
     resetOctaveOverlayUI();
@@ -7479,13 +7446,13 @@ function handleStepStateMessage(msg) {
   if (pendingOctaveHover && msg.x === pendingOctaveHover.x && msg.y === pendingOctaveHover.y) {
     const hover = pendingOctaveHover;
     pendingOctaveHover = null;
-    if (!msg.on && !msg.octaveAnchor) {
+    if (!msg.on) {
       hoveredStep = null;
       if (!isOverOctaveControls) octaveControls.style.display = "none";
       if (!isOverMicroControls) microControls.style.display = "none";
       return;
     }
-    showOctaveControls({ ...hover, octaveAnchor: msg.octaveAnchor });
+    showOctaveControls(hover);
   }
 }
 

@@ -25,7 +25,6 @@ const NOTE_VIEW_DOWN_BUTTON = 13;
 const NOTE_VIEW_ROW_SHIFT_MIN = -14;
 const NOTE_VIEW_ROW_SHIFT_MAX = 14;
 const ENABLE_OCTAVE_SHIFTING = true;
-const OCTAVE_ANCHOR_LEVEL = 2;
 const NOTE_EDIT_HOLD_MS = 150;
 const MICRO_ROW_TOP = 0;
 const MICRO_ROW_BOTTOM = 7;
@@ -501,26 +500,6 @@ export class SGridState {
       }
     }
     return pages;
-  }
-
-  octaveAnchorCells(opts = {}) {
-    const page = this.pages[this.currentPage];
-    const pat = this.getPattern();
-    if (!this.isOctaveShiftingEnabled() || !pat || this.patternControlMode || this.isIsomorphicMode(this.currentPage)) return [];
-    const cells = [];
-    const barStart = (pat.barView || 0) * 16;
-    for (let x = 0; x < 16 && barStart + x < pat.length_steps; x++) {
-      const step = pat.steps[barStart + x];
-      if (!step?.on || !step.octaveOrigins) continue;
-      for (const degreeKey of Object.keys(step.octaveOrigins)) {
-        const degree = Number(degreeKey);
-        const origin = this.getOctaveOrigin(step, degree, page.sequencerType);
-        if (origin == null) continue;
-        const y = this.rowForNote(degree, origin, opts);
-        if (y != null) cells.push(y * 16 + x);
-      }
-    }
-    return cells;
   }
 
   getOctaveOrigin(step, degree, seqType) {
@@ -1988,29 +1967,10 @@ export class SGridState {
     const pat = this.getPattern();
     const heldKey = this.heldStep ? `${this.heldStep.x},${this.heldStep.y}` : null;
     const heldInfo = heldKey ? this.keyHolds.get(heldKey) : null;
-    if (!patternLauncher && heldInfo?.octaveAnchor && heldKey === `${x},${y}`) {
-      if (s === 0) {
-        clearTimeout(this.holdTimers.get(heldKey));
-        this.holdTimers.delete(heldKey);
-        this.keyHolds.delete(heldKey);
-        this.heldStep = null;
-        this.holdTargetDegree = null;
-        this.heldStepModified = false;
-        if (heldInfo.editMode) {
-          this.forceLedRefresh = true;
-          this.enqueueOctaveOverlay({ page: this.currentPage, clear: true });
-        }
-      }
-      return null;
-    }
     if (!patternLauncher && !uiMode && y === 7) {
       if (s === 0 && this.consumedControlKeys.delete(x)) return null;
       if (s === 0 && x === PATTERN_MODIFIER_BUTTON && this.patternHeld) {
         this.patternHeld = false;
-        return null;
-      }
-      if (heldInfo?.octaveAnchor && heldInfo.editMode) {
-        if (s === 1) this.consumedControlKeys.add(x);
         return null;
       }
       if (s === 1 && this.patternHeld && (x === NOTE_VIEW_UP_BUTTON || x === NOTE_VIEW_DOWN_BUTTON)) {
@@ -2076,14 +2036,12 @@ export class SGridState {
       return null;
     }
 
-    if (heldInfo?.octaveAnchor && heldInfo.pattern !== pat) return null;
-
     const indicatorCol = this.heldStep ? octaveIndicatorColumn(this.heldStep.x) : null;
     const indicatorShift = OCTAVE_ROW_TO_SHIFT[y];
     const octaveKeyPressed = s === 1 && heldInfo?.editMode && pat && x === indicatorCol
       && indicatorShift != null && this.isOctaveShiftingEnabled();
     if (s === 1 && !patternLauncher && heldInfo?.editMode && heldInfo.pattern === pat && heldInfo.uiMode === uiMode
-        && !heldInfo.octaveAnchor && this.keyHolds.size === 1 && this.heldStep.bar === (pat?.barView || 0)) {
+        && this.keyHolds.size === 1 && this.heldStep.bar === (pat?.barView || 0)) {
       if (heldInfo.action === "chain") return null;
       if (!octaveKeyPressed && !heldInfo.actionDone && this.heldStep.y === y && x > this.heldStep.x) {
         const events = this.applySlideChainGesture(x, y, { uiMode });
@@ -2139,13 +2097,6 @@ export class SGridState {
             return { type: "octave", x: this.heldStep.x, y: this.heldStep.y, octave: res.octave, delta: res.delta };
           }
         }
-      }
-      return null;
-    }
-
-    if (heldInfo?.octaveAnchor && (y < 7 || uiMode)) {
-      if (s === 1 && uiMode && heldInfo.editMode && x === this.heldStep.x && Math.abs(y - this.heldStep.y) === 1) {
-        return this.handleNeighborGesture(x, y, { uiMode });
       }
       return null;
     }
@@ -2238,25 +2189,6 @@ export class SGridState {
       const key = `${x},${y}`;
       if (s === 1) {
         const now = Date.now();
-        if (!heldInfo?.editMode && this.getOctaveOrigin(step, targetDegree, seqType) === targetOctave) {
-          if (this.keyHolds.size) return null;
-          const heldStep = { x, y, bar: pat.barView || 0, abs };
-          const hold = { editMode: false, octaveAnchor: true, pattern: pat, uiMode };
-          this.heldStep = heldStep;
-          this.holdTargetDegree = targetDegree;
-          this.heldStepModified = true;
-          this.keyHolds.set(key, hold);
-          this.holdTimers.set(key, setTimeout(() => {
-            this.holdTimers.delete(key);
-            if (this.heldStep !== heldStep || this.patternControlMode || this.getPattern() !== pat || pat.barView !== heldStep.bar) return;
-            if (this.getOctaveOrigin(pat.steps[abs], targetDegree, seqType) !== targetOctave) return;
-            hold.editMode = true;
-            this.enqueueOctaveOverlay({ page: this.currentPage, x, y, uiMode, fromHold: true, octaveAnchor: true });
-            this.forceLedRefresh = true;
-            this.requestRender?.();
-          }, NOTE_EDIT_HOLD_MS));
-          return null;
-        }
         const heldAbs = this.heldStep && pat
           ? (Number.isFinite(this.heldStep?.abs) ? this.heldStep.abs : (this.heldStep.x + (pat.barView || 0) * 16))
           : -1;
@@ -2799,7 +2731,6 @@ export class SGridState {
       on: isNoteOn,
       trig: step?.trig,
       octaveOrigin,
-      octaveAnchor: octaveOrigin === rowInfo.octaveOffset,
       octave: this.getNoteOctave(step, degree),
       microOffset: this.getNoteMicroOffset(step, degree, seqType),
       accent,
@@ -2823,9 +2754,9 @@ export class SGridState {
     const seqType = this.pages[this.currentPage]?.sequencerType;
     const step = pattern.steps[held.abs];
     if (!row.stepRow || !step?.on) return null;
-    const sourceOctave = this.getNoteOctave(step, row.degree);
-    if (!this.noteMatchesRow(step, row.degree, seqType, row)
-        && this.getOctaveOrigin(step, row.degree, seqType) !== row.octaveOffset) return null;
+    // Keep targeting the shifted pitch only for the duration of this hold.
+    const sourceOctave = hold.shiftedOctave ?? row.octaveOffset;
+    if (!this.noteMatchesRow(step, row.degree, seqType, { octaveOffset: sourceOctave })) return null;
     const options = { uiMode: hold.uiMode, abs: held.abs, sourceOctave };
     const info = this.getStepInfo(held.x, held.y, options);
     return { held, hold, options, info, canSlide: info.canSlide || (info.seqType === "poly" && info.on) };
@@ -2917,10 +2848,8 @@ export class SGridState {
     if (abs < 0 || abs >= pat.steps.length) return null;
     const step = pat.steps[abs];
     const targetDeg = rowInfo.degree;
-    // A Monome edit stays anchored to the held key after the note changes rows.
-    const isOctaveAnchor = this.getOctaveOrigin(step, targetDeg, seqType) === rowInfo.octaveOffset;
     if (Number.isInteger(opts.sourceOctave)) rowInfo.octaveOffset = opts.sourceOctave;
-    if (!isOctaveAnchor && !this.noteMatchesRow(step, targetDeg, seqType, rowInfo)) return null;
+    if (!this.noteMatchesRow(step, targetDeg, seqType, rowInfo)) return null;
     if (seqType === "poly") {
       if (!Array.isArray(step.notes) || !step.notes.includes(targetDeg)) return null;
       if (!step.noteOctaves || typeof step.noteOctaves !== "object") step.noteOctaves = {};
@@ -5432,7 +5361,6 @@ export class SGridState {
     const baseFrame = this.renderLED(frameTime, {
       includeOctaveHint: false,
       includeMicroHint: opts.includeMicroHint,
-      includeOctaveAnchors: false,
       ignorePatternHoldDim: opts.ignorePatternHoldDim
     });
     if (ignorePatternControl && prevPatternControl) {
@@ -5463,7 +5391,6 @@ export class SGridState {
         topFrame = this.renderLED(frameTime, {
           includeOctaveHint: false,
           includeMicroHint: opts.includeMicroHint,
-          includeOctaveAnchors: false,
           ignorePatternHoldDim: opts.ignorePatternHoldDim
         });
       } finally {
@@ -5478,9 +5405,6 @@ export class SGridState {
       }
     }
     const playheadColumn = this.visiblePlayheadColumn();
-    this.octaveAnchorCells({ uiMode: true }).forEach((index) => {
-      uiFrame[index] = OCTAVE_ANCHOR_LEVEL;
-    });
     if (playheadColumn != null) {
       const chains = this.noteChainSpans({ uiMode: true });
       const playRows = currentSeqType === "cc" ? STEP_ROWS : HEIGHT;
@@ -5565,7 +5489,6 @@ export class SGridState {
         const baseOptions = {
           includeOctaveHint: false,
           includeMicroHint: false,
-          includeOctaveAnchors: opts.includeOctaveAnchors,
           ignorePatternHoldDim: true,
           ignoreIsomorphic: true
         };
@@ -5674,7 +5597,7 @@ export class SGridState {
     const tMs = Date.now();
     const page = this.pages[this.currentPage];
     if (this.microtiming.active) {
-      return this.renderMicrotimingFrame(slideTimeMs, { includeOctaveHint, includeOctaveAnchors: opts.includeOctaveAnchors });
+      return this.renderMicrotimingFrame(slideTimeMs, { includeOctaveHint });
     }
     if (!ignoreIsomorphic && this.isIsomorphicMode(this.currentPage)) {
       return this.renderIsomorphicLED(slideTimeMs, opts);
@@ -5687,7 +5610,6 @@ export class SGridState {
     const multiRecent = Date.now() - (this.lastMultiSelectTime || 0) < 150;
     const inEditMode = this.heldStep && heldInfo && heldInfo.action !== "chain" && !multiHoldAny
       && (heldInfo.editMode || (!multiRecent && heldInfo.start && (Date.now() - heldInfo.start) >= NOTE_EDIT_HOLD_MS));
-    let playheadColumn = null;
     if (pat) {
       const slideStarts = [];
       for (let x = 0; x < 16; x++) {
@@ -5756,7 +5678,7 @@ export class SGridState {
           }
         }
       }
-      playheadColumn = this.visiblePlayheadColumn();
+      const playheadColumn = this.visiblePlayheadColumn();
       if (playheadColumn !== null) {
         for (let yy = 0; yy < STEP_ROWS; yy++) {
           frame[yy * WIDTH + playheadColumn] = PLAYHEAD;
@@ -5804,11 +5726,6 @@ export class SGridState {
         });
       }
     }
-    if (opts.includeOctaveAnchors !== false) {
-      this.octaveAnchorCells().forEach((index) => {
-        if (index % WIDTH !== playheadColumn) frame[index] = OCTAVE_ANCHOR_LEVEL;
-      });
-    }
     if (includeOctaveHint && inEditMode) {
       this.renderOctaveEditFrame(frame, page, pat);
     }
@@ -5821,10 +5738,6 @@ export class SGridState {
           }
         }
       }
-    }
-    if (heldInfo?.octaveAnchor && heldInfo.editMode) {
-      frame.fill(OFF, STEP_ROWS * WIDTH);
-      return frame;
     }
     if ((this.patternControlMode || this.patternControlHeld || this.patternHeld) && page) {
       // show patterns when holding pattern button

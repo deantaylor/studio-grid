@@ -4,7 +4,7 @@
 - Toggle a step by clicking or pressing a cell.
 - Remove an active step by pressing it again.
 - Hover over an active step and click ↑ or ↓ to shift its octave (Mono, Poly, and MDTonal).
-- The original cell stays dim after a shift. Hold it to adjust the same note again. The Monome control row is hidden while the dim key is in note edit.
+- After releasing a shifted note, hold its active cell at the new octave to edit it again.
 - On a Monome, hold a note to show the octave buttons on the right edge. For a note in the rightmost column, the buttons appear on the left edge. With the control row hidden, you can also use a neighboring cell above or below the held note when that cell is outside the timing strip.
 - The microtiming strip appears on the top row. For a note in the top row, the strip appears on the bottom row.
 - Drag vertically between grid keys to scroll through note rows. Use ↑ and ↓ for one row or Page Up and Page Down for a full view. Use Shift-drag or right-drag between keys to draw a selection box.
