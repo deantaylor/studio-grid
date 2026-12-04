@@ -501,10 +501,20 @@ function openCustomSelect(select) {
   wrap.classList.add("is-open");
   custom.trigger.setAttribute("aria-expanded", "true");
   custom.menu.style.minWidth = `${custom.trigger.offsetWidth}px`;
-  const menuHeight = custom.menu.scrollHeight;
+  custom.menu.style.removeProperty("max-height");
+  const modal = wrap.closest(".modal");
+  const scrollParent = wrap.closest(".settings-panels") ||
+    (modal && getComputedStyle(modal).overflowY === "auto" ? modal : null);
   const rect = custom.trigger.getBoundingClientRect();
-  if (rect.bottom + menuHeight > window.innerHeight && rect.top - menuHeight > 0) {
-    wrap.classList.add("opens-up");
+  const bounds = scrollParent?.getBoundingClientRect();
+  const above = rect.top - Math.max(0, bounds?.top ?? 0);
+  const below = Math.min(window.innerHeight, bounds?.bottom ?? window.innerHeight) - rect.bottom;
+  const menuHeight = custom.menu.getBoundingClientRect().height + 2;
+  const opensUp = menuHeight > below && above > below;
+  wrap.classList.toggle("opens-up", opensUp);
+  if (scrollParent && menuHeight > (opensUp ? above : below)) {
+    const scale = rect.height / custom.trigger.offsetHeight || 1;
+    custom.menu.style.maxHeight = `${Math.max(0, (opensUp ? above : below) / scale - 2)}px`;
   }
   if (custom.search) {
     custom.listbox.scrollTop = 0;
@@ -598,11 +608,10 @@ function buildCustomSelect(select, { searchLabel } = {}) {
   listbox.setAttribute("role", "listbox");
   wrap.appendChild(trigger);
   wrap.appendChild(menu);
-  let fieldLabel;
-  if (select.closest("dialog.modal")) {
-    select.tabIndex = -1;
-    select.setAttribute("aria-hidden", "true");
-    fieldLabel = select.getAttribute("aria-label") || select.closest("label")?.querySelector(".label-text")?.textContent.trim();
+  select.tabIndex = -1;
+  select.setAttribute("aria-hidden", "true");
+  const fieldLabel = select.getAttribute("aria-label") || select.closest("label")?.querySelector(".label-text")?.textContent.trim();
+  if (!wrap.querySelector(".select-caret")) {
     const caret = document.createElement("i");
     caret.className = "iconoir-nav-arrow-down select-caret";
     caret.setAttribute("aria-hidden", "true");
@@ -712,13 +721,7 @@ const renameDefaults = {
   type: renameInput?.type || "text"
 };
 const exportTd3Btn = document.getElementById("export-td3");
-const td3Modal = document.getElementById("td3-modal");
 const td3Backdrop = document.getElementById("td3-backdrop");
-const td3GroupInput = document.getElementById("td3-group");
-const td3PatternInput = document.getElementById("td3-pattern");
-const td3Close = document.getElementById("td3-close");
-const td3Cancel = document.getElementById("td3-cancel");
-const td3Confirm = document.getElementById("td3-confirm");
 const td3ActionModal = document.getElementById("td3-action-modal");
 const td3ActionClose = document.getElementById("td3-action-close");
 const td3ImportBtn = document.getElementById("td3-import-btn");
@@ -1073,10 +1076,6 @@ logMissingDom([
   "transpose-switch",
   "md-track",
   "export-td3",
-  "td3-modal",
-  "td3-group",
-  "td3-pattern",
-  "td3-confirm",
   "td3-action-modal",
   "td3-import-sysex-btn",
   "td3-export-sysex-btn",
@@ -3843,21 +3842,12 @@ document.getElementById("export").onclick = () => {
   startExport(suggested);
 };
 const anyTd3ModalOpen = () =>
-  [td3Modal, td3ActionModal, td3ScaleModal, td3ReplaceModal, td3SysexModal]
+  [td3ActionModal, td3ScaleModal, td3ReplaceModal, td3SysexModal]
     .some((modal) => modal && !modal.classList.contains("hidden"));
 const showTd3Backdrop = () => td3Backdrop?.classList.remove("hidden");
 const hideTd3BackdropIfIdle = () => {
   if (!td3Backdrop) return;
   td3Backdrop.classList.toggle("hidden", !anyTd3ModalOpen());
-};
-
-const openTd3Modal = () => {
-  if (td3Modal) td3Modal.classList.remove("hidden");
-  showTd3Backdrop();
-};
-const closeTd3Modal = () => {
-  if (td3Modal) td3Modal.classList.add("hidden");
-  hideTd3BackdropIfIdle();
 };
 
 const openTd3ActionModal = () => {
@@ -3889,7 +3879,7 @@ const closeTd3ReplaceModal = () => {
 let td3SysexMode = "export";
 const openTd3SysexModal = (mode = "export") => {
   td3SysexMode = mode === "import" ? "import" : "export";
-  if (td3SysexTitle) td3SysexTitle.textContent = td3SysexMode === "import" ? "Import from TD-3" : "Write to TD-3 ";
+  if (td3SysexTitle) td3SysexTitle.textContent = td3SysexMode === "import" ? "Import from TD-3" : "Write to TD-3";
   if (td3SysexConfirm) td3SysexConfirm.textContent = td3SysexMode === "import" ? "Read pattern" : "Write pattern";
   if (td3SysexModal) td3SysexModal.classList.remove("hidden");
   showTd3Backdrop();
@@ -4030,10 +4020,10 @@ async function exportTd3PatternToSynth(state, midiPorts, {
   ws.send(JSON.stringify({ type: "td3_export_sysex", group, slot, page, pattern }));
 }
 
-async function triggerTd3Export(tdGroup, tdPattern) {
-  const safeGroup = Math.max(1, Math.min(16, Math.round(tdGroup || 5)));
-  const safePattern = Math.max(1, Math.min(16, Math.round(tdPattern || 8)));
-  const params = new URLSearchParams({ group: safeGroup, pattern: safePattern });
+async function triggerTd3Export() {
+  const group = 5;
+  const pattern = 8;
+  const params = new URLSearchParams({ group, pattern });
   try {
     const resp = await fetch(`/api/export-td3?${params.toString()}`);
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
@@ -4042,7 +4032,7 @@ async function triggerTd3Export(tdGroup, tdPattern) {
     log("Exported TD-3 .seq");
   } catch (e) {
     if (ws?.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: "export_td3", group: safeGroup, pattern: safePattern }));
+      ws.send(JSON.stringify({ type: "export_td3", group, pattern }));
       log("TD-3 export requested via WS (HTTP failed)");
     } else {
       log("TD-3 export failed (no connection)");
@@ -4122,16 +4112,6 @@ if (td3ImportSysexBtn) {
   td3ImportSysexBtn.onclick = () => {
     closeTd3ActionModal();
     openTd3SysexModal("import");
-  };
-}
-if (td3Close) td3Close.onclick = closeTd3Modal;
-if (td3Cancel) td3Cancel.onclick = closeTd3Modal;
-if (td3Confirm) {
-  td3Confirm.onclick = () => {
-    const groupVal = Number(td3GroupInput?.value || 5);
-    const patVal = Number(td3PatternInput?.value || 8);
-    closeTd3Modal();
-    triggerTd3Export(groupVal, patVal);
   };
 }
 if (td3SysexClose) td3SysexClose.onclick = closeTd3SysexModal;
@@ -8112,6 +8092,7 @@ function renderDefaultColorOptions() {
   whiteSwatch.dataset.value = "main-white";
   whiteSwatch.style.setProperty("--base", "var(--fg)");
   whiteSwatch.setAttribute("aria-label", "Default color main white");
+  whiteSwatch.setAttribute("aria-pressed", String(activeWhite));
   whiteSwatch.onclick = applyMainWhite;
   if (activeWhite) whiteSwatch.classList.add("selected");
   defaultColorModalOptions.append(whiteSwatch);
@@ -8123,6 +8104,7 @@ function renderDefaultColorOptions() {
     "linear-gradient(90deg, var(--dev-1), var(--dev-2), var(--dev-3), var(--dev-4), var(--dev-5), var(--dev-6), var(--dev-7), var(--dev-8))"
   );
   multiSwatch.setAttribute("aria-label", "Default color multicolor");
+  multiSwatch.setAttribute("aria-pressed", String(activeMulti));
   multiSwatch.onclick = applyMultiColor;
   if (activeMulti) multiSwatch.classList.add("selected");
   defaultColorModalOptions.append(multiSwatch);
@@ -8134,9 +8116,9 @@ function renderDefaultColorOptions() {
     sw.style.setProperty("--base", c);
     sw.setAttribute("aria-label", `Default color ${c}`);
     sw.onclick = () => applySingleColor(c);
-    if (!activeMulti && !activeWhite && c.toLowerCase() === (activeColor || BASE_DEFAULT_DEVICE_COLOR).toLowerCase()) {
-      sw.classList.add("selected");
-    }
+    const selected = !activeMulti && !activeWhite && c.toLowerCase() === (activeColor || BASE_DEFAULT_DEVICE_COLOR).toLowerCase();
+    sw.setAttribute("aria-pressed", String(selected));
+    sw.classList.toggle("selected", selected);
     defaultColorModalOptions.append(sw);
   });
 }
@@ -8584,12 +8566,12 @@ function showToast(text) {
     ws.send(JSON.stringify({ type: "ni_ui_toast", text }));
   }
   el.textContent = text || "";
-  el.classList.remove("hidden");
   el.classList.remove("fade-out");
-  if (toastTimer) clearTimeout(toastTimer);
+  clearTimeout(toastTimer);
+  if (!text) return;
   toastTimer = setTimeout(() => {
     el.classList.add("fade-out");
-    setTimeout(() => el.classList.add("hidden"), 200);
+    toastTimer = setTimeout(() => { el.textContent = ""; }, 200);
   }, 2000);
 }
 
@@ -8637,6 +8619,9 @@ function openColorModal(page) {
       sw.className = "color-swatch";
       sw.style.setProperty("--base", c);
       sw.setAttribute("aria-label", `Color ${c}`);
+      const selected = c.toLowerCase() === deviceColors[page]?.toLowerCase();
+      sw.setAttribute("aria-pressed", String(selected));
+      sw.classList.toggle("selected", selected);
       sw.onclick = () => {
         deviceColors[page] = c;
         const isDefault = c.toLowerCase() === defaultDeviceColor.toLowerCase();

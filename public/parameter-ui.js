@@ -44,7 +44,8 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
   const launcherMidiFields = form.querySelectorAll("[data-launcher-midi]");
   const assignmentList = form.querySelector(".parameter-assignment-list");
   const save = form.querySelector('[type="submit"]');
-  const cancel = form.querySelector("[data-close]");
+  const closeButtons = form.querySelectorAll("[data-close]");
+  const adapterButtons = form.querySelectorAll("[data-adapter]");
   const status = form.querySelector("[data-status]");
   const midiStatus = form.querySelector("[data-midi-status]");
   const message = form.querySelector("[data-message]");
@@ -163,7 +164,7 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
     }, true);
     const clear = document.createElement("button");
     clear.type = "button";
-    clear.className = "icon-btn parameter-clear";
+    clear.className = "icon-btn icon-btn-plain parameter-clear";
     clear.title = `Clear lane ${index + 1}`;
     clear.setAttribute("aria-label", clear.title);
     const cross = document.createElement("i");
@@ -394,10 +395,9 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
 
   function syncDeviceFields() {
     const { adapter, slot } = editingDevice();
-    fields.adapter.value = adapter;
     fields.g2Slot.value = String(slot);
     fields.g1Slot.value = String(slot);
-    for (const field of [fields.adapter, fields.g2Slot, fields.g1Slot]) syncSelect(field);
+    for (const field of [fields.g2Slot, fields.g1Slot]) syncSelect(field);
     inspectG2.dataset.slot = String(slot);
     if (adapter === "live") {
       ableton.restoreTrackChoice();
@@ -520,22 +520,17 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
     const native = adapter === "g2";
     const g1Selected = adapter === "g1";
     const liveSelected = adapter === "live";
-    const adapters = [["midi", "Generic MIDI", true], ["g1", "Nord G1", g1.connected()], ["g2", "Nord G2", g2Authorized],
-      ["live", "Ableton Live", ableton.connected()]];
-    const options = adapters.filter(([id, , online]) => online || id === adapter).map(([id, label, online]) => {
-      const option = new Option(online ? label : `${label} (disconnected)`, id);
-      option.disabled = !online;
-      return option;
-    });
-    if (fields.adapter.innerHTML !== options.map((option) => option.outerHTML).join("")) {
-      fields.adapter.replaceChildren(...options);
-      fields.adapter.value = adapter;
-    }
     const trackBusy = !!saveQueue;
-    fields.adapter.disabled = trackBusy;
+    const connected = { midi: true, g1: g1.connected(), g2: g2Authorized, live: ableton.connected() };
+    for (const button of adapterButtons) {
+      const id = button.dataset.adapter;
+      button.setAttribute("aria-pressed", String(id === adapter));
+      button.disabled = trackBusy || !connected[id];
+      button.setAttribute("aria-label", connected[id] ? button.textContent : `${button.textContent} (disconnected)`);
+    }
     fields.g2Slot.disabled = trackBusy || !!g2Pending;
     inspectG2.disabled = trackBusy || !!g2Pending || !g2Patches.has(slot);
-    cancel.disabled = trackBusy;
+    for (const button of closeButtons) button.disabled = trackBusy;
     form.querySelector("[data-g2-track]").hidden = !native;
     g1Track.hidden = !g1Selected;
     form.querySelector("[data-live-track-field]").hidden = !liveSelected;
@@ -749,7 +744,12 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
     if (adapter === "g1") void g1.read();
   }
 
-  fields.adapter.onchange = () => changeDevice(fields.adapter.value, 0);
+  for (const button of adapterButtons) {
+    button.onclick = () => {
+      const adapter = button.dataset.adapter;
+      if (adapter !== editingDevice().adapter) changeDevice(adapter, 0);
+    };
+  }
   fields.g2Slot.onchange = () => changeDevice("g2", Number(fields.g2Slot.value));
   fields.g1Slot.onchange = () => changeDevice("g1", Number(fields.g1Slot.value));
   fields.liveTrack.onchange = () => changeDevice("live", 0, ableton.trackChoice());
@@ -777,7 +777,7 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
     learning = false;
     listen();
   };
-  cancel.onclick = () => dialog.close();
+  for (const button of closeButtons) button.onclick = () => dialog.close();
   learn.onclick = () => {
     if (!playback.owner) {
       message.textContent = "Use MIDI Learn in the window that owns parameter output.";

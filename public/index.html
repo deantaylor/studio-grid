@@ -215,7 +215,7 @@
               <span class="note-scrollbar-thumb" id="note-scrollbar-thumb" aria-hidden="true"></span>
             </div>
             <div id="selection-rect" class="selection-rect hidden" aria-hidden="true"></div>
-            <div id="toast" class="toast hidden"></div>
+            <div id="toast" class="toast" role="status"></div>
           </div>
           <section id="parameter-strip" aria-label="Parameter locks">
             <button id="parameter-toggle" type="button" aria-expanded="false" aria-controls="parameter-strip-reveal" aria-label="Parameter locks">
@@ -302,11 +302,11 @@
 
     <div id="settings-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="settings-title">
       <div class="modal-body">
+        <button id="settings-close" type="button" aria-label="Close Settings">×</button>
         <div class="settings-layout">
           <aside class="settings-sidebar">
             <div class="settings-sidebar-head">
               <h4 id="settings-title">Settings</h4>
-              <button id="settings-close" aria-label="Close">×</button>
             </div>
             <nav class="settings-tabs" role="tablist" aria-label="Settings sections">
               <button type="button" id="settings-tab-workflow" class="settings-tab is-active" role="tab" aria-selected="true"
@@ -350,7 +350,7 @@
                   <input type="checkbox" id="rotate-monome" />
                   <span class="label-text">Rotate Monome 180°</span>
                 </label>
-                <label><span class="label-text">Gate length</span>
+                <label class="hidden"><span class="label-text">Gate length</span>
                   <div class="select-wrap">
                     <select id="gate-length">
                       <option value="25">25%</option>
@@ -482,30 +482,9 @@
             </div>
             <div class="modal-actions settings-actions">
               <button type="button" id="settings-save-config" class="btn settings-link-btn">Save Config</button>
-              <button type="button" id="settings-confirm" class="btn primary">Confirm</button>
+              <button type="button" id="settings-confirm" class="btn large primary">Confirm</button>
             </div>
           </div>
-        </div>
-      </div>
-    </div>
-    <div id="td3-modal" class="modal hidden">
-      <div class="modal-body">
-        <div class="modal-head">
-          <h4>Export to TD-3</h4>
-
-          <button id="td3-close" aria-label="Close">×</button>
-        </div>
-        <div class="modal-grid">
-          <label><span class="label-text">Group</span>
-            <input type="number" id="td3-group" class="input-sm" min="1" max="8" value="5" />
-          </label>
-          <label><span class="label-text">Pattern</span>
-            <input type="number" id="td3-pattern" class="input-sm" min="1" max="16" value="8" />
-          </label>
-        </div>
-        <div class="modal-actions">
-          <button id="td3-cancel" type="button" class="btn ghost">Cancel</button>
-          <button id="td3-confirm" type="button" class="btn primary">Export .seq</button>
         </div>
       </div>
     </div>
@@ -527,7 +506,7 @@
     <div id="td3-sysex-modal" class="modal hidden">
       <div class="modal-body">
         <div class="modal-head">
-          <h4 id="td3-sysex-title">Export TD-3 (SysEx)</h4>
+          <h4 id="td3-sysex-title">Write to TD-3</h4>
           <button id="td3-sysex-close" aria-label="Close">×</button>
         </div>
         <div class="modal-grid">
@@ -618,22 +597,19 @@
       </div>
     </div>
 
-    <div id="seq-modal" class="modal hidden">
+    <div id="seq-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="seq-modal-title">
       <div class="modal-body">
         <div class="modal-head">
-          <h4>Change Sequencer Type</h4>
+          <h4 id="seq-modal-title">Change Sequencer Type</h4>
         </div>
         <p>Switching sequencer type will clear the current pattern.</p>
         <div class="modal-actions">
-          <button id="seq-cancel" class="btn">Cancel</button>
-          <button id="seq-keep" class="btn">Keep Current Pattern</button>
-          <button id="seq-ok" class="btn danger">Clear Pattern</button>
-
+          <button id="seq-cancel" class="btn large">Cancel</button>
+          <button id="seq-keep" class="btn large">Keep Current Pattern</button>
+          <button id="seq-ok" class="btn large danger">Clear Pattern</button>
         </div>
       </div>
     </div>
-
-    <div id="toast" class="toast hidden"></div>
 
     <div id="dialog-modal" class="modal hidden">
       <div class="modal-body">
@@ -662,7 +638,7 @@
       </div>
     </div>
 
-    <div id="rename-modal" class="modal color-modal-toast hidden">
+    <div id="rename-modal" class="modal hidden">
       <div class="modal-body">
         <div class="modal-head">
           <h4 id="rename-title">Rename Device</h4>
@@ -680,7 +656,7 @@
     </div>
 
     <!-- Device color modal -->
-    <div id="color-modal" class="modal color-modal-toast hidden">
+    <div id="color-modal" class="modal color-picker hidden">
       <div class="modal-body">
         <div class="modal-head">
           <h4>Select a color</h4>
@@ -701,7 +677,7 @@
     </div>
 
     <!-- Default color modal -->
-    <div id="default-color-modal" class="modal color-modal-toast hidden">
+    <div id="default-color-modal" class="modal color-picker hidden">
       <div class="modal-body">
         <div class="modal-head">
           <h4>Select default color</h4>
@@ -725,9 +701,11 @@
   <dialog id="trig-editor" class="modal" aria-labelledby="trig-editor-title">
     <form class="modal-body">
       <header class="modal-head"><h4 id="trig-editor-title">Trig conditions</h4></header>
-      <fieldset data-gate>
-        <legend>Execution</legend>
-        <label>Condition <select aria-label="Execution condition"></select></label>
+      <fieldset data-gate aria-label="Execution">
+        <label class="trig-field">
+          <span class="label-text">Execution</span>
+          <span class="select-wrap"><select aria-label="Execution condition"></select></span>
+        </label>
         <div data-cycle hidden>
           <div class="trig-cycle-row" role="group" aria-label="Iteration A">
             <span aria-hidden="true">A</span><div data-cycle-a></div>
@@ -739,9 +717,11 @@
         <label data-probability hidden>Probability (%) <input type="number" required value="100" min="0" max="100"></label>
       </fieldset>
       <label class="trig-pitch-toggle"><input type="checkbox" name="pitchEnabled"> Pitch change</label>
-      <fieldset data-pitch hidden>
-        <legend>Pitch change</legend>
-        <label>Condition <select aria-label="Pitch change condition"></select></label>
+      <fieldset data-pitch aria-label="Pitch change" hidden>
+        <label class="trig-field">
+          <span class="label-text">Pitch condition</span>
+          <span class="select-wrap"><select aria-label="Pitch change condition"></select></span>
+        </label>
         <div data-cycle hidden>
           <div class="trig-cycle-row" role="group" aria-label="Iteration A">
             <span aria-hidden="true">A</span><div data-cycle-a></div>
@@ -784,11 +764,19 @@
     <form class="modal-body">
       <header class="modal-head">
         <h4 id="parameter-settings-title">Parameters</h4>
+        <button type="button" class="icon-btn icon-btn-plain" data-close aria-label="Close Parameters">
+          <i class="iconoir-xmark" aria-hidden="true"></i>
+        </button>
       </header>
-      <label class="parameter-field">
-        <span class="label-text">Adapter</span>
-        <div class="select-wrap"><select name="adapter"></select></div>
-      </label>
+      <div class="parameter-field">
+        <span class="label-text" id="parameter-adapter-label">Adapter</span>
+        <div class="parameter-adapters" role="group" aria-labelledby="parameter-adapter-label">
+          <button type="button" class="btn" data-adapter="midi" aria-pressed="false">Generic MIDI</button>
+          <button type="button" class="btn" data-adapter="live" aria-pressed="false">Ableton Live</button>
+          <button type="button" class="btn" data-adapter="g1" aria-pressed="false">Nord G1</button>
+          <button type="button" class="btn" data-adapter="g2" aria-pressed="false">Nord G2</button>
+        </div>
+      </div>
       <div class="parameter-destination" data-g2-track hidden>
         <label class="parameter-field">
           <span class="label-text">Slot</span>
@@ -796,7 +784,7 @@
             <select name="g2Slot"><option value="0">A</option><option value="1">B</option><option value="2">C</option><option value="3">D</option></select>
           </div>
         </label>
-        <button type="button" class="icon-btn" id="g2-open-browser" title="Inspect patch" aria-label="Inspect patch">
+        <button type="button" class="icon-btn icon-btn-plain" id="g2-open-browser" title="Inspect patch" aria-label="Inspect patch">
           <i class="iconoir-search" aria-hidden="true"></i>
         </button>
       </div>
@@ -807,7 +795,7 @@
             <select name="g1Slot"><option value="0">A</option><option value="1">B</option><option value="2">C</option><option value="3">D</option></select>
           </div>
         </label>
-        <button type="button" class="icon-btn" data-g1-refresh title="Refresh Nord G1 slot" aria-label="Refresh Nord G1 slot">
+        <button type="button" class="icon-btn icon-btn-plain" data-g1-refresh title="Refresh Nord G1 slot" aria-label="Refresh Nord G1 slot">
           <i class="iconoir-refresh" aria-hidden="true"></i>
         </button>
       </div>
@@ -816,7 +804,7 @@
           <span class="label-text">Live track</span>
           <div class="select-wrap"><select name="liveTrack"></select></div>
         </label>
-        <button type="button" class="icon-btn" data-live-refresh title="Refresh Live tracks" aria-label="Refresh Live tracks">
+        <button type="button" class="icon-btn icon-btn-plain" data-live-refresh title="Refresh Live tracks" aria-label="Refresh Live tracks">
           <i class="iconoir-refresh" aria-hidden="true"></i>
         </button>
       </div>
@@ -830,7 +818,10 @@
           <div class="select-wrap"><select name="launcherChannel"></select></div>
         </label>
       </div>
-      <div class="parameter-assignment-list" aria-label="Parameter lanes"></div>
+      <div class="parameter-field">
+        <span class="label-text" id="parameter-lanes-label">Parameter lanes</span>
+        <div class="parameter-assignment-list" role="group" aria-labelledby="parameter-lanes-label"></div>
+      </div>
       <div hidden>
         <select name="g2Parameter"></select>
         <select name="g1Parameter"></select>
@@ -853,8 +844,8 @@
       <p data-status role="status"></p>
       <p data-message role="status"></p>
       <footer class="modal-actions">
-        <button class="btn ghost" type="button" data-close>Cancel</button>
-        <button class="btn primary" type="submit">Save</button>
+        <button class="btn secondary" type="button" data-close>Cancel</button>
+        <button class="btn" type="submit">Save</button>
       </footer>
     </form>
   </dialog>

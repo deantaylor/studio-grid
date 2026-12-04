@@ -38,7 +38,7 @@ export function mountTrigEditor({ read, send }) {
         const value = index + 1;
         const button = document.createElement("button");
         button.type = "button";
-        button.className = "icon-btn";
+        button.className = "icon-btn icon-btn-plain";
         button.setAttribute("aria-label", `${parameter} = ${value}`);
         const icon = document.createElement("i");
         icon.className = `iconoir-number-${value}-square`;
