@@ -186,14 +186,18 @@ test("the server visits all four assigned lanes on a lock-only pattern regardles
   const { midiEvents, parameterVisits } = checkStep(state, playback, 0);
   assert.equal(midiEvents.length, 0);
   assert.equal(parameterVisits[0].hasNote, false);
-  time(60);
-  playback.sample(12);
+  for (let now = 60; now < 120; now += 10) {
+    time(now);
+    playback.sample(now / 5);
+  }
+  const interpolatedCCs = new Set(writes.slice(4).map(({ bytes }) => bytes[1]));
+  assert.deepEqual(interpolatedCCs, new Set([23, 24, 25, 26]));
   time(120);
   checkStep(state, playback, 6);
   time(240);
   checkStep(state, playback, 12);
+  assert.deepEqual(writes.slice(-4).map(({ bytes }) => bytes[2]), [50, 51, 52, 53]);
   playback.reset();
-  assert.equal(writes.length, 20);
   assert.deepEqual(writes.slice(0, 4).map(({ out, bytes }) => [out, ...bytes]), [
     ["synth", 0xb0, 23, 0], ["synth", 0xb0, 24, 1], ["synth", 0xb0, 25, 2], ["synth", 0xb0, 26, 3]
   ]);
@@ -450,11 +454,15 @@ test("intermediates share a port budget while notes, endpoints and restoration r
     }
   }
   checkStep(state, playback, 0);
-  for (let now = 40; now < 1000; now += 40) {
+  for (let now = 10; now < 1000; now += 10) {
     time(now);
     playback.sample(now / 4);
   }
-  assert.equal(writes.length, 32 + 125);
+  const intermediates = writes.slice(32);
+  assert.ok(intermediates.length >= 120 && intermediates.length <= 125);
+  for (let window = 0; window < 1000; window += 100) {
+    assert.ok(intermediates.some(({ now }) => now >= window && now < window + 100));
+  }
   time(1000);
   for (let step = 1; step <= 15; step++) checkStep(state, playback, step * 6);
   assert.deepEqual(writes.slice(-32).map(({ bytes }) => bytes[2]), Array(32).fill(127));
@@ -796,4 +804,153 @@ test("a Live slide cannot start from a lock rejected by the write limit", () => 
   assert.deepEqual(writes, [["boundary", 20]]);
   visit(engine, steps, 4);
   assert.deepEqual(writes, [["boundary", 20], ["boundary", 80]]);
+});
+
+test("clearing an active step removes its locks and slide flags only when enabled", () => {
+  const state = new SGridState();
+  const pattern = state.pages[1].patterns[1];
+  state.toggleStep(0, 6);
+  state.setParameterStep(1, 1, 0, 0, lock(0, true));
+  state.toggleStep(0, 6);
+  assert.deepEqual(pattern.parameterSteps[0][0], lock(0, true));
+
+  state.clearParameterLocksWhenStepInactive = true;
+  state.toggleStep(0, 6);
+  state.setParameterStep(1, 1, 1, 0, lock(100));
+  state.setParameterStep(1, 1, 1, 1, lock(40));
+  state.setTrig(1, 1, 0, { condition: "probability", probability: 50 });
+  state.toggleStep(0, 6);
+  assert.equal(pattern.parameterSteps[0][0], undefined);
+  assert.equal(pattern.parameterSteps[1][0], undefined);
+  assert.equal(pattern.steps[0].trig, undefined);
+  assert.deepEqual(pattern.parameterSteps[1][1], lock(40));
+});
+
+test("clearing locks follows the last poly note and preserves a lock during a pitch move", () => {
+  const state = new SGridState();
+  const pattern = state.pages[1].patterns[1];
+  state.setSequencerType(1, "poly");
+  state.clearParameterLocksWhenStepInactive = true;
+  state.toggleStep(0, 6);
+  state.toggleStep(0, 5);
+  state.setParameterStep(1, 1, 0, 0, lock(20));
+  state.toggleStep(0, 5);
+  assert.deepEqual(pattern.parameterSteps[0][0], lock(20));
+  assert.equal(state.moveSteps([{ x: 0, y: 6 }], 0, -1).ok, true);
+  assert.deepEqual(pattern.parameterSteps[0][0], lock(20));
+  state.toggleStep(0, 5);
+  assert.equal(pattern.parameterSteps[0][0], undefined);
+});
+
+test("Monome flicker brightens normal locked keys and dims keys near full brightness", () => {
+  const state = new SGridState();
+  state.setParameterAssignment(1, 0, assignment(0));
+  state.toggleStep(0, 6);
+  state.toggleStep(1, 6);
+  state.setParameterStep(1, 1, 0, 0, lock(0));
+  state.setParameterStep(1, 1, 0, 2, lock(10));
+  state.setParameterStep(1, 1, 1, 3, lock(100));
+  state.toggleStep(4, 6);
+  state.setStepAccent(4, 6, true);
+  state.setParameterStep(1, 1, 0, 4, lock(20));
+  state.toggleStep(5, 6);
+  state.setParameterStep(1, 1, 0, 5, lock(30));
+  state.ledLevels.playhead = 15;
+  state.playheads[1] = 5;
+  const frame = state.renderMonomeFrame();
+  assert.ok(frame[6 * 16] > 0 && frame[6 * 16] < 15);
+  assert.equal(frame[6 * 16 + 4], 14);
+  assert.equal(frame[6 * 16 + 5], 15);
+  const flicker = frame.slice();
+  state.flickerParameterLocks(flicker);
+  assert.equal(flicker[6 * 16], 15);
+  assert.equal(flicker[6 * 16 + 1], frame[6 * 16 + 1]);
+  assert.equal(flicker[6 * 16 + 2], frame[6 * 16 + 2]);
+  assert.equal(flicker[6 * 16 + 3], frame[6 * 16 + 3]);
+  assert.equal(flicker[6 * 16 + 4], 3);
+  assert.equal(flicker[6 * 16 + 5], 3);
+});
+
+test("editing an existing lock keeps queued step visits and uses the latest value", () => {
+  const state = routedState();
+  const { playback, writes, invalidations } = host();
+  const lane = assignment(0);
+  state.setParameterAssignment(1, 0, lane);
+  state.setParameterStep(1, 1, 0, 0, lock(20));
+  playback.configure(state.parameterConfig(), { verified: lane.id });
+  invalidations.length = 0;
+  state.setParameterStep(1, 1, 0, 0, { lock: 90 });
+  playback.configure(state.parameterConfig());
+  assert.deepEqual(invalidations, []);
+  checkStep(state, playback, 0);
+  assert.equal(writes.at(-1).bytes[2], 90);
+});
+
+test("G2 slide samples reach the USB worker without the generic lane interval", () => {
+  let now = 0;
+  const writes = [];
+  const playback = new ParameterPlayback({
+    send() {}, now: () => now, available: () => true, invalidate() {}, report: assert.fail,
+    sendG2: ({ value }, _lane, { kind }) => (writes.push([now, value, kind]), true)
+  });
+  playback.owner = true;
+  const lane = {
+    adapter: "g2", id: "g2", slot: 0,
+    native: { area: 0, module: 1, parameter: 0, min: 0, max: 127 },
+    baseline: { value: 76 }, live: { version: 1 }
+  };
+  playback.configure({ tracks: [{ device: { adapter: "g2" }, pattern: 1,
+    steps: [null, [{ 0: lock(0, true), 1: lock(120) }]], lanes: [lane] }], reserved: [] });
+
+  const step = { page: 0, pattern: 1, step: 0, length: 16, tick: 0, baseTick: 0, stepTicks: 24, swingTicks: 0 };
+  playback.visit(step);
+  now = 5;
+  playback.sample(1);
+  now = 10;
+  playback.sample(2);
+  playback.sample(2.01);
+  now = 15;
+  playback.visit({ ...step, step: 1, tick: 24, baseTick: 24 });
+  assert.deepEqual(writes, [[0, 0, "boundary"], [5, 5, "intermediate"], [10, 10, "intermediate"], [15, 120, "boundary"]]);
+});
+
+test("parameter locks leave the Monome launcher frame untouched", () => {
+  const state = new SGridState();
+  state.setParameterAssignment(1, 0, assignment(0));
+  state.setParameterStep(1, 1, 0, 3, lock(0));
+  state.patternControlMode = true;
+  const frame = state.renderPatternControlLED();
+  const original = frame.slice();
+  state.flickerParameterLocks(frame);
+  assert.deepEqual(frame, original);
+});
+
+test("CC, G1 and Live use consecutive slide samples within 40 ms", () => {
+  let now = 0;
+  const writes = [];
+  const playback = new ParameterPlayback({
+    send: (_port, bytes) => writes.push(["midi", bytes[2], now]),
+    sendG1: (_lane, value) => (writes.push(["g1", value, now]), true),
+    sendLive: (_lane, value) => (writes.push(["live", value, now]), true),
+    g1OutputId: () => "editor",
+    now: () => now, available: () => true, invalidate() {}, report: assert.fail
+  });
+  playback.owner = true;
+  const tracks = ["midi", "g1", "live"].map((adapter) => ({
+    device: { adapter }, pattern: 1, steps: [null, [{ 0: lock(0, true), 1: lock(120) }]],
+    lanes: [adapter === "midi" ? assignment(0) : {
+      adapter, id: adapter, slot: 0, liveTrack: { index: 0 },
+      native: { area: 0, module: 1, device: 0, parameter: 0, min: 0, max: 127 },
+      baseline: { value: 76 }, live: { version: 1 }
+    }]
+  }));
+  playback.configure({ tracks, reserved: [] }, { verified: assignment(0).id });
+  tracks.forEach((_, page) => playback.visit({
+    page, pattern: 1, step: 0, length: 16, tick: 0, baseTick: 0, stepTicks: 24, swingTicks: 0
+  }));
+  for (now = 10; now <= 30; now += 10) playback.sample(now / 5);
+  for (const adapter of ["midi", "g1", "live"]) {
+    assert.deepEqual(writes.filter(([route]) => route === adapter).map(([, value, at]) => [value, at]),
+      [[0, 0], [10, 10], [20, 20], [30, 30]]);
+  }
 });

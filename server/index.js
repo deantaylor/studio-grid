@@ -537,6 +537,8 @@ let linkTimer = null;
 let linkNextStep = null;
 let linkPreviousSample = null;
 let lastPresentedClock = null;
+let parameterFlickering = false;
+let parameterFlickerTimer = null;
 let linkLaunchAtMs = null;
 const eventListeners = new Set(); // track ws subscribed to musical events
 let parameterOutputOwner = null;
@@ -598,6 +600,7 @@ updateFullScaleMode(lastGridDevices);
 const TARGET_FPS = 60;
 const FRAME_INTERVAL_MS = Math.round(1000 / TARGET_FPS);
 const SLIDE_ANIM_INTERVAL = FRAME_INTERVAL_MS;
+const PARAMETER_FLICKER_MS = 8;
 const GRID_SIZE = 16 * 8;
 const SMALL_DIFF_THRESHOLD = 8; // <=8 LEDs can use diff packets
 let frontFrame = new Array(GRID_SIZE).fill(0);
@@ -961,6 +964,7 @@ function broadcastState(ws = null) {
     baseDivision: state.baseDivision,
     gateLength: state.gateLength,
     gateLedBoost: !!state.gateLedBoost,
+    clearParameterLocksWhenStepInactive: state.clearParameterLocksWhenStepInactive,
     midi: state.midi,
     currentPage: state.currentPage,
     patternControlMode: state.patternControlMode,
@@ -1352,6 +1356,7 @@ function handleClientMessage(ws, data) {
         const bpm = Math.max(20, Math.min(300, Math.round(data.bpm * 10) / 10));
         if (bpm !== externalBpm) {
           externalBpm = bpm;
+          state.animationTempo = bpm;
           broadcast({ type: "external_tempo", bpm });
         }
       }
@@ -1579,14 +1584,26 @@ function handleClientMessage(ws, data) {
         nativeParameterSteps.setEnabled(data.enabled);
         if (!data.enabled) nordG2Playback.stop();
         broadcast({ type: "parameter_playback_enabled", enabled: data.enabled });
+        renderAndPush();
       }
       break;
+    case "set_clear_parameter_locks_when_step_inactive":
+      if (typeof data.enabled === "boolean") {
+        state.clearParameterLocksWhenStepInactive = data.enabled;
+        broadcast({ type: "clear_parameter_locks_when_step_inactive", enabled: data.enabled });
+      }
+      break;
+    case "set_parameter_steps":
     case "set_parameter_step": {
       if (!Number.isInteger(data.lane) || !state.parameterTrack(data.page)?.parameterLanes[data.lane]) break;
-      const edit = {};
-      if (data.lock === null || (Number.isInteger(data.lock) && data.lock >= 0 && data.lock <= 127)) edit.lock = data.lock;
-      if (typeof data.slide === "boolean") edit.slide = data.slide;
-      state.setParameterStep(data.page, data.pattern, data.lane, data.step, edit);
+      const edits = data.type === "set_parameter_step" ? [data] : data.edits;
+      if (!Array.isArray(edits) || edits.length > 16) break;
+      for (const entry of edits) {
+        const edit = {};
+        if (entry?.lock === null || (Number.isInteger(entry?.lock) && entry.lock >= 0 && entry.lock <= 127)) edit.lock = entry.lock;
+        if (typeof entry?.slide === "boolean") edit.slide = entry.slide;
+        if (Object.keys(edit).length) state.setParameterStep(data.page, data.pattern, data.lane, entry.step, edit);
+      }
       renderAndPush();
       break;
     }
@@ -2220,8 +2237,9 @@ function prepareMusicalStep(tick, { atMs, intervalMs }) {
   return { tick, clock, duration, midiEvents, patternSwitches, barChanges, barPlayheadChanges };
 }
 
-function presentMusicalStep({ clock, duration, midiEvents, patternSwitches, barChanges, barPlayheadChanges }) {
+function presentMusicalStep({ tick, clock, duration, midiEvents, patternSwitches, barChanges, barPlayheadChanges }) {
   lastPresentedClock = clock;
+  state.animationClock = { beat: tick / PPQN_EXT, atMs: clock.atMs, beatMs: duration * 4 };
   const now = performance.now();
   for (const event of midiEvents) {
     if (event.type === "midi_note") state.presentMidiNote(event);
@@ -2236,8 +2254,19 @@ function presentMusicalStep({ clock, duration, midiEvents, patternSwitches, barC
   const ignorePatternControl = !monomeControlsEnabled() && !state.patternControlMode;
   const frame = state.renderMonomeFrame(Date.now(), { uiMode: fullScaleMode, ignorePatternControl, includeMicroHint: false });
   enqueueLedFrame(frame);
+  const flash = gridConnected && tick % PPQN_EXT === 0;
+  if (flash) parameterFlickering = true;
   // The next lookahead can begin before the periodic LED timer sees this pulse.
-  frameTick();
+  frameTick({ presentPatternBeat: true });
+  if (flash) {
+    clearTimeout(parameterFlickerTimer);
+    parameterFlickerTimer = setTimeout(() => {
+      parameterFlickering = false;
+      dirtyFrame = true;
+      frameTick();
+    }, PARAMETER_FLICKER_MS);
+    parameterFlickerTimer.unref();
+  }
   if (patternSwitches?.length) {
     patternSwitches.forEach((sw) => broadcastPatternStatus(sw.page));
   }
@@ -2258,6 +2287,7 @@ function setTransportRunning(running) {
 function updateLinkStatus() {
   if (clockSource !== "link") return;
   transport.bpm = link.tempo;
+  state.animationTempo = link.tempo;
   broadcastClockStatus();
 }
 
@@ -2394,6 +2424,7 @@ function setClockSource(source, owner = null, preserveTransport = false) {
     return;
   }
   clockSource = source;
+  state.animationTempo = source === "link" ? link.tempo : source === "external" ? externalBpm : null;
   transport.mode = source === "link" ? "LINK" : source === "external" ? "EXTERNAL_MIDI" : "INTERNAL";
   transport.bpm = source === "link" ? link.tempo : state.tempo;
   if (preserveTransport && transport.running) {
@@ -2419,6 +2450,7 @@ function advancePlaybackGeneration(initiator) {
 function startTick({ tick = 0, initiator } = {}) {
   preparedStep = null;
   lastPresentedClock = null;
+  state.animationClock = null;
   advancePlaybackGeneration(initiator);
   resetParameterPlayback();
   setTransportRunning(true);
@@ -2471,6 +2503,10 @@ function clearLinkTransport() {
 }
 
 function stopTick(initiator) {
+  clearTimeout(parameterFlickerTimer);
+  const wasFlickering = parameterFlickering;
+  parameterFlickering = false;
+  state.animationClock = null;
   clearLinkTransport();
   lastPresentedClock = null;
   preparedStep = null;
@@ -2484,6 +2520,7 @@ function stopTick(initiator) {
   state.resetTickCounters();
   state.syncPlayheads(0);
   renderAndPush(); // show playhead reset
+  if (wasFlickering) frameTick();
   broadcastClockStatus();
 }
 
@@ -2504,6 +2541,7 @@ function broadcastClockStatus(ws = null) {
     clockInput: clockInputId,
     tick: transport.tick,
     bpm: transport.bpm,
+    clock: lastPresentedClock,
     generation: playbackGeneration
   };
   if (clockSource === "link") {
@@ -2709,7 +2747,7 @@ function applyHardwareChainPreview(frame) {
 function broadcastNoteChainCreated({ startX, endX, degree, octave }) {
   const y = state.rowForNote(degree, octave, { uiMode: fullScaleMode });
   if (y == null) return;
-  broadcast({ type: "note_chain_created", view: noteChainView(), startX, endX, y });
+  broadcast({ type: "note_chain_created", view: noteChainView(), startX, endX, y, beatMs: state.animationBeatDurationMs() });
 }
 
 function getNoteChainFrame() {
@@ -2779,7 +2817,7 @@ function pushTrackActivity() {
   }
 }
 
-function frameTick() {
+function frameTick({ presentPatternBeat = false } = {}) {
   if (ledPaused) return;
   if (!dirtyFrame || !backFrame) return;
   const page = state.currentPage;
@@ -2798,11 +2836,13 @@ function frameTick() {
   const gridPlayheadChanged = gridPlayhead !== lastGridPlayhead || launcherPlayhead !== lastLauncherPlayhead;
   lastGridPlayhead = gridPlayhead;
   lastLauncherPlayhead = launcherPlayhead;
-  const displayFrame = applyHardwareChainPreview(backFrame);
+  const displayFrame = applyHardwareChainPreview(backFrame.slice());
   applyGridPlayhead(displayFrame, gridPlayhead);
+  if (gridConnected && parameterFlickering) state.flickerParameterLocks(displayFrame, noteChains.activeCells);
   if (framesEqual(displayFrame, frontFrame) && !forceNextSend) {
     dirtyFrame = false;
     if (noteChainsChanged || gridPlayheadChanged) broadcastLedUIFrame(null, noteChains, gridPlayhead, launcherPlayhead);
+    if (presentPatternBeat) pushPatternControllerFrames();
     return;
   }
   dirtyFrame = false;
@@ -2816,6 +2856,10 @@ function frameTick() {
   frontFrame = displayFrame.slice();
   forceNextSend = false;
   broadcastLedUIFrame(null, noteChains, gridPlayhead, launcherPlayhead);
+  pushPatternControllerFrames();
+}
+
+function pushPatternControllerFrames() {
   const patternDevices = patternControllerDevices();
   if (patternDevices.length) {
     const patternFrame = state.renderPatternControlLED();

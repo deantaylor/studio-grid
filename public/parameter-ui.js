@@ -1,10 +1,13 @@
+import { animationPhase, beatDurationMs } from "./sequencer-animation.js";
 import {
   isLauncherParameterPage, isLockCC, LAUNCHER_PARAMETER_PAGE, PARAMETER_LANE_COUNT, SPECIAL_CONTROLLERS
 } from "./parameter-midi.js";
+import { parameterSlideDistance } from "./parameter-engine.js";
 import { parameterAddressKey, parameterValue } from "./parameter-target.js";
 import { mountNordG1Browser } from "./nord-g1-browser.js";
 
 const DRAG_DISTANCE = 4;
+const SNAP_DISTANCE = 3;
 
 function fillRatio(lane, value) {
   const min = lane?.native?.min ?? 0;
@@ -87,9 +90,15 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
   let observed = null;
   let captured = null;
   let pointer = null;
+  let selectedLocks = new Set();
+  const marquee = document.createElement("div");
+  marquee.className = "parameter-marquee";
+  marquee.hidden = true;
+  columns.append(marquee);
   let context = null;
   let identity = "";
   let defaultFill = "";
+  let visibleSlides = false;
   const g1 = mountNordG1Browser({
     form, connections, midi, requestMidiAccessSysex, slot: () => editingDevice().slot,
     active: () => dialog.open && editingDevice().adapter === "g1", status: updateStatus,
@@ -108,7 +117,7 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
   }).observe(reveal);
 
   function edit(target, changes) {
-    if (laneAt(target)) send({ type: "set_parameter_step", ...target, ...changes });
+    return laneAt(target) && send({ type: "set_parameter_step", ...target, ...changes });
   }
 
   function targetAt(index) {
@@ -120,16 +129,72 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
     return page === 0 ? { page: LAUNCHER_PARAMETER_PAGE + lane, lane: 0 } : { page, lane };
   }
 
-  function updatePointer(event, button) {
-    if (!pointer.absolute || pointer.wheeled) return;
-    if (Math.abs(event.clientY - pointer.y) >= DRAG_DISTANCE) pointer.drag = true;
+  function finishPointer() {
+    pointer = null;
+    marquee.hidden = true;
+  }
+
+  function updateMarquee(x, y) {
+    const { bounds, x: startX, y: startY, fills } = pointer;
+    const left = Math.max(bounds.left, Math.min(startX, x));
+    const top = Math.max(bounds.top, Math.min(startY, y));
+    const right = Math.min(bounds.right, Math.max(startX, x));
+    const bottom = Math.min(bounds.bottom, Math.max(startY, y));
+    const scaleX = columns.offsetWidth / bounds.width;
+    const scaleY = columns.offsetHeight / bounds.height;
+    marquee.style.left = `${(left - bounds.left) * scaleX}px`;
+    marquee.style.top = `${(top - bounds.top) * scaleY}px`;
+    marquee.style.width = `${(right - left) * scaleX}px`;
+    marquee.style.height = `${(bottom - top) * scaleY}px`;
+    marquee.hidden = false;
+    selectedLocks = new Set(fills.filter(([, rect]) =>
+      rect.left <= right && rect.right >= left && rect.top <= bottom && rect.bottom >= top
+    ).map(([step]) => step));
+    render();
+  }
+
+  function updateLocks(values) {
+    const changed = values.filter(({ step, lock }) => pointer.values.get(step) !== lock);
+    if (!changed.length) return;
+    const sent = changed.length === 1
+      ? edit({ ...pointer.target, step: changed[0].step }, { lock: changed[0].lock })
+      : send({ type: "set_parameter_steps", ...pointer.target, edits: changed });
+    if (sent) {
+      for (const { step, lock } of changed) pointer.values.set(step, lock);
+      render();
+    }
+  }
+
+  function updatePointer(event) {
+    if (pointer.wheeled) return;
+    const dx = event.clientX - pointer.x;
+    const dy = event.clientY - pointer.y;
+    if (pointer.selecting ? Math.hypot(dx, dy) >= DRAG_DISTANCE : Math.abs(dy) >= DRAG_DISTANCE) pointer.drag = true;
     if (!pointer.drag) return;
-    const rect = button.getBoundingClientRect();
-    const lane = laneAt(pointer.target);
-    const min = lane?.native?.min ?? 0;
-    const max = lane?.native?.max ?? 127;
-    pointer.value = parameterValue(lane, min + (rect.bottom - event.clientY) / rect.height * (max - min));
-    paint(button, pointer.value, true, lane);
+    if (pointer.selecting) {
+      updateMarquee(event.clientX, event.clientY);
+      return;
+    }
+    const { target, lane, bounds, absolute, initial, anchors, startValue } = pointer;
+    const min = lane.native?.min ?? 0;
+    const max = lane.native?.max ?? 127;
+    const scale = (max - min) / bounds.height;
+    const raw = absolute ? min + (bounds.bottom - event.clientY) * scale : startValue - dy * scale;
+    const low = min - Math.min(...initial.values());
+    const high = max - Math.max(...initial.values());
+    const delta = Math.round(Math.max(low, Math.min(high, raw - startValue)));
+    let aligned = delta;
+    let closest = SNAP_DISTANCE * scale;
+    for (const anchor of anchors) {
+      for (const value of initial.values()) {
+        const candidate = anchor - value;
+        const distance = Math.abs(candidate - (raw - startValue));
+        if (candidate < low || candidate > high || distance > closest) continue;
+        aligned = candidate;
+        closest = distance;
+      }
+    }
+    updateLocks(Array.from(initial, ([step, value]) => ({ step, lock: value + aligned })));
   }
 
   function laneAt({ page, lane }) {
@@ -198,43 +263,9 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
     button.type = "button";
     button.className = "parameter-step";
     button.append(document.createElement("span"));
-    let lastRelease = null;
-    let previousRelease = null;
-    button.onpointerdown = (event) => {
-      const target = targetAt(index);
-      if (event.button !== 0 || pointer || button.disabled || !laneAt(target)) return;
-      const absolute = event.metaKey || event.ctrlKey;
-      if (absolute) event.preventDefault();
-      pointer = { id: event.pointerId, button, target, y: event.clientY, absolute };
-      button.setPointerCapture(event.pointerId);
-    };
-    button.onpointermove = (event) => {
-      if (pointer?.id === event.pointerId) updatePointer(event, button);
-    };
-    button.onpointerup = (event) => {
-      if (pointer?.id !== event.pointerId) return;
-      updatePointer(event, button);
-      const { target, value } = pointer;
-      pointer = null;
-      previousRelease = lastRelease;
-      lastRelease = { ...target, adjusted: value !== undefined };
-      if (lastRelease.adjusted) {
-        edit(target, { lock: value });
-        render();
-      }
-    };
-    button.onlostpointercapture = button.onpointercancel = (event) => {
-      if (pointer?.id !== event.pointerId) return;
-      pointer = null;
-      render();
-    };
     button.ondblclick = () => {
-      const releases = [previousRelease, lastRelease];
-      previousRelease = lastRelease = null;
       const target = targetAt(index);
-      if (releases.some((release) => release && (release.adjusted ||
-          release.page !== target.page || release.pattern !== target.pattern ||
-          release.lane !== target.lane || release.step !== target.step))) return;
+      if (releases.some((release) => release.adjusted || release.step !== target.step)) return;
       const step = playback.tracks[target.page]?.steps[target.pattern]?.[target.lane]?.[target.step];
       if (!button.disabled && step?.lock != null) edit(target, { lock: null });
     };
@@ -260,16 +291,67 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
     return button;
   });
 
-  columns.addEventListener("wheel", (event) => {
-    if (!pointer || !event.deltaY) return;
-    const { button, target } = pointer;
+  const releases = [];
+  columns.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0 || pointer) return;
+    const button = event.target.closest(".parameter-step");
+    const index = stepButtons.indexOf(button);
+    const target = targetAt(Math.max(index, 0));
     const lane = laneAt(target);
-    if (!lane || button.disabled) return;
+    if (!lane) return;
+    const { length, bar } = view();
+    const steps = playback.tracks[target.page].steps[target.pattern]?.[target.lane] ?? {};
+    const locked = index >= 0 && !button.disabled && steps[target.step]?.lock != null;
+    const absolute = (event.metaKey || event.ctrlKey) && index >= 0 && !button.disabled;
+    const inSelection = locked && selectedLocks.has(target.step);
+    const onFill = locked && event.clientY >= button.firstElementChild.getBoundingClientRect().top;
+    const selecting = event.shiftKey || !(absolute || onFill);
+    if (absolute) event.preventDefault();
+    const indices = !selecting && inSelection ? [...selectedLocks] : [target.step];
+    const startValue = parameterValue(lane, steps[target.step]?.lock ?? lane.baseline?.value ?? lane.native?.min ?? 0);
+    const initial = new Map(indices.map((step) => [step, parameterValue(lane, steps[step]?.lock ?? startValue)]));
+    const anchors = Object.entries(steps).filter(([step, entry]) =>
+      Number(step) < length && entry.lock != null && !initial.has(Number(step))
+    ).map(([, entry]) => parameterValue(lane, entry.lock));
+    const fills = selecting ? stepButtons.flatMap((column, i) => {
+      const step = bar * 16 + i;
+      return column.disabled || steps[step]?.lock == null ? [] : [[step, column.firstElementChild.getBoundingClientRect()]];
+    }) : [];
+    pointer = {
+      id: event.pointerId, button, target, lane, absolute, selecting, startValue, initial, anchors, fills,
+      x: event.clientX, y: event.clientY, bounds: (selecting ? columns : button).getBoundingClientRect(),
+      values: new Map(locked && !selecting ? initial : [])
+    };
+    (button || columns).setPointerCapture(event.pointerId);
+  });
+  columns.addEventListener("pointermove", (event) => {
+    if (pointer?.id === event.pointerId) updatePointer(event);
+  });
+  columns.addEventListener("pointerup", (event) => {
+    if (pointer?.id !== event.pointerId) return;
+    updatePointer(event);
+    const { target, selecting, drag, wheeled } = pointer;
+    if (!drag && !wheeled && (selecting || !selectedLocks.has(target.step))) selectedLocks.clear();
+    releases.push({ step: target.step, adjusted: drag || wheeled });
+    if (releases.length > 2) releases.shift();
+    finishPointer();
+    render();
+  });
+  for (const type of ["pointercancel", "lostpointercapture"]) {
+    columns.addEventListener(type, (event) => {
+      if (pointer?.id !== event.pointerId) return;
+      finishPointer();
+      render();
+    });
+  }
+  columns.addEventListener("wheel", (event) => {
+    if (!pointer || !event.deltaY || pointer.drag) return;
+    const { button, target, lane, startValue, values } = pointer;
+    if (!button || button.disabled) return;
     event.preventDefault();
     pointer.wheeled = true;
-    const value = Number(button.dataset.value || lane?.native?.min || 0);
-    pointer.value = parameterValue(lane, value + Math.sign(event.deltaY));
-    paint(button, pointer.value, true, lane);
+    const value = values.get(target.step) ?? startValue;
+    updateLocks([{ step: target.step, lock: parameterValue(lane, value + Math.sign(event.deltaY)) }]);
   }, { passive: false });
 
   slideMenu.onclick = () => {
@@ -287,12 +369,11 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
     if (event.key === "Escape") menu.hidden = true;
   };
 
-  function paint(button, value, locked, lane) {
+  function paint(button, value, filled, lane) {
     const text = value == null ? "" : String(value);
     if (button.dataset.value !== text) button.dataset.value = text;
-    button.classList.toggle("locked", locked);
     button.classList.toggle("unknown", value == null);
-    if (locked) {
+    if (filled) {
       const fill = String(fillRatio(lane, value));
       if (button.style.getPropertyValue("--parameter-lock-fill") !== fill) {
         button.style.setProperty("--parameter-lock-fill", fill);
@@ -301,13 +382,17 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
   }
 
   function render() {
-    const { page, pattern, bar, length, playheadColumn, playheadColor, trackColor } = view();
+    const { page, pattern, bar, length, playheadColumn, playheadColor, trackColor, running } = view();
     if (reveal.inert) return;
+    columns.classList.toggle("transport-running", running);
+    if (!running) columns.style.removeProperty("--parameter-slide-opacity");
     const selected = selection[page];
     const nextIdentity = `${page}/${pattern}/${bar}/${selected}`;
     const viewChanged = identity !== nextIdentity;
     if (viewChanged) {
-      pointer = null;
+      finishPointer();
+      selectedLocks.clear();
+      releases.length = 0;
       menu.hidden = true;
       identity = nextIdentity;
     }
@@ -315,7 +400,8 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
     const track = playback.tracks[target.page];
     const lane = track?.lanes[target.lane];
     if (!lane) {
-      pointer = null;
+      finishPointer();
+      selectedLocks.clear();
       context = null;
       menu.hidden = true;
     }
@@ -325,7 +411,22 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
       ? Number(lane.live.value.toPrecision(7)) : baseline;
     const baselineLabel = baseline == null ? "Default unknown" :
       laneStatus.valid ? `Default ${displayedBaseline}` : `Saved default ${displayedBaseline}, confirmation required`;
-    const steps = track?.steps[pattern]?.[target.lane];
+    const steps = { ...track?.steps[pattern]?.[target.lane] };
+    for (const [step, lock] of pointer?.values ?? []) steps[step] = { ...steps[step], lock };
+    const trigs = track?.trigs?.[pattern];
+    const intermediate = new Map();
+    for (const [key, source] of Object.entries(steps)) {
+      const step = Number(key);
+      if (step >= length || !source.slide || source.lock == null) continue;
+      const distance = parameterSlideDistance(steps, step, length, trigs);
+      if (distance < 2) continue;
+      const from = parameterValue(lane, source.lock);
+      const to = parameterValue(lane, steps[(step + distance) % length].lock);
+      if (from === to) continue;
+      for (let offset = 1; offset < distance; offset++) {
+        intermediate.set((step + offset) % length, from + (to - from) * offset / distance);
+      }
+    }
     if (strip.style.getPropertyValue("--parameter-track-color") !== trackColor) {
       strip.style.setProperty("--parameter-track-color", trackColor);
     }
@@ -349,6 +450,7 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
         button.setAttribute("aria-label", label);
       }
     });
+    visibleSlides = false;
     stepButtons.forEach((button, index) => {
       const abs = bar * 16 + index;
       const step = steps?.[abs];
@@ -357,17 +459,23 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
       const disabled = !inPattern || !lane;
       if (button.disabled !== disabled) button.disabled = disabled;
       const sliding = locked && !!step.slide && inPattern;
-      const conditional = locked && !!track?.trigs?.[pattern]?.[abs];
+      const conditional = locked && !!trigs?.[abs];
+      const slideValue = intermediate.get(abs);
+      visibleSlides ||= sliding || slideValue !== undefined;
+      if (!locked || disabled) selectedLocks.delete(abs);
+      button.classList.toggle("selected", selectedLocks.has(abs));
+      button.classList.toggle("interpolating", slideValue !== undefined);
       button.classList.toggle("trig-conditioned", conditional);
       button.classList.toggle("sliding", sliding);
       button.classList.toggle("playing", inPattern && index === playheadColumn);
-      const value = locked ? parameterValue(lane, step.lock) : baseline;
-      const title = `Step ${abs + 1}, ${!lane ? "lane unassigned" : locked ? `lock ${value}` : baselineLabel}${sliding ? ", slide" : ""}${conditional ? ", conditional" : ""}`;
+      const value = locked ? parameterValue(lane, step.lock) : slideValue ?? baseline;
+      const title = `Step ${abs + 1}, ${!lane ? "lane unassigned" : locked ? `lock ${value}` : slideValue !== undefined ? "slide in progress" : baselineLabel}${sliding ? ", slide" : ""}${conditional ? ", conditional" : ""}`;
       if (button.title !== title) {
         button.title = title;
         button.setAttribute("aria-label", title);
       }
-      if (pointer?.button !== button || pointer.value === undefined) paint(button, value, locked, lane);
+      paint(button, value, locked || slideValue !== undefined, lane);
+      button.classList.toggle("locked", locked);
     });
   }
 
@@ -378,7 +486,8 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
     if (!expanded) {
       if (reveal.contains(document.activeElement) || document.activeElement === menu) toggle.focus();
       menu.hidden = true;
-      pointer = null;
+      finishPointer();
+      selectedLocks.clear();
     }
     reveal.inert = !expanded;
     toggle.setAttribute("aria-expanded", String(expanded));
@@ -924,6 +1033,18 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
 
   return {
     render,
+    setAnimationTempo(bpm) {
+      const duration = `${beatDurationMs(bpm)}ms`;
+      if (columns.style.getPropertyValue("--parameter-beat-duration") !== duration) {
+        columns.style.setProperty("--parameter-beat-duration", duration);
+      }
+    },
+    setSlideBeat(beat) {
+      if (reveal.inert || !visibleSlides || !Number.isFinite(beat)) return;
+      const phase = animationPhase(beat, 2);
+      const opacity = 0.7 - 0.3 * Math.cos(phase * 2 * Math.PI);
+      columns.style.setProperty("--parameter-slide-opacity", opacity.toFixed(3));
+    },
     setExpanded,
     updateStatus, open,
     adapterConnected: (adapter) => adapter === "live" ? ableton.connected() : adapter === "g1" ? g1.connected() : adapter === "g2" && g2Authorized,
@@ -933,6 +1054,8 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
     g1Output: g1.output,
     deviceSaved: finishChange,
     disconnected() {
+      finishPointer();
+      render();
       if (saveQueue) failSave("The sequencer disconnected. Reconnect and verify the saved lanes.");
     },
     g2Patch(reply) {

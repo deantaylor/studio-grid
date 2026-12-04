@@ -1,3 +1,4 @@
+import { animationPhase, beatDurationMs, noteChainSweepTiming } from "../public/sequencer-animation.js";
 import { normalizeLiveTrack, normalizeNativeLane, parameterAddressKey, parameterValue } from "../public/parameter-target.js";
 import {
   ccAddressKey, isLauncherParameterPage, LAUNCHER_PARAMETER_LENGTH, LAUNCHER_PARAMETER_PAGE,
@@ -8,8 +9,7 @@ import { hasParameterSteps, laneSteps } from "./parameter-locks.js";
 
 // Base pitch for degree 0, octave 0 (C3). Raised one octave.
 const BASE_PITCH = 48;
-const TRACK_ACTIVITY_FLASH_MS = 10;
-const CHAIN_WAVE_LOOP_MS = 1000;
+const TRACK_ACTIVITY_FLASH_BEATS = 0.02;
 const DEFAULT_CC = 1;
 const PPQN_EXT = 24;
 const PPQN_INT = 96;
@@ -85,13 +85,14 @@ function safeColor(color, fallback = BASE_DEFAULT_DEVICE_COLOR) {
   return /^#([0-9a-fA-F]{6})$/.test(color || "") ? color : fallback;
 }
 
-const OCTAVE_PULSE_LOOP_MS = 1200;
 const OCTAVE_PULSE_PULSE_MIN = 0.9;
 
 
 export class SGridState {
   constructor() {
     this.tempo = 120;
+    this.animationClock = null;
+    this.animationTempo = null;
     this.swing = 50; // 50 = straight, 80 max swing
     this.baseDivision = 16; // base step division (1/16)
     this.gateLength = 1; // fraction of step length (0.25..1)
@@ -111,6 +112,7 @@ export class SGridState {
     this.deviceGateWindows = Array.from({ length: 9 }, () => []);
     this.activeNoteWindows = Array.from({ length: 9 }, () => new Map());
     this.gateLedBoost = false;
+    this.clearParameterLocksWhenStepInactive = false;
     this.gateLedFlashMs = 40;
     this.setName = "default";
     this.currentPage = 1;
@@ -176,9 +178,17 @@ export class SGridState {
     this.lastMultiSelectTime = 0;
   }
 
-  getOctavePulseFactor() {
-    const tMs = Date.now();
-    const octPhase = (tMs % OCTAVE_PULSE_LOOP_MS) / OCTAVE_PULSE_LOOP_MS;
+  animationBeatDurationMs() {
+    return this.animationClock?.beatMs ?? beatDurationMs(this.animationTempo ?? this.tempo);
+  }
+
+  animationBeat(time) {
+    const { beat = 0, atMs = 0 } = this.animationClock ?? {};
+    return beat + (time - atMs) / this.animationBeatDurationMs();
+  }
+
+  getOctavePulseFactor(time = Date.now()) {
+    const octPhase = animationPhase(this.animationBeat(time), 2);
     const octPulse = (1 - Math.cos(octPhase * Math.PI * 2)) * 0.5;
     return OCTAVE_PULSE_PULSE_MIN + (1 - OCTAVE_PULSE_PULSE_MIN) * octPulse;
   }
@@ -226,8 +236,9 @@ export class SGridState {
     if (pageIdx < 1 || pageIdx > 8) return;
     const now = Date.now();
     const startMs = now + Math.max(0, Number(delayMs) || 0);
-    const flashMs = Math.max(10, Math.round(Number(this.gateLedFlashMs) || 80));
-    const trackEndMs = startMs + TRACK_ACTIVITY_FLASH_MS;
+    const beatMs = this.animationBeatDurationMs();
+    const flashMs = Math.max(10, Math.round(Number(this.gateLedFlashMs) || 80)) * beatMs / 500;
+    const trackEndMs = startMs + TRACK_ACTIVITY_FLASH_BEATS * beatMs;
     const gateEndMs = live ? startMs : startMs + flashMs;
     const endMs = Math.max(trackEndMs, gateEndMs);
     if (!Number.isFinite(endMs) || endMs <= now) return;
@@ -1817,7 +1828,7 @@ export class SGridState {
         step.noteOctaves ??= {};
         step.noteOctaves[degree] = octave;
       } else {
-        if (step.on) this.clearStep(pat, abs, this.currentPage, { skipAutoClear: true, skipChainClear: true });
+        if (step.on) this.clearStep(pat, abs, this.currentPage, { skipAutoClear: true, skipChainClear: true, preserveParameterLocks: true });
         Object.assign(step, { on: true, degree, octave, notes: [degree] });
       }
     }
@@ -1908,14 +1919,15 @@ export class SGridState {
 
   startNoteChainSweep(pat, startX, endX, degree, octave) {
     const now = Date.now();
-    const startsAt = now + 32;
+    const beatMs = this.animationBeatDurationMs();
+    const startsAt = now + 0.064 * beatMs;
     const bar = pat.barView || 0;
-    const sweepMs = Math.min(410, 100 + 22 * (endX - startX + 1));
+    const { sweepMs, holdMs, fadeMs } = noteChainSweepTiming(endX - startX + 1, beatMs);
     const sweeps = (this.noteChainSweeps.get(pat) || []).filter((sweep) =>
       sweep.endsAt > now && !(sweep.bar === bar && sweep.degree === degree && sweep.octave === octave
         && sweep.startX <= endX && startX <= sweep.endX)
     );
-    sweeps.push({ bar, startX, endX, degree, octave, startsAt, sweepMs, endsAt: startsAt + sweepMs + 70 + 360 });
+    sweeps.push({ bar, startX, endX, degree, octave, startsAt, sweepMs, fadeMs, endsAt: startsAt + sweepMs + holdMs + fadeMs });
     this.noteChainSweeps.set(pat, sweeps);
   }
 
@@ -1926,11 +1938,11 @@ export class SGridState {
     const spans = this.noteChainSpans(opts);
     for (const sweep of sweeps) {
       if (sweep.bar !== (pat.barView || 0)) continue;
-      const { startX, endX, degree, octave, sweepMs, endsAt } = sweep;
+      const { startX, endX, degree, octave, sweepMs, fadeMs, endsAt } = sweep;
       const y = this.rowForNote(degree, octave, opts);
       if (!spans.some((span) => span.y === y && span.startX <= startX && span.endX >= endX)) continue;
       const travel = clamp((time - sweep.startsAt) / sweepMs, 0, 1);
-      const fade = Math.min(1, (endsAt - time) / 360) ** 2;
+      const fade = Math.min(1, (endsAt - time) / fadeMs) ** 2;
       const edge = travel * (endX - startX + 1);
       for (let x = startX; x <= endX; x++) {
         const i = y * 16 + x;
@@ -1955,6 +1967,26 @@ export class SGridState {
     }
     if (!this.microtiming.active) this.renderNoteChainSweeps(frame, pat, time, { uiMode });
     return frame;
+  }
+
+  flickerParameterLocks(frame, activeCells = this.noteViewActiveCells()) {
+    if (this.patternControlMode || this.patternControlHeld || this.patternHeld ||
+        this.microtiming.active || this.isIsomorphicMode()) return;
+    const page = this.pages[this.currentPage];
+    const pattern = this.getPattern();
+    if (!pattern || page.sequencerStopped) return;
+    const barStart = (pattern.barView || 0) * 16;
+    for (let x = 0; x < 16 && barStart + x < pattern.length_steps; x++) {
+      const step = barStart + x;
+      if (!page.parameterLanes.some((lane, index) => lane && pattern.parameterSteps[index][step]?.lock != null)) continue;
+      const note = pattern.steps[step];
+      const cells = page.sequencerType === "cc" && note?.on ? [this.ccRowFromValue(note.cc) * 16 + x] :
+        activeCells?.filter((cell) => cell % 16 === x) ?? [];
+      for (const cell of cells) {
+        // The default accent is 14, so raising it to 15 barely changes the LED.
+        if (frame[cell]) frame[cell] = frame[cell] >= 14 ? 3 : 15;
+      }
+    }
   }
 
   handleGridKey(x, y, s, opts = {}) {
@@ -3024,6 +3056,8 @@ export class SGridState {
       return clamp(val, -2, 2);
     };
 
+    const keepParameterLocksAt = new Set(moves.map(({ nx }) => absFor(nx)));
+    const clearOptions = { keepParameterLocksAt };
     moves.forEach((move) => {
       const abs = absFor(move.x);
       const step = pat.steps[abs];
@@ -3034,14 +3068,14 @@ export class SGridState {
         this.enqueueOctaveOverlay({ page: this.currentPage, clears: [{ x: move.x, y: clearY }], clear: true });
         this.enqueueMicroOverlay({ page: this.currentPage, x: move.x, y: clearY, rawY: clearY, microOffset: 0, delta: 0, showZero: false });
         if (!step.notes.length) {
-          this.clearStep(pat, abs);
+          this.clearStep(pat, abs, this.currentPage, clearOptions);
         } else {
           step.degree = step.notes[0];
           step.on = true;
           step.accent = false;
         }
       } else if (this.noteMatchesRow(step, move.info.degree, move.info.seqType, move.srcRow)) {
-        this.clearStep(pat, abs);
+        this.clearStep(pat, abs, this.currentPage, clearOptions);
       }
     });
 
@@ -3422,7 +3456,8 @@ export class SGridState {
   clearStep(pat, abs, pageIdx = this.currentPage, opts = {}) {
     const step = pat.steps[abs];
     if (!step) return;
-    const { skipAutoClear = false, patternIdx = null, skipChainClear = false } = opts || {};
+    const { skipAutoClear = false, patternIdx = null, skipChainClear = false,
+      preserveParameterLocks = false, keepParameterLocksAt } = opts || {};
     const page = this.pages[pageIdx];
     const seqType = page?.sequencerType || "mono";
     const slideProp = seqType === "mdtonal" ? "mdSlide" : "slide";
@@ -3432,18 +3467,18 @@ export class SGridState {
         const prevStep = abs > 0 ? pat.steps[abs - 1] : null;
         const inChain = this.hasPolyNoteSlide(step, deg) || this.hasPolyNoteSlide(prevStep, deg);
         if (inChain) {
-          this.clearPolyChainTail(pat, abs, deg, pageIdx);
+          this.clearPolyChainTail(pat, abs, deg, pageIdx, keepParameterLocksAt);
         }
       });
     }
     const chainSeqType = (seqType === "mono" || seqType === "mdtonal") ? seqType : null;
     if (!skipChainClear && chainSeqType) {
-      if (this.clearChainFromStart(pat, abs, pageIdx, { skipAutoClear, patternIdx }, chainSeqType)) {
+      if (this.clearChainFromStart(pat, abs, pageIdx, { skipAutoClear, patternIdx, keepParameterLocksAt }, chainSeqType)) {
         return;
       }
     }
     if (!skipChainClear && chainSeqType) {
-      this.clearChainFromMiddle(pat, abs, pageIdx, { skipAutoClear, patternIdx }, chainSeqType);
+      this.clearChainFromMiddle(pat, abs, pageIdx, { skipAutoClear, patternIdx, keepParameterLocksAt }, chainSeqType);
     }
     if (abs > 0 && chainSeqType === "mono") {
       const prevStep = pat.steps[abs - 1];
@@ -3459,6 +3494,9 @@ export class SGridState {
     step.slide = false;
     step.chain = false;
     step.mdSlide = false;
+    if (step.on && this.clearParameterLocksWhenStepInactive && !preserveParameterLocks && !keepParameterLocksAt?.has(abs)) {
+      for (const lane of pat.parameterSteps) delete lane[abs];
+    }
     step.on = false;
     if (!this.hasTrig(pat, abs)) delete step.trig;
     step.degree = 0;
@@ -3608,7 +3646,7 @@ export class SGridState {
     for (let i = 0; i < 16 && (start + i) < pat.steps.length; i++) {
       const s = snap.steps?.[i];
       if (!s) {
-        this.clearStep(pat, start + i, page, { skipAutoClear: true });
+        this.clearStep(pat, start + i, page, { skipAutoClear: true, preserveParameterLocks: true });
         continue;
       }
       pat.steps[start + i] = {
@@ -4858,7 +4896,7 @@ export class SGridState {
     return idx;
   }
 
-  removePolyNoteFromStep(pat, abs, degree, pageIdx = this.currentPage) {
+  removePolyNoteFromStep(pat, abs, degree, pageIdx = this.currentPage, keepParameterLocksAt) {
     const step = pat?.steps?.[abs];
     if (!step || !Array.isArray(step.notes)) return;
     const idx = step.notes.indexOf(degree);
@@ -4882,17 +4920,17 @@ export class SGridState {
       this.enqueueOctaveOverlay({ page: pageIdx, x, y: clearY, clear: true });
     }
     if (!step.notes.length) {
-      this.clearStep(pat, abs, pageIdx, { skipChainClear: true, skipAutoClear: true });
+      this.clearStep(pat, abs, pageIdx, { skipChainClear: true, skipAutoClear: true, keepParameterLocksAt });
     } else {
       step.degree = step.notes[0];
       step.accent = false;
     }
   }
 
-  clearPolyChainTail(pat, abs, degree, pageIdx = this.currentPage) {
+  clearPolyChainTail(pat, abs, degree, pageIdx = this.currentPage, keepParameterLocksAt) {
     const endAbs = this.polyChainEnd(pat, abs, degree);
     for (let idx = abs + 1; idx <= endAbs; idx++) {
-      this.removePolyNoteFromStep(pat, idx, degree, pageIdx);
+      this.removePolyNoteFromStep(pat, idx, degree, pageIdx, keepParameterLocksAt);
     }
   }
 
@@ -5015,7 +5053,7 @@ export class SGridState {
     const chainLen = this.slideChainLength(pat, abs, { seqType });
     const endAbs = clamp(abs + Math.max(1, chainLen) - 1, 0, len - 1);
     for (let idx = abs; idx <= endAbs; idx++) {
-      this.clearStep(pat, idx, pageIdx, { skipAutoClear: true, skipChainClear: true, patternIdx: opts.patternIdx });
+      this.clearStep(pat, idx, pageIdx, { skipAutoClear: true, skipChainClear: true, patternIdx: opts.patternIdx, keepParameterLocksAt: opts.keepParameterLocksAt });
     }
     if (!opts.skipAutoClear) {
       const hasDataInLength = pat.steps.slice(0, len).some((s) => s?.on);
@@ -5040,7 +5078,7 @@ export class SGridState {
     const chainLen = this.slideChainLength(pat, abs, { seqType });
     const endAbs = clamp(abs + Math.max(1, chainLen) - 1, 0, len - 1);
     for (let idx = abs + 1; idx <= endAbs; idx++) {
-      this.clearStep(pat, idx, pageIdx, { skipAutoClear: true, skipChainClear: true, patternIdx: opts.patternIdx });
+      this.clearStep(pat, idx, pageIdx, { skipAutoClear: true, skipChainClear: true, patternIdx: opts.patternIdx, keepParameterLocksAt: opts.keepParameterLocksAt });
     }
     return true;
   }
@@ -5185,8 +5223,9 @@ export class SGridState {
     const HEIGHT = 8;
     const OFF = 0;
     const frame = new Array(WIDTH * HEIGHT).fill(OFF);
-    const blinkFast = Math.floor(tMs / 150) % 2 === 0;
-    const blinkSlow = Math.floor(tMs / 320) % 2 === 0;
+    const beat = this.animationClock?.beat ?? this.animationBeat(tMs);
+    const blinkFast = animationPhase(beat, 0.5) < 0.5;
+    const blinkSlow = animationPhase(beat, 1) < 0.5;
     for (let col = 0; col < 8; col++) {
       const pageIdx = this.getDeviceByColumn(col);
       const page = this.pages[pageIdx];
@@ -5478,7 +5517,7 @@ export class SGridState {
     const STEP_ACCENT = this.ledLevels.step_accent || STEP_ON;
     const rowLevel = Math.max(1, Math.round(STEP_MICRO * 0.45) - 2);
     const selectionLevel = Math.max(STEP_MICRO, rowLevel + 1);
-    const octFactor = this.getOctavePulseFactor();
+    const octFactor = this.getOctavePulseFactor(slideTimeMs);
     const activeRow = Number.isFinite(this.microtiming?.row)
       ? clamp(this.microtiming.row, 0, HEIGHT - 1)
       : MICRO_ROW_TOP;
@@ -5592,7 +5631,7 @@ export class SGridState {
     const DEVICE_ACTIVE = this.ledLevels.device_active;
     const GATE_LED_BUMP = 2;
     const DEVICE_HAS_DATA = Math.max(DEVICE_PRESENT - 2, PATTERN_HAS_DATA);
-    const octFactor = this.getOctavePulseFactor();
+    const octFactor = this.getOctavePulseFactor(slideTimeMs);
     const applyOctavePulse = (level, shifted) => this.applyOctavePulse(level, shifted, octFactor);
     const frame = new Array(WIDTH * HEIGHT).fill(OFF);
     const tMs = Date.now();
@@ -5686,8 +5725,7 @@ export class SGridState {
         }
       }
       const chainCells = new Set();
-      const t = slideTimeMs ?? Date.now();
-      const phase = (t % CHAIN_WAVE_LOOP_MS) / CHAIN_WAVE_LOOP_MS;
+      const phase = animationPhase(this.animationBeat(slideTimeMs ?? tMs), 2);
 
       for (const { startX, endX, y } of this.noteChainSpans()) {
         const step = pat.steps[bar * WIDTH + startX];
@@ -5714,9 +5752,6 @@ export class SGridState {
       }
       // slide/tie indication: pulse only the originating step
       if (slideStarts.length) {
-        const loopMs = 900; // ~0.9s pulse
-        const t = slideTimeMs !== undefined ? slideTimeMs : Date.now();
-        const phase = (t % loopMs) / loopMs; // 0..1
         const pulse = (1 - Math.cos(phase * Math.PI * 2)) * 0.5; // cosine ease 0..1..0
         slideStarts.forEach((sp) => {
           if (chainCells.has(`${sp.x1},${sp.y1}`)) return;

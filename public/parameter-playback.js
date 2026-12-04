@@ -2,31 +2,31 @@ import { ParameterEngine } from "./parameter-engine.js";
 import { createCCAdapter, parseControlChange } from "./parameter-midi.js";
 import { parameterAddressKey, parameterValue } from "./parameter-target.js";
 
-const INTERMEDIATE_INTERVAL_MS = 40;
 const PORT_INTERMEDIATES_PER_SECOND = 125;
+const PORT_SLIDE_BURST = 2;
 const ECHO_WINDOW_MS = 30;
 
 const laneKey = (page, lane) => `${page}/${lane}`;
 const baselineKey = (lane) => JSON.stringify([lane.id, parameterAddressKey(lane), lane.baseline]);
 const feedbackKey = (lane) => JSON.stringify([lane.inputId, lane.inputChannel, lane.inputCC]);
-const traversalKey = (track, swing) => JSON.stringify([
-  track?.pattern, track?.length, track?.scale, swing, track?.steps[track.pattern], track?.trigs?.[track.pattern]
+const traversalKey = (track, swing, steps) => JSON.stringify([
+  track.pattern, track.length, track.scale, swing, track.trigs?.[track.pattern],
+  Object.entries(steps).map(([step, entry]) => [step, entry.lock != null, entry.slide])
 ]);
 
 // The renderer already owns MIDI ports and clock resolution. Keep that wiring
 // here while the engine works solely with parameter addresses and positions.
 export class ParameterPlayback {
   constructor({
-    send, sendG2 = () => false, sendG1 = () => false, sendLive = () => false, now, available, invalidate, report,
-    enabled = true, intermediateIntervalMs = INTERMEDIATE_INTERVAL_MS,
-    portIntermediatesPerSecond = PORT_INTERMEDIATES_PER_SECOND
+    send, sendG2 = () => false, sendG1 = () => false, sendLive = () => false,
+    g1OutputId = () => null, now, available, invalidate, report,
+    enabled = true, portIntermediatesPerSecond = PORT_INTERMEDIATES_PER_SECOND
   }) {
     this.now = now;
     this.available = available;
     this.invalidate = invalidate;
     this.report = report;
     this.send = send;
-    this.intermediateIntervalMs = intermediateIntervalMs;
     this.portIntermediatesPerSecond = portIntermediatesPerSecond;
     this.owner = false;
     this.enabled = enabled;
@@ -36,60 +36,58 @@ export class ParameterPlayback {
     this.uncertain = new Set();
     this.echoes = new Map();
     this.portBudget = new Map();
-    this.laneTimes = new Map();
     const midi = createCCAdapter((address, bytes, timing) => this.transmit(address, bytes, timing));
     this.engine = new ParameterEngine({
       normalize: (value, lane) => lane.adapter === "live" ? Math.max(0, Math.min(127, value)) : parameterValue(lane, value),
       write: (lane, value, timing) => {
         if (!lane.native) return midi.write(lane, value, timing);
         if (!this.owner || !lane.live) return false;
-        const now = this.now();
-        const key = parameterAddressKey(lane);
-        if (timing.kind === "intermediate" && now - (this.laneTimes.get(key) ?? -Infinity) < this.intermediateIntervalMs) return false;
-        if (lane.adapter === "g1" || lane.adapter === "live") {
-          const sent = (lane.adapter === "live" ? sendLive : sendG1)(lane, value, timing);
-          if (sent) this.laneTimes.set(key, now);
-          return sent;
+        if (lane.adapter === "live") return sendLive(lane, value, timing);
+        if (lane.adapter === "g1") {
+          return this.writeMidi(g1OutputId(), timing.kind, () => sendG1(lane, value, timing));
         }
-        const sent = sendG2({ page: lane.page, lane: lane.index, id: lane.id, address: key, value,
+        // The USB worker coalesces samples and owns the device's write budget.
+        return sendG2({ page: lane.page, lane: lane.index, id: lane.id, address: parameterAddressKey(lane), value,
           restore: timing.kind === "restore", useDefault: timing.kind === "default" }, lane, timing);
-        if (sent) this.laneTimes.set(key, now);
-        return sent;
       }
     });
   }
 
-  transmit(lane, bytes, { kind }) {
+  writeMidi(port, kind, write) {
+    if (kind !== "intermediate") return write();
     const now = this.now();
-    const key = parameterAddressKey(lane);
-    let recent;
-    if (kind === "intermediate") {
-      if (now - (this.laneTimes.get(key) ?? -Infinity) < this.intermediateIntervalMs) return false;
-      recent = (this.portBudget.get(lane.outId) || []).filter((time) => now - time < 1000);
-      this.portBudget.set(lane.outId, recent);
-      if (recent.length >= this.portIntermediatesPerSecond) return false;
-    }
+    const previous = this.portBudget.get(port);
+    const credit = previous
+      ? Math.min(PORT_SLIDE_BURST, previous.credit + (now - previous.at) * this.portIntermediatesPerSecond / 1000)
+      : PORT_SLIDE_BURST;
+    if (credit < 1 || !write()) return false;
+    this.portBudget.set(port, { at: now, credit: credit - 1 });
+    return true;
+  }
+
+  transmit(lane, bytes, { kind }) {
     if (!this.owner) return false;
     if (!this.available(lane.outId)) {
       this.failedWrite(lane, "MIDI output disconnected");
       return false;
     }
-    let sentAt;
-    try {
-      sentAt = this.send(lane.outId, bytes, { kind })?.at;
-    } catch {
-      this.failedWrite(lane, "MIDI transmission failed");
-      return false;
-    }
-    if (recent) recent.push(now);
-    this.laneTimes.set(key, now);
-    if (lane.echo && lane.inputId) {
-      const input = feedbackKey({ inputId: lane.inputId, inputChannel: lane.channel, inputCC: lane.cc });
-      const echoes = (this.echoes.get(input) || []).filter(({ at }) => now - at < ECHO_WINDOW_MS);
-      echoes.push({ value: bytes[2], at: Number.isFinite(sentAt) ? Math.max(now, sentAt) : now });
-      this.echoes.set(input, echoes);
-    }
-    return true;
+    return this.writeMidi(lane.outId, kind, () => {
+      const now = this.now();
+      let sentAt;
+      try {
+        sentAt = this.send(lane.outId, bytes, { kind })?.at;
+      } catch {
+        this.failedWrite(lane, "MIDI transmission failed");
+        return false;
+      }
+      if (lane.echo && lane.inputId) {
+        const input = feedbackKey({ inputId: lane.inputId, inputChannel: lane.channel, inputCC: lane.cc });
+        const echoes = (this.echoes.get(input) || []).filter(({ at }) => now - at < ECHO_WINDOW_MS);
+        echoes.push({ value: bytes[2], at: Number.isFinite(sentAt) ? Math.max(now, sentAt) : now });
+        this.echoes.set(input, echoes);
+      }
+      return true;
+    });
   }
 
   failedWrite(lane, reason) {
@@ -150,6 +148,9 @@ export class ParameterPlayback {
         const address = parameterAddressKey(lane);
         const validation = baselineKey(lane);
         currentBaselines.add(validation);
+        const steps = track.steps[track.pattern]?.[index] ?? {};
+        const traversal = traversalKey(track, swing, steps);
+        const locks = JSON.stringify(steps);
         const previous = this.entries.get(key);
         const collision = !!(lane.native || lane.outId) && claimed.has(address);
         const confirmed = this.owner && verified === lane.id && !!lane.outId &&
@@ -188,8 +189,9 @@ export class ParameterPlayback {
           if (contextChanged) {
             this.invalidate(page);
             this.release(key, previous);
-          } else if (traversalKey(this.tracks[page], this.swing) !== traversalKey(track, swing)) {
-            this.invalidate(page);
+          } else if (previous.traversal !== traversal || previous.locks !== locks) {
+            // Queued visits read the current value at dispatch. Keep them when only values changed.
+            if (previous.traversal !== traversal) this.invalidate(page);
             this.engine.cancel(key);
           }
         }
@@ -198,7 +200,7 @@ export class ParameterPlayback {
         }
         if (lane.native || lane.outId) claimed.add(address);
         nextKeys.add(key);
-        this.entries.set(key, { lane, registration, collision });
+        this.entries.set(key, { lane, registration, collision, traversal, locks });
         if (preview && this.owner && verified === lane.id) {
           previewSent = confirmed && baseline != null && this.engine.write(key, baseline, "preview", undefined, { force: true });
         }
@@ -215,7 +217,6 @@ export class ParameterPlayback {
       if (!currentBaselines.has(key)) this.validated.delete(key);
     }
     this.tracks = tracks;
-    this.swing = swing;
     return previewSent;
   }
 

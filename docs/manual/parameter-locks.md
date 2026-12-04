@@ -2,7 +2,13 @@
 
 Expand the strip with the chevron below the grid. The four numbered squares select the lane you see. Assigned lanes are bright, the visible lane is highlighted, and empty lanes are dim. All assigned lanes run together. Open **…**, choose an adapter, and use the dropdown on each numbered row to assign a parameter. Search by parameter, device, or module name within that list. Use **×** to clear a row and **Save** to apply your edits. All four Generic MIDI lanes share the track’s existing MIDI output and channel. After changing either setting on the track, confirm the lane defaults for the new destination.
 
-Assign a parameter to the lane before editing its steps. Double-click an existing lock to remove it and its slide. Hold Cmd (Ctrl off macOS) and drag vertically on a column to set an absolute value. Click and hold any step and scroll down to raise its lock value or up to lower it. On an empty step, scrolling starts from the saved default or minimum and adds a lock. Right-click a column and choose **Slide** to glide from that lock to the next lock in the lane, including across a pattern loop. Locks use the track’s color, and light grey shows the saved default on unlocked steps. A slow fade marks the lock where a slide starts. The full light column is the playhead. A mark in the track’s color at the bottom indicates an explicit zero.
+Assign a parameter to the lane before editing its steps. Drag the filled part of an existing lock vertically to change its value. It updates as you drag and snaps near other lock values in the lane. Hold Cmd (Ctrl off macOS) and drag on any column to set an absolute value. Click and hold a column while scrolling to adjust by one increment. On an empty step, scrolling starts from the saved default or minimum and adds a lock. Double-click an existing lock to remove it and its slide.
+
+Drag a selection box from the empty area above any lock, a gap between columns, or an unlocked column. Hold Shift to start a box from a filled lock. Drag any of the selected locks to move the group. The whole group stops when one lock reaches either end of the range, preserving the spacing between values.
+
+Right-click a lock and choose **Slide** to glide to the next lock in the lane, including across a pattern loop. Steps along the slide pulse in sync with the starting lock and use the track color at up to 20% opacity. Light grey shows the saved default on other unlocked steps. The full light column marks the playhead. While the transport runs, lit Monome note or CC keys with a lock flash on each beat. Keys at or near full brightness briefly dim. Other lit keys flash at full brightness. Each flash lasts 8 ms at any tempo. The slide pulse repeats every two beats.
+
+Enable **Clear parameter locks when step inactive** in **Settings → General** to remove all locks and their slide flags when a step loses its last note or active CC step. This setting defaults to off.
 
 ## Pattern Launcher
 
@@ -26,7 +32,7 @@ Connect the G2’s editor USB port to the Mac. From a source checkout, run `npm 
 
 Select a lane and choose a **Parameter** by area and module in the dropdown. It lists Voice modules, FX modules, and Patch settings. USB playback can address parameters without assigned MIDI CCs. Module labels come from the patch where available. The picker disables parameters whose native ranges or active variation values are unavailable. Click **Save** to apply your edits. Changing the adapter or slot clears the draft assignments for that destination. **Cancel** discards the draft. Stored step locks stay in their lanes.
 
-Studio Grid reads the selected slot automatically and uses USB notifications to follow front-panel changes. You can connect, switch adapters or slots, and assign or clear lanes while the clock runs. A patch or variation change pauses affected lanes until the slot is read again. Stop playback to refresh the slot automatically, or read it from the parameter editor. Locks and slides use the parameter’s native range and leave the default intact. Stop, clearing a lane, or switching its destination restores the latest default if the patch is still the same. Reassign a lane if the patch layout changed. The USB bridge can coalesce queued updates if it falls behind.
+Studio Grid reads the selected slot automatically and uses USB notifications to follow front-panel changes. You can connect, switch adapters or slots, and assign or clear lanes while the clock runs. A patch or variation change pauses affected lanes until the slot is read again. Stop playback to refresh the slot automatically, or read it from the parameter editor. Locks and slides use the parameter’s native range and leave the default intact. Stop, clearing a lane, or switching its destination restores the latest default if the patch is still the same. Reassign a lane if the patch layout changed. Studio Grid samples G2 slides every 5 ms. The USB bridge coalesces pending values for the same parameter and gives boundary writes priority.
 
 Studio Grid opens one USB connection for the session and uses it for playback and patch reads. Stopping the clock leaves the connection open. Click **Disconnect G2** to release it. Each lock writes only its addressed parameter in the slot and variation. During active G2 lock playback the browser uses its cached patch, and missing slots are read after Stop. Hardware parameter tests also require Stop during active G2 lock playback.
 
@@ -55,9 +61,9 @@ Studio Grid prompts when a set has lanes assigned to a disconnected Nord. **Reco
 
 ## Ableton Live parameter discovery
 
-The experimental Max for Live device was withdrawn after a startup crash. [Bridge status](../../bridges/max-for-live/README.md)
+Add the frozen Studio Grid Bridge to a Live MIDI track. Studio Grid prefers the bridge and can also connect through the AbletonOSC control surface. Check the connection in **Settings → Adapters → Ableton Live**. [Studio Grid Bridge setup](../../bridges/max-for-live/README.md)
 
-Enable the AbletonOSC control surface once in Live. Studio Grid detects it automatically on localhost and shows its status in **Settings → Adapters**. In the parameter setup modal, choose **Ableton Live**, select the **Live track**, then select a device parameter for each lane. The browser supports top-level devices and saves the selections with the set.
+In the parameter setup modal, choose **Ableton Live**, select the **Live track**, then select a device parameter for each lane. The bridge exposes devices inside rack chains. AbletonOSC exposes top-level devices. Studio Grid saves the selections with the set.
 
 The lane displays the native default and range. Lock values from 0 to 127 span that range. Studio Grid sends locks and slides through OSC and restores the current default on the next unlocked note or when you stop. Studio Grid filters feedback from its own writes before using Live’s reported changes to update the default. Live’s automation and parameter permissions can affect whether writes take effect.
 
@@ -76,7 +82,7 @@ When a saved target is removed, moved, or renamed, Studio Grid pauses its locks 
 - `sample(position)` evaluates in-progress slides. `cancel(id)` discards a slide, `suspend(id)` disables writes when context is uncertain, and `restore(id)` cancels the slide and restores a modified parameter when possible.
 - `observe(id, observation)` records external feedback and invalidates write deduplication. `getState(id)` exposes the runtime state. The host owns persistence, validation, lifecycle fences, and any asynchronous readback.
 
-`public/parameter-midi.js` provides MIDI CC normalization, parsing and byte encoding. Its transport is injected. Web MIDI supplies complete messages. Generic MIDI CC locks and their paired notes share a Web MIDI timestamp, with the lock submitted first. Notes with explicit microtiming retain their own timestamps. Slide intermediates are limited to 25 updates per second per lane and 125 per second per output. Late intermediates are coalesced. Boundary and restoration traffic may still arrive in bursts on a shared physical connection.
+`public/parameter-midi.js` provides MIDI CC normalization, parsing and byte encoding. Its transport is injected. Web MIDI supplies complete messages. Generic MIDI CC locks and their paired notes share a Web MIDI timestamp, with the lock submitted first. Notes with explicit microtiming retain their own timestamps. Slide intermediates share a paced budget of 125 updates per second per MIDI output. Each sample uses the current slide value, so the app does not queue older intermediate values. Boundary and restoration traffic may still arrive in bursts on a shared physical connection.
 
 ## Hardware verification
 

@@ -5,6 +5,15 @@ export function nextParameterLockDistance(steps, step, length) {
   return 0;
 }
 
+export function parameterSlideDistance(steps, step, length, trigs) {
+  const distance = nextParameterLockDistance(steps, step, length);
+  const target = trigs?.[(step + distance) % length];
+  // A queued intermediate cannot anticipate a destination trig that may be skipped.
+  if (target && target.condition !== "none" &&
+      (target.condition !== "probability" || target.probability < 100)) return 0;
+  return distance;
+}
+
 // Host-independent playback. Adapters supply synchronous normalization and a
 // write result for due events. A successful write is never a device observation.
 export class ParameterEngine {
@@ -114,13 +123,8 @@ export class ParameterEngine {
     state.slide = null;
     const sent = this.write(id, source.lock, "boundary", position, { context });
     if (!source.slide || (!sent && state.address?.adapter === "live")) return;
-    const distance = nextParameterLockDistance(steps, step, length);
+    const distance = parameterSlideDistance(steps, step, length, trigs);
     if (!distance || state.suspended) return;
-    const target = trigs?.[(step + distance) % length];
-    // An interpolated value is output before the target trig is visited.
-    // Wait for that visit if the destination lock can be skipped.
-    if (target && target.condition !== "none" &&
-        (target.condition !== "probability" || target.probability < 100)) return;
     const end = positionAfter(distance);
     if (end > position) {
       state.slide = { start: position, end, from: source.lock, to: steps[(step + distance) % length].lock };

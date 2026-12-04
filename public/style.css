@@ -2297,6 +2297,10 @@ body:has(#parameter-strip:not([hidden])) {
 }
 
 #parameter-steps {
+  position: relative;
+  touch-action: none;
+  user-select: none;
+  padding-top: var(--spacing-8);
   display: grid;
   grid-template-columns: repeat(16, minmax(0, 1fr));
   gap: var(--spacing-16);
@@ -2327,27 +2331,56 @@ body:has(#parameter-strip:not([hidden])) {
 }
 
 .parameter-step.unknown > span { visibility: hidden; }
-.parameter-step.locked > span {
+.parameter-step:is(.locked, .interpolating) > span {
   transform: scaleY(max(var(--parameter-lock-fill, 0), calc(3 / var(--parameter-step-height))));
   background: var(--parameter-track-color, var(--fg));
 }
+.parameter-step.interpolating > span { opacity: .2; }
+
+.parameter-step.selected::after,
+.parameter-marquee {
+  position: absolute;
+  border: 1px solid var(--fg);
+  border-radius: 2px;
+  pointer-events: none;
+}
+
+.parameter-step.selected::after {
+  content: "";
+  inset: 0;
+}
+
+.parameter-marquee {
+  z-index: 1;
+  background: color-mix(in srgb, var(--fg) 15%, transparent);
+}
+
 button.parameter-step.playing { background: var(--parameter-playhead-color); }
 .parameter-step.playing > span { visibility: hidden; }
-.parameter-step:disabled { opacity: .35; }
+.parameter-step:disabled { opacity: .35; pointer-events: none; }
+
+@property --parameter-slide-opacity {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 1;
+}
 
 @media (prefers-reduced-motion: no-preference) {
-  .parameter-step:not(.locked):not(.unknown) > span {
-    transition: transform 140ms var(--hover-ease);
+  .parameter-step:not(.locked):not(.interpolating):not(.unknown) > span {
+    transition: transform calc(.28 * var(--parameter-beat-duration, 500ms)) var(--hover-ease);
   }
 
-  .parameter-step.locked.sliding > span {
-    animation: parameter-slide-pulse 900ms cubic-bezier(0.37, 0, 0.63, 1) infinite;
+  #parameter-steps:not(.transport-running):has(.sliding, .interpolating) {
+    animation: parameter-slide-pulse calc(2 * var(--parameter-beat-duration, 500ms)) cubic-bezier(0.37, 0, 0.63, 1) infinite;
   }
+
+  .parameter-step.locked.sliding > span { opacity: var(--parameter-slide-opacity); }
+  .parameter-step.interpolating > span { opacity: calc(.2 * var(--parameter-slide-opacity)); }
 }
 
 @keyframes parameter-slide-pulse {
-  0%, 100% { opacity: 0.4; }
-  50% { opacity: 1; }
+  0%, 100% { --parameter-slide-opacity: 0.4; }
+  50% { --parameter-slide-opacity: 1; }
 }
 
 #parameter-step-menu {

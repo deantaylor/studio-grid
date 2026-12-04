@@ -1,3 +1,4 @@
+import { beatDurationMs, noteChainSweepTiming } from "./sequencer-animation.js";
 import { mountFill, mountTrigEditor, trigKeyLabel } from "./trig-ui.js";
 import { AudioEventScheduler } from "./scheduler.js";
 import {
@@ -56,6 +57,7 @@ const parameterPlayback = new ParameterPlayback({
     trackParameterOutput(out, at, kind === "restore" ? write : null);
     return { at };
   },
+  g1OutputId: () => parameterUI?.g1Output()?.id,
   sendG1(lane, value, { kind }) {
     const out = parameterUI?.g1Output();
     const at = parameterOutputTime(out, kind);
@@ -336,6 +338,7 @@ const settingsPanels = Array.from(document.querySelectorAll(".settings-panel"));
 const settingsPanelScroller = settingsModal.querySelector(".settings-panels");
 let settingsActiveTabId = "settings-panel-workflow";
 const showLogToggle = document.getElementById("show-log");
+const clearParameterLocksToggle = document.getElementById("clear-parameter-locks-when-step-inactive");
 const autoFillToggle = document.getElementById("auto-fill");
 const autoLoadToggle = document.getElementById("auto-load-set");
 const patternControlLatchToggle = document.getElementById("pattern-control-latch");
@@ -1044,6 +1047,7 @@ function commitTempoEdit(input) {
 }
 
 function showTempo(value) {
+  parameterUI?.setAnimationTempo(value);
   const display = formatTempoDisplay(value);
   if (tempoInput) tempoInput.value = display;
   if (settingsTempoInput) settingsTempoInput.value = display;
@@ -1139,6 +1143,7 @@ let deviceNotes = Array.from({ length: 9 }, (_, i) => (i === 0 ? null : ""));
 let clockSource = "internal";
 let linkStatus = null;
 let linkBpm = null;
+let animationClock = null;
 let linkCountdownTimer = null;
 let clockInputs = [];
 let clockInputId = "";
@@ -1187,6 +1192,7 @@ const NON_DIRTY_WS_TYPES = new Set([
   "td3_import_payload_preview",
   "set_follow",
   "set_auto_fill",
+  "set_clear_parameter_locks_when_step_inactive",
   "set_base_division",
   "set_gate_length",
   "set_gate_led_boost",
@@ -1295,6 +1301,7 @@ let patternClipboard = null;
 let barClipboard = null;
 let lastCopyType = null; // "pattern" | "bar"
 let autoFillBars = true;
+let clearParameterLocksWhenStepInactive = false;
 let mdSlideSpeed = 0.6;
 let mdSlideCurve = 1.0;
 let mdBaseSweep = 80;
@@ -1842,6 +1849,9 @@ function connectWS() {
       if (typeof msg.follow === "boolean") followEnabled = msg.follow;
       if (typeof msg.autoFill === "boolean") autoFillBars = msg.autoFill;
       if (typeof msg.patternControlLatch === "boolean") patternControlLatch = msg.patternControlLatch;
+      if (typeof msg.clearParameterLocksWhenStepInactive === "boolean") {
+        showClearParameterLocksSetting(msg.clearParameterLocksWhenStepInactive);
+      }
       if (typeof msg.gateLedBoost === "boolean") {
         gateLedBoost = msg.gateLedBoost;
         applyGateLedBoostUI();
@@ -1934,7 +1944,9 @@ function connectWS() {
       }
     } else if (msg.type === "note_chain_created") {
       if (!reducedMotion.matches && isCurrentNoteChainView(msg.view)) {
-        noteChainFlashes.push({ ...msg, receivedAt: performance.now(), startedAt: null });
+        const beatMs = msg.beatMs ?? beatDurationMs(displayedTempo());
+        const timing = noteChainSweepTiming(msg.endX - msg.startX + 1, beatMs);
+        noteChainFlashes.push({ ...msg, ...timing, beatMs, receivedAt: performance.now(), startedAt: null });
         renderFrameIfReady();
       }
     } else if (msg.type === "step_state") {
@@ -2052,6 +2064,7 @@ function connectWS() {
       if (stopMidiClockOut) sendMidiClockTransport("stop");
       const previousLinkClockAt = linkStatus?.clock?.atMs;
       linkStatus = status.link ?? null;
+      animationClock = status.clock ?? null;
       linkBpm = status.link ? status.bpm : null;
       if (typeof status.clockInput === "string") clockInputId = status.clockInput;
       if (Number.isFinite(status.tick)) {
@@ -2145,6 +2158,8 @@ function connectWS() {
     } else if (msg.type === "follow") {
       followEnabled = !!msg.enabled;
       applyFollowUI();
+    } else if (msg.type === "clear_parameter_locks_when_step_inactive") {
+      showClearParameterLocksSetting(msg.enabled);
     } else if (msg.type === "auto_fill") {
       autoFillBars = !!msg.enabled;
       applyAutoFillUI();
@@ -2566,7 +2581,7 @@ function flashPlayingBar() {
   if (barFlashTimer) clearTimeout(barFlashTimer);
   barFlashTimer = setTimeout(() => {
     btn.classList.remove("flash");
-  }, 120);
+  }, 0.24 * beatDurationMs(displayedTempo()));
 }
 
 function resolveTickTime(tickInt, clock) {
@@ -2645,7 +2660,6 @@ function ensureScheduler() {
   if (scheduler) return;
   scheduler = new AudioEventScheduler(() => getNowSec(), { lookaheadMs: 10, scheduleAheadMs: 150 });
   scheduler.setTickTimeResolver(resolveTickTime);
-  let lastParameterSample = -Infinity;
   scheduler.start((event, target) => {
     try {
       scheduleMidiEvent(event, target);
@@ -2655,9 +2669,6 @@ function ensureScheduler() {
   }, () => {
     if (!running) return;
     pumpClockLookahead();
-    const now = performance.now();
-    if (now - lastParameterSample < 15) return;
-    lastParameterSample = now;
     const position = getInterpolatedTransportTickInt();
     parameterPlayback.sample(clockSource === "external" ? Math.min(position, extToIntTick(externalTick)) : position);
     parameterUI?.updateStatus();
@@ -3125,11 +3136,10 @@ function isShortenedChainCell(preview, x, y) {
 
 function drawNoteChains(shortening, strokeColor) {
   const now = performance.now();
-  const fadeMs = 360;
   noteChainFlashes = noteChainFlashes.filter((flash) => {
     if (reducedMotion.matches || !isCurrentNoteChainView(flash.view)) return false;
-    if (flash.startedAt == null) return now - flash.receivedAt < 500;
-    return now - flash.startedAt < flash.sweepMs + 70 + fadeMs;
+    if (flash.startedAt == null) return now - flash.receivedAt < flash.beatMs;
+    return now - flash.startedAt < flash.sweepMs + flash.holdMs + flash.fadeMs;
   });
   const spans = currentNoteChainSpans();
   if (!spans.length) return;
@@ -3157,11 +3167,10 @@ function drawNoteChains(shortening, strokeColor) {
     let strokeEdge = right;
     if (flash) {
       flash.startedAt ??= now;
-      flash.sweepMs ??= Math.min(410, 100 + 22 * (flash.endX - flash.startX + 1));
       animating = true;
       const elapsed = now - flash.startedAt;
       const travel = Math.min(1, elapsed / flash.sweepMs);
-      const fade = Math.max(0, 1 - Math.max(0, elapsed - flash.sweepMs - 70) / fadeMs) ** 2;
+      const fade = Math.max(0, 1 - Math.max(0, elapsed - flash.sweepMs - flash.holdMs) / flash.fadeMs) ** 2;
       const flashWidth = (flash.endX - flash.startX) * stride + CELL_SIZE;
       const flashX = flash.startX * stride;
       const edge = flashX + flashWidth * travel;
@@ -3706,7 +3715,9 @@ function applyLinkStatusUI() {
     }
   }
   if (enabled) {
-    const display = formatTempoDisplay(displayedTempo());
+    const bpm = displayedTempo();
+    parameterUI?.setAnimationTempo(bpm);
+    const display = formatTempoDisplay(bpm);
     for (const input of [tempoInput, settingsTempoInput]) {
       if (input && input !== document.activeElement && input.value !== display) input.value = display;
     }
@@ -4484,6 +4495,20 @@ g2LockLeadInput.addEventListener("change", () => {
   }
 });
 
+function showClearParameterLocksSetting(enabled) {
+  clearParameterLocksWhenStepInactive = enabled;
+  clearParameterLocksToggle.checked = enabled;
+}
+
+function sendClearParameterLocksSetting(enabled) {
+  showClearParameterLocksSetting(enabled);
+  if (ws?.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ type: "set_clear_parameter_locks_when_step_inactive", enabled }));
+  }
+}
+
+clearParameterLocksToggle.onchange = () => sendClearParameterLocksSetting(clearParameterLocksToggle.checked);
+
 function syncSettingsInputs() {
   if (settingsTempoInput) settingsTempoInput.value = formatTempoDisplay(displayedTempo());
   if (uiScaleSel) uiScaleSel.value = String(uiScale || 1);
@@ -4861,6 +4886,7 @@ if (settingsSaveCfg) {
         g2LockLeadMs,
         showLog: !!(showLogToggle && showLogToggle.checked),
         autoFill: !!autoFillBars,
+        clearParameterLocksWhenStepInactive,
         autoLoadSet: !!autoLoadSet,
         baseDivision,
         gateLength,
@@ -4902,6 +4928,7 @@ if (settingsRestoreCfg) {
     if (clockOutPortSel) clockOutPortSel.value = "";
     sendClockOutDeviceIfChanged(clockOutPortId);
     autoFillBars = true;
+    sendClearParameterLocksSetting(false);
     applyAutoFillUI();
     sendAutoFillIfChanged(autoFillBars);
     autoLoadSet = false;
@@ -5634,6 +5661,14 @@ function renderDeviceTabProgressFrame(timeNow = performance.now()) {
   deviceTabProgressCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
   deviceTabProgressCtx.clearRect(0, 0, canvasRect.width, TAB_PROGRESS_BAR_HEIGHT);
   const transportTickNow = getInterpolatedTransportTickInt();
+  if (running) {
+    const clock = animationClock;
+    const elapsed = clock ? performance.timeOrigin + timeNow - clock.atMs : 0;
+    const animationTick = clock
+      ? clock.tick + Math.max(0, Math.min(elapsed / clock.tickMs, INT_MULT * TICKS_PER_STEP_EXT))
+      : transportTickNow;
+    parameterUI?.setSlideBeat(animationTick / PPQN_INT);
+  }
   const syncZeroTick = 0;
   const beatTicks = PPQN_INT;
   const beatIndex = Math.floor((transportTickNow - syncZeroTick) / beatTicks);
@@ -8318,6 +8353,9 @@ function loadSavedConfig() {
     const parsed = rawFull ? JSON.parse(rawFull) : (rawLegacy ? { ledLevels: JSON.parse(rawLegacy) } : null);
     if (!parsed || typeof parsed !== "object") return;
     if (isG2LockLeadMs(parsed.g2LockLeadMs)) showG2LockLead(parsed.g2LockLeadMs);
+    if (typeof parsed.clearParameterLocksWhenStepInactive === "boolean") {
+      showClearParameterLocksSetting(parsed.clearParameterLocksWhenStepInactive);
+    }
     if (parsed.whiteMode) applyWhiteMode(parsed.whiteMode, { skipRefresh: true });
     if (parsed.colorMode) applyColorMode(parsed.colorMode, { skipRefresh: true });
     if (typeof parsed.rainbowChainSweep === "boolean") rainbowChainSweep = parsed.rainbowChainSweep;
@@ -8430,6 +8468,9 @@ function loadSavedConfig() {
 function pushSavedConfigToServer() {
   if (!cachedConfig || !ws || ws.readyState !== WebSocket.OPEN) return;
   if (isG2LockLeadMs(cachedConfig.g2LockLeadMs)) sendG2LockLead(cachedConfig.g2LockLeadMs);
+  if (typeof cachedConfig.clearParameterLocksWhenStepInactive === "boolean") {
+    sendClearParameterLocksSetting(cachedConfig.clearParameterLocksWhenStepInactive);
+  }
   if (cachedConfig.ledLevels) {
     sendLedLevelsIfChanged(cachedConfig.ledLevels);
   }
@@ -9274,6 +9315,7 @@ parameterUI = mountParameterUI({
   resize: fitWindowToParameterStrip,
   report: showToast
 });
+parameterUI.setAnimationTempo(displayedTempo());
 parameterUI.render();
 window.addEventListener("pagehide", () => {
   parameterPlayback.reset();

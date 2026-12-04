@@ -234,3 +234,34 @@ test("the endpoint gesture preserves other voices in a poly pattern", () => {
   assert.equal(state.hasPolyNoteSlide(pattern.steps[3], 2), true);
   assert.deepEqual(state.noteChainSpans(), [{ startX: 2, endX: 4, y: 6 }]);
 });
+
+test("note-chain waves and octave pulses follow the presented beat across tempos", () => {
+  const state = new SGridState();
+  const y = 3;
+  state.createChainFromRange(2, 5, y);
+  const atMs = 10000;
+  const levels = (offset) => {
+    const time = atMs + offset;
+    return [
+      state.renderLED(time).slice(y * 16 + 2, y * 16 + 6),
+      state.getOctavePulseFactor(time)
+    ];
+  };
+  state.animationClock = { beat: 4, atMs, beatMs: 500 };
+  const expected = levels(250);
+  assert.notDeepEqual(levels(0), expected);
+  state.animationClock = { beat: 4, atMs, beatMs: 250 };
+  assert.deepEqual(levels(125), expected);
+  assert.deepEqual(levels(625), expected);
+});
+
+test("note-chain sweep and fade take half as long at double the tempo", () => {
+  const timing = (tempo) => {
+    const state = new SGridState();
+    state.setTempo(tempo);
+    state.createChainFromRange(2, 5, 3);
+    const [{ startsAt, sweepMs, fadeMs, endsAt }] = state.noteChainSweeps.get(state.getPattern());
+    return [sweepMs, fadeMs, endsAt - startsAt];
+  };
+  assert.deepEqual(timing(240).map((duration) => duration * 2), timing(120));
+});
