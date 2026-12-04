@@ -33,6 +33,7 @@
                 <select id="clock-source-top" aria-label="Detected clock source" disabled>
                   <option value="internal">Internal (auto)</option>
                   <option value="external">External (auto)</option>
+                  <option value="link">Ableton Link</option>
                 </select>
                 <i class="iconoir-nav-arrow-down select-caret" aria-hidden="true"></i>
               </div>
@@ -62,6 +63,7 @@
             </button>
             <button id="transport-toggle" class="transport-btn transport-play" title="Play" aria-pressed="false">
               <i class="iconoir-play" aria-hidden="true"></i>
+              <span id="ableton-link-countdown" aria-hidden="true" hidden></span>
             </button>
             <button id="transport-stop" class="transport-btn transport-stop hidden" title="Stop">
               <i class="iconoir-square" aria-hidden="true"></i>
@@ -409,10 +411,17 @@
                     <select id="clock-source" aria-label="Detected clock source" disabled>
                       <option value="internal">Internal (auto)</option>
                       <option value="external">External (auto)</option>
+                      <option value="link">Ableton Link</option>
                     </select>
                     <i class="iconoir-nav-arrow-down select-caret" aria-hidden="true"></i>
                   </div>
                 </label>
+                <label class="switch-option">
+                  <input type="checkbox" id="ableton-link-enable" />
+                  <span class="label-text">Ableton Link (experimental)</span>
+                  <span id="ableton-link-state">Disabled</span>
+                </label>
+                <div id="ableton-link-status" role="status" hidden></div>
                 <label id="clock-source-wrap" class="hidden"><span class="label-text">Clock In</span>
                   <div class="select-wrap">
                     <select id="clock-input"></select>

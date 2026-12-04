@@ -301,6 +301,10 @@ const deviceTabProgressCtx = deviceTabProgressCanvas?.getContext("2d") || null;
 const clockSourceSel = document.getElementById("clock-source");
 const clockSourceTopSel = document.getElementById("clock-source-top");
 const clockSourceTopWrap = document.getElementById("clock-source-top-wrap");
+const abletonLinkToggle = document.getElementById("ableton-link-enable");
+const abletonLinkStatus = document.getElementById("ableton-link-status");
+const abletonLinkState = document.getElementById("ableton-link-state");
+const abletonLinkCountdown = document.getElementById("ableton-link-countdown");
 const clockInputSel = document.getElementById("clock-input");
 const clockToggleBtn = document.getElementById("clock-toggle-btn");
 const clockOutToggle = document.getElementById("clock-out-enable");
@@ -1026,6 +1030,19 @@ function updateTempo(val, opts = {}) {
   }
 }
 
+function commitTempoEdit(input) {
+  if (clockSource !== "link") {
+    updateTempo(input.value);
+    return;
+  }
+  const value = Number(input.value);
+  const bpm = input.value && Number.isFinite(value) ? Math.max(20, Math.min(300, value)) : displayedTempo();
+  if (formatTempoDisplay(bpm) !== formatTempoDisplay(displayedTempo()) && ws?.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ type: "tempo", bpm }));
+  }
+  input.value = formatTempoDisplay(bpm);
+}
+
 function showTempo(value) {
   const display = formatTempoDisplay(value);
   if (tempoInput) tempoInput.value = display;
@@ -1120,6 +1137,9 @@ let scale = { root: 0, mode: "major" };
 let deviceNames = Array.from({ length: 9 }, (_, i) => (i === 0 ? null : `${i}`));
 let deviceNotes = Array.from({ length: 9 }, (_, i) => (i === 0 ? null : ""));
 let clockSource = "internal";
+let linkStatus = null;
+let linkBpm = null;
+let linkCountdownTimer = null;
 let clockInputs = [];
 let clockInputId = "";
 let clockOutEnabled = false;
@@ -1189,6 +1209,7 @@ const NON_DIRTY_WS_TYPES = new Set([
   "set_monome_rotation",
   "set_mono_slide_pad",
   "set_clock_source",
+  "set_ableton_link",
   "set_clock_input",
   "set_clock_out",
   "set_clock_out_device",
@@ -1672,6 +1693,10 @@ function connectWS() {
     abletonBrowser?.reset();
     setNiGridMirroring(false);
     pendingClockSource = null;
+    if (clockSource === "link") {
+      linkStatus = null;
+      applyLinkStatusUI();
+    }
     if (wsStatus) wsStatus.textContent = "WS: closed";
     applyTrackActivity(0);
     log("WS closed; retrying");
@@ -1988,7 +2013,10 @@ function connectWS() {
     } else if (msg.type === "clock_source") {
       if (pendingClockSource && msg.source !== pendingClockSource) return;
       clockSource = msg.source || clockSource;
-      if (clockSource === "external") stopInternalClockLoop();
+      if (clockSource !== "internal") stopInternalClockLoop();
+      applyClockSourceUI();
+    } else if (msg.type === "ableton_link_error") {
+      showToast(msg.message);
       applyClockSourceUI();
     } else if (msg.type === "clock_inputs") {
       if (typeof msg.selected === "string") clockInputId = msg.selected;
@@ -2005,19 +2033,45 @@ function connectWS() {
       pendingTransportRequest = null;
       playbackGeneration = msg.generation;
       if (msg.running !== running) setRunningState(msg.running);
+      if (clockSource === "link") applyLinkStatusUI();
     } else if (msg.type === "clock_status") {
       const status = msg.data || {};
-      if (pendingClockSource && status.clockSource !== pendingClockSource) return;
+      if (pendingClockSource && status.clockSource !== pendingClockSource && status.clockSource !== "link") return;
+      const enteringLink = status.clockSource === "link" && clockSource !== "link";
+      const leavingLink = status.clockSource === "internal" && clockSource === "link";
+      const stopMidiClockOut = enteringLink && running && clockOutEnabled;
       playbackGeneration = status.generation ?? playbackGeneration;
       pendingClockSource = null;
       if (pendingTransportRequest == null && typeof status.running === "boolean" && status.running !== running) setRunningState(status.running);
       const clockChanged = (status.clockSource && status.clockSource !== clockSource)
         || (typeof status.clockInput === "string" && status.clockInput !== clockInputId);
       if (status.clockSource) clockSource = status.clockSource;
-      if (clockSource === "external") stopInternalClockLoop();
+      if (clockSource !== "internal") stopInternalClockLoop();
+      if (enteringLink) resetExternalTiming();
+      if (leavingLink) internalNextTick = (status.tick ?? 0) + 1;
+      if (stopMidiClockOut) sendMidiClockTransport("stop");
+      const previousLinkClockAt = linkStatus?.clock?.atMs;
+      linkStatus = status.link ?? null;
+      linkBpm = status.link ? status.bpm : null;
       if (typeof status.clockInput === "string") clockInputId = status.clockInput;
-      if (Number.isFinite(status.tick)) setTransportTickExt(status.tick);
+      if (Number.isFinite(status.tick)) {
+        if (status.link && !status.link.clock) transportTickExt = status.tick;
+        else if (!status.link || status.link.clock.atMs !== previousLinkClockAt) setTransportTickExt(status.tick);
+      }
       if (clockChanged) applyClockSourceUI();
+      else if (status.link) applyLinkStatusUI();
+    } else if (msg.type === "clock_handoff") {
+      if (clockSource !== "internal" || !running) return;
+      internalTickPeriodSec = msg.intervalMs / 1000;
+      getNowSec();
+      const stepTimeSec = (msg.atMs - performance.timeOrigin - audioTimeOriginMs) / 1000;
+      internalStartTimeSec = stepTimeSec - msg.tick * internalTickPeriodSec;
+      internalNextTick = msg.tick;
+      internalClockOutTick = msg.tick;
+      lastPreparedTick = msg.prepared ? msg.tick : msg.tick - 1;
+      if (clockOutEnabled) sendMidiClockTransport("continue", audioTimeToPerfMs(stepTimeSec));
+      startInternalClockLoop();
+      pumpClockLookahead();
     } else if (msg.type === "pattern_status") {
       if (typeof msg.page === "number") {
         const prevPattern = currentPattern;
@@ -2390,6 +2444,11 @@ function sendNiMidiOutputs() {
 }
 
 function start() {
+  if (clockSource === "link") {
+    ensureScheduler();
+    sendClockTransport("start", 0);
+    return;
+  }
   if (hasActiveMidiClock()) {
     externalStopped = false;
     externalStartSent = false;
@@ -2399,6 +2458,10 @@ function start() {
   startInternalTransport();
 }
 function stop() {
+  if (clockSource === "link") {
+    sendClockTransport("stop");
+    return;
+  }
   if (clockSource === "external") {
     stopExternalTransport();
     return;
@@ -2464,6 +2527,7 @@ function setRunningState(isRunning) {
 }
 
 function toggleTransport() {
+  if (clockSource === "link" && pendingTransportRequest != null) return;
   if (midiClockIn && !hasActiveMidiClock()) releaseMidiClock();
   if (running) {
     stop();
@@ -2623,7 +2687,7 @@ function stepLookaheadMs() {
 }
 
 function pumpClockLookahead() {
-  if (!running || ws?.readyState !== WebSocket.OPEN) return;
+  if (!running || clockSource === "link" || ws?.readyState !== WebSocket.OPEN) return;
   const nowMs = performance.now();
   const horizon = nowMs + STEP_LOOKAHEAD_MS;
   const internal = clockSource === "internal";
@@ -3468,9 +3532,9 @@ function log(msg) {
 
 // UI wiring
 if (tempoInput) {
-  const commitTempo = () => updateTempo(tempoInput.value);
+  const commitTempo = () => commitTempoEdit(tempoInput);
   const nudgeTempo = (delta) => {
-    if (clockSource !== "internal") return;
+    if (clockSource === "external") return;
     const cur = Number(tempoInput.value);
     const safe = Number.isFinite(cur) ? Math.round(cur + delta) : Math.round(tempo);
     tempoInput.value = safe;
@@ -3478,10 +3542,10 @@ if (tempoInput) {
   };
   tempoInput.step = "1";
   tempoInput.onchange = commitTempo;
-  tempoInput.onblur = commitTempo;
+  tempoInput.onblur = () => { if (clockSource !== "link") commitTempo(); };
   tempoInput.onkeydown = (e) => {
     if (e.key === "Enter") {
-      commitTempo();
+      if (clockSource !== "link") commitTempo();
       tempoInput.blur();
     }
     if (e.key === "ArrowUp") {
@@ -3506,11 +3570,9 @@ if (tempoLabelTop) {
 }
 
 if (settingsTempoInput) {
-  const commitSettingsTempo = () => {
-    updateTempo(settingsTempoInput.value);
-  };
+  const commitSettingsTempo = () => commitTempoEdit(settingsTempoInput);
   const nudgeSettingsTempo = (delta) => {
-    if (clockSource !== "internal") return;
+    if (clockSource === "external") return;
     const cur = Number(settingsTempoInput.value);
     const safe = Number.isFinite(cur) ? Math.round(cur + delta) : Math.round(tempo);
     settingsTempoInput.value = safe;
@@ -3518,10 +3580,10 @@ if (settingsTempoInput) {
   };
   settingsTempoInput.step = "1";
   settingsTempoInput.onchange = commitSettingsTempo;
-  settingsTempoInput.onblur = commitSettingsTempo;
+  settingsTempoInput.onblur = () => { if (clockSource !== "link") commitSettingsTempo(); };
   settingsTempoInput.onkeydown = (e) => {
     if (e.key === "Enter") {
-      commitSettingsTempo();
+      if (clockSource !== "link") commitSettingsTempo();
       settingsTempoInput.blur();
     }
     if (e.key === "ArrowUp") {
@@ -3568,7 +3630,7 @@ function resetExternalTiming({ keepClock = false } = {}) {
 }
 
 function updateClockSource(next, { preserveTransport = false } = {}) {
-  if (clockSource === next) return;
+  if (clockSource === next || clockSource === "link") return;
   const nextTick = preserveTransport ? Math.max(internalNextTick, transportTickExt + 1) : 0;
   stopInternalClockLoop();
   if (!preserveTransport && running) {
@@ -3598,22 +3660,88 @@ if (clockInputSel) {
   };
 }
 
+abletonLinkToggle?.addEventListener("change", () => {
+  if (ws?.readyState === WebSocket.OPEN) {
+    let nextStep;
+    if (clockSource === "internal" && internalClockTimer) {
+      const tick = Math.ceil(internalNextTick / TICKS_PER_STEP_EXT) * TICKS_PER_STEP_EXT;
+      const atMs = performance.timeOrigin + audioTimeToPerfMs(internalStartTimeSec + tick * internalTickPeriodSec);
+      nextStep = { tick, atMs };
+    }
+    ws.send(JSON.stringify({ type: "set_ableton_link", enabled: abletonLinkToggle.checked, nextStep }));
+  }
+  abletonLinkToggle.checked = clockSource === "link";
+});
+
+function displayedTempo() {
+  if (clockSource === "link") return linkBpm ?? tempo;
+  if (clockSource === "external") return externalClock.displayBpm ?? reportedExternalBpm ?? tempo;
+  return tempo;
+}
+
+function applyLinkStatusUI() {
+  const enabled = clockSource === "link";
+  const waiting = enabled && linkStatus?.waiting;
+  if (abletonLinkToggle) abletonLinkToggle.checked = enabled;
+  const stateLabel = enabled ? "Enabled" : "Disabled";
+  if (abletonLinkState && abletonLinkState.textContent !== stateLabel) abletonLinkState.textContent = stateLabel;
+  if (abletonLinkStatus) {
+    const peers = linkStatus?.peers ?? 0;
+    const status = enabled
+      ? `${peers} ${peers === 1 ? "peer" : "peers"}${waiting ? " · Waiting for next bar" : ""}`
+      : "";
+    abletonLinkStatus.hidden = !enabled;
+    if (abletonLinkStatus.textContent !== status) abletonLinkStatus.textContent = status;
+  }
+  if (abletonLinkCountdown) {
+    abletonLinkCountdown.hidden = !waiting;
+    const icon = abletonLinkCountdown.previousElementSibling;
+    icon.hidden = Boolean(waiting);
+    if (waiting && !linkCountdownTimer) {
+      updateLinkCountdown();
+      linkCountdownTimer = setInterval(updateLinkCountdown, 40);
+    } else if (!waiting && linkCountdownTimer) {
+      clearInterval(linkCountdownTimer);
+      linkCountdownTimer = null;
+    }
+  }
+  if (enabled) {
+    const display = formatTempoDisplay(displayedTempo());
+    for (const input of [tempoInput, settingsTempoInput]) {
+      if (input && input !== document.activeElement && input.value !== display) input.value = display;
+    }
+    const transportBtn = document.getElementById("transport-toggle");
+    if (transportBtn) {
+      const label = linkStatus?.waiting ? "Cancel queued start" : running ? "Stop" : "Play";
+      transportBtn.title = label;
+      transportBtn.setAttribute("aria-label", label);
+    }
+  }
+}
+
+function updateLinkCountdown() {
+  const remainingMs = linkStatus?.launchAtMs - performance.timeOrigin - performance.now();
+  const beats = Math.max(1, Math.min(4, Math.ceil(remainingMs * (linkBpm ?? tempo) / 60000)));
+  abletonLinkCountdown.textContent = Number.isFinite(beats) ? String(beats) : "…";
+}
+
 function applyClockSourceUI() {
   if (clockSourceSel) clockSourceSel.value = clockSource || "internal";
   if (clockSourceTopSel) clockSourceTopSel.value = clockSource || "internal";
   const wrap = document.getElementById("clock-source-wrap");
-  if (wrap) wrap.classList.remove("hidden"); // keep clock input visible for both sources
+  if (wrap) wrap.classList.toggle("hidden", clockSource === "link");
   if (clockToggleBtn) {
-    clockToggleBtn.textContent = clockSource === "external" ? "Ext" : "Int";
-    clockToggleBtn.classList.toggle("active", clockSource === "external");
+    clockToggleBtn.textContent = clockSource === "link" ? "Ableton Link" : clockSource === "external" ? "Ext" : "Int";
+    clockToggleBtn.classList.toggle("active", clockSource !== "internal");
   }
   refreshClockInputListeners();
-  tempoDisplayMode = clockSource === "external" ? "display" : "input";
+  const readOnlyTempo = clockSource === "external";
+  tempoDisplayMode = readOnlyTempo ? "display" : "input";
   const tempoWrap = tempoInput?.closest(".tempo-block");
   if (tempoInput && tempoWrap) {
-    tempoInput.readOnly = clockSource === "external";
-    tempoInput.classList.toggle("readonly", clockSource === "external");
-    if (clockSource === "external") {
+    tempoInput.readOnly = readOnlyTempo;
+    tempoInput.classList.toggle("readonly", readOnlyTempo);
+    if (readOnlyTempo) {
       tempoInput.tabIndex = -1;
     } else {
       tempoInput.removeAttribute("tabindex");
@@ -3623,8 +3751,11 @@ function applyClockSourceUI() {
   if (tempoStepperWrap) {
     tempoStepperWrap.dataset.stepperHidden = "false";
   }
-  showTempo(clockSource === "external" ? externalClock.displayBpm ?? reportedExternalBpm ?? tempo : tempo);
-  if (settingsTempoInput) settingsTempoInput.readOnly = clockSource === "external";
+  showTempo(displayedTempo());
+  if (settingsTempoInput) settingsTempoInput.readOnly = readOnlyTempo;
+  if (clockOutToggle) clockOutToggle.disabled = clockSource === "link";
+  if (clockOutPortSel) clockOutPortSel.disabled = clockSource === "link";
+  applyLinkStatusUI();
   const transportBtn = document.getElementById("transport-toggle");
   if (transportBtn) transportBtn.classList.remove("hidden");
 }
@@ -3641,7 +3772,7 @@ function populateClockInputs() {
 function refreshClockInputListeners() {
   const inputs = Array.from(midiAccess?.inputs.values() || []).filter((input) => input.state !== "disconnected");
   const selected = inputs.find((input) => input.id === clockInputId || input.name === clockInputId);
-  const targets = new Set(selected ? [selected] : inputs);
+  const targets = new Set(clockSource === "link" ? [] : selected ? [selected] : inputs);
   for (const input of monitoredClockInputs) {
     if (targets.has(input)) continue;
     input.removeEventListener("midimessage", handleClockMessage);
@@ -3689,6 +3820,7 @@ function sendExternalTempo(bpm) {
 }
 
 function handleClockMessage(evt) {
+  if (clockSource === "link") return;
   const [status, data1, data2] = evt.data || [];
   const hasClock = status === 0xf8 || status === 0xfa || status === 0xfb;
   if (!hasClock && status !== 0xfc && status !== 0xf2) return;
@@ -4353,9 +4485,7 @@ g2LockLeadInput.addEventListener("change", () => {
 });
 
 function syncSettingsInputs() {
-  if (settingsTempoInput) settingsTempoInput.value = formatTempoDisplay(
-    clockSource === "external" ? externalClock.displayBpm ?? reportedExternalBpm ?? tempo : tempo
-  );
+  if (settingsTempoInput) settingsTempoInput.value = formatTempoDisplay(displayedTempo());
   if (uiScaleSel) uiScaleSel.value = String(uiScale || 1);
   if (clockSourceSel) clockSourceSel.value = clockSource || "internal";
   if (clockInputSel && clockInputId) {
@@ -5439,6 +5569,12 @@ function renderTabs({ force = false } = {}) {
 
 function getInterpolatedTransportTickExt() {
   if (!running) return transportTickExt;
+  if (clockSource === "link") {
+    const clock = linkStatus?.clock;
+    if (!clock) return transportTickExt;
+    const elapsed = performance.timeOrigin + performance.now() - clock.atMs;
+    return intToExtTick(clock.tick + Math.max(0, Math.min(elapsed / clock.tickMs, INT_MULT * TICKS_PER_STEP_EXT)));
+  }
   const nowSec = getNowSec();
   if (clockSource === "internal" && internalTickPeriodSec > 0) {
     return (nowSec - internalStartTimeSec) / internalTickPeriodSec;

@@ -3,6 +3,7 @@
 ## Run locally
 
 Use Node.js 20.19+, 22.13+, or 24+, as supported by the repo’s development tooling.
+Use Node.js 22.13+ and a native C++ build toolchain to install the optional Ableton Link addon.
 
 | Command | Purpose |
 |---|---|

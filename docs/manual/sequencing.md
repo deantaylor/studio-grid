@@ -50,6 +50,14 @@
 - Base note length supports `1/8`, `1/16`, `1/32`.
 - MIDI output and channel are per-page.
 
+On the experimental Link build, enable **Settings → MIDI → Ableton Link (experimental)**
+to follow the session tempo and phase. Editing the BPM changes the shared tempo.
+**Play** counts down to the next four-beat boundary. **Stop** cancels a queued
+launch or stops Studio Grid locally. Switching between the internal clock and
+Ableton Link with zero peers keeps playback running. Turning Ableton Link off
+returns to automatic clock selection. MIDI clock output is unavailable while
+Ableton Link is enabled.
+
 ## Scale and Transpose
 - Global scale supports root + mode selection.
 - The **Octave** selector transposes the selected track by up to two octaves in either direction. The centre dot selects the original octave.

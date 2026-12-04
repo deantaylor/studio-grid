@@ -18,7 +18,7 @@ function stepChoice(choices, current, steps) {
     : (choices.findLast((choice) => choice < current) ?? choices[0]);
 }
 
-export function niSurfaceSnapshot(state, frame, clockSource, { uiMode = true, midiOutputs = [] } = {}) {
+export function niSurfaceSnapshot(state, frame, clockSource, { uiMode = true, midiOutputs = [], tempo = state.tempo } = {}) {
   const page = state.currentPage;
   const track = state.pages[page];
   const pattern = state.getPattern();
@@ -77,7 +77,7 @@ export function niSurfaceSnapshot(state, frame, clockSource, { uiMode = true, mi
       };
     }),
     parameters: [
-      { label: "Tempo", value: String(state.tempo), disabled: clockSource === "external" },
+      { label: "Tempo", value: String(tempo), disabled: clockSource !== "internal" },
       { label: "Swing", value: String(state.swing) },
       { label: "Key", value: NOTE_NAMES[pitchClass(state.scale.root)] },
       { label: "Scale", value: state.scale.mode.replaceAll("_", " ") },
@@ -152,7 +152,7 @@ export function niControlCommand(state, data, clockSource, midiOutputs = []) {
   const selectedPattern = track.active_pattern;
   switch (knob) {
     case 1:
-      return clockSource === "external" ? null : { type: "tempo", bpm: clamp(Math.round(state.tempo) + steps, 20, 300) };
+      return clockSource === "internal" ? { type: "tempo", bpm: clamp(Math.round(state.tempo) + steps, 20, 300) } : null;
     case 2:
       return { type: "set_swing", swing: clamp(state.swing + steps, 50, 80) };
     case 3:

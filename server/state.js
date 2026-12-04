@@ -3873,7 +3873,7 @@ export class SGridState {
     }
   }
 
-  queueEarlyConditionalTrigs(midiEvents, parameterVisits, clockTick, baseTick, swingTicks, externalStepMs) {
+  queueEarlyConditionalTrigs(midiEvents, parameterVisits, clockTick, baseTick, swingTicks, stepDurationMs) {
     // Look ahead only for trigs whose first note falls before the next
     // boundary. The cached result also gates any notes due at that boundary.
     const upcoming = [];
@@ -3903,7 +3903,7 @@ export class SGridState {
       const result = this.visitTrig(page, pattern, pos, offset, cycleTicks, last);
       this.trigPlayback[page].early = { pattern, offset, pos, rule: step.trig, step: structuredClone(step), result };
       if (!result.passed) continue;
-      const duration = externalStepMs ? externalStepMs * scale : this.stepDurationMs(scale);
+      const duration = stepDurationMs * scale;
       const firstEvent = midiEvents.length;
       this.emitConditionalStep(midiEvents, { page, pattern, step, result, baseTick, swing, duration, early: true });
       const visit = track.parameterLanes.some(Boolean) ? {
@@ -3960,13 +3960,14 @@ export class SGridState {
     });
   }
 
-  tick(follow = false, externalStepMs = null, transportTick = null) {
+  tick(follow = false, externalStepMs = null, transportTick = null, { bpm = this.tempo } = {}) {
     const barChanges = [];
     const barPlayheadChanges = [];
     const midiEvents = [];
     const parameterVisits = [];
     let parameterContextChanged = false;
     this.gatePadMs = externalStepMs ? this.externalGatePadMs : 0;
+    const stepDurationMs = externalStepMs || this.stepDurationMs(1, bpm);
     this.lastTickTime = Date.now();
     const currentTick = this.tickCount; // use pre-increment tick for alignment
     const baseTickExt = Number.isFinite(transportTick) ? transportTick : (this.tickCount * TICKS_PER_STEP_EXT);
@@ -4089,7 +4090,7 @@ export class SGridState {
       if (parameterVisit && (skipCurrentStep || skipMdNote) && !conditional) parameterVisit.hasNote = false;
       if (skipCurrentStep) delete this.skipNextNote[p];
       if (skipMdNote) delete this.skipNextMDNote[p];
-      const baseDur = externalStepMs ? (externalStepMs * scaleFactor) : this.stepDurationMs(scaleFactor);
+      const baseDur = stepDurationMs * scaleFactor;
       const swingOffsetTicks = pos % 2 === 1 ? swingTicks : 0;
       const chan = clamp(this.midi[p]?.channel || 1, 1, 16);
       const firstCurrentEvent = midiEvents.length;
@@ -4656,7 +4657,7 @@ export class SGridState {
     }
     this.visitLauncherParameters(parameterVisits, midiEvents, launcherStep, this.launcherTrigTicks, baseTick, swingTicks);
     this.queueEarlyConditionalTrigs(midiEvents, parameterVisits, (currentTick + 1) % 1024,
-      baseTick + TICKS_PER_STEP_INT, swingTicks, externalStepMs);
+      baseTick + TICKS_PER_STEP_INT, swingTicks, stepDurationMs);
     this.visitLauncherParameters(parameterVisits, midiEvents, (launcherStep + 1) % LAUNCHER_PARAMETER_LENGTH,
       this.launcherTrigTicks + 1, baseTick + TICKS_PER_STEP_INT, swingTicks, true);
     this.launcherTrigTicks++;
@@ -4797,9 +4798,9 @@ export class SGridState {
     return Math.max(1, Math.round(gated - pad));
   }
 
-  stepDurationMs(time_scale) {
+  stepDurationMs(time_scale, bpm = this.tempo) {
     const div = Math.max(1, this.baseDivision || 16); // denominator of note length (1/div)
-    return (60000 / this.tempo) * 4 / div * (time_scale || 1);
+    return (60000 / bpm) * 4 / div * (time_scale || 1);
   }
 
   clampMicro(micro) {

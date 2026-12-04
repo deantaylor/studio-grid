@@ -35,3 +35,9 @@ on Jan Punter's work. The descriptions are available under the GNU General
 Public License, version 2 or (at your option) any later version. Studio Grid
 uses them under GPL version 3. The source XML is available at
 https://github.com/animatek/Animatek-NME/blob/main/data/modules.xml.
+
+Experimental Ableton Link support uses aalink-js by Artem Popov under GPL-3.0
+or later, which incorporates the Ableton Link SDK by Ableton AG under GPL-2.0
+or later. The source and notices are included in the aalink npm distribution.
+https://github.com/artfwo/aalink-js
+https://github.com/Ableton/link

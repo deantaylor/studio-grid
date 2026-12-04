@@ -82,5 +82,8 @@
       "category": "AudioVideo"
     },
     "beforePack": "./electron/package-ni.cjs"
+  },
+  "optionalDependencies": {
+    "aalink": "0.0.2"
   }
 }

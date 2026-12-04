@@ -2,6 +2,7 @@ import http from "http";
 import { readFile, stat } from "fs/promises";
 import path from "path";
 import { fileURLToPath } from "url";
+import { createRequire } from "node:module";
 import { WebSocketServer } from "ws";
 import { parameterAddressKey } from "../public/parameter-target.js";
 import { isLauncherParameterPage, LAUNCHER_PARAMETER_LENGTH } from "../public/parameter-midi.js";
@@ -28,7 +29,9 @@ import { NordG2ParameterAdapter } from "./nord-g2-parameter.js";
 import { SGridState } from "./state.js";
 import { niControlCommand, niSurfaceSnapshot } from "./ni-surface.js";
 import { AbletonPlayback } from "./ableton-playback.js";
+import { linkBeatAtTime, linkTimeAtBeat, nextLinkBoundary, sampleLinkClock } from "./link-clock.js";
 
+const require = createRequire(import.meta.url);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, "..", "public");
 const PORT = process.env.PORT || 3000;
@@ -510,6 +513,9 @@ const PPQN_EXT = 24;
 const PPQN_INT = 96;
 const INT_MULT = PPQN_INT / PPQN_EXT;
 const TICKS_PER_STEP_EXT = PPQN_EXT / 4;
+const LINK_QUANTUM = 4;
+const LINK_STEP_BEATS = TICKS_PER_STEP_EXT / PPQN_EXT;
+const LINK_POLL_MS = 4;
 const PATTERN_CONTROL_GRID_X = 15;
 const PATTERN_CONTROL_GRID_Y = 7;
 let clockSource = "internal";
@@ -526,6 +532,12 @@ let onTransportChange;
 let playbackGeneration = 0;
 let clockDriver = null;
 let preparedStep = null;
+let link = null;
+let linkTimer = null;
+let linkNextStep = null;
+let linkPreviousSample = null;
+let lastPresentedClock = null;
+let linkLaunchAtMs = null;
 const eventListeners = new Set(); // track ws subscribed to musical events
 let parameterOutputOwner = null;
 let lastParameterConfig = "";
@@ -1323,6 +1335,14 @@ function handleClientMessage(ws, data) {
       if (serial.setRotation(data.degrees)) broadcastGridStatus();
       break;
     case "tempo":
+      if (clockSource === "link") {
+        if (localNordClients.has(ws) && Number.isFinite(data.bpm)) {
+          const bpm = Math.max(20, Math.min(300, data.bpm));
+          if (Math.abs(link.tempo - bpm) > 0.001) link.tempo = bpm;
+          updateLinkStatus();
+        }
+        break;
+      }
       state.setTempo(data.bpm);
       transport.bpm = state.tempo;
       broadcastTempo();
@@ -1732,7 +1752,14 @@ function handleClientMessage(ws, data) {
       }
       break;
     case "set_clock_source":
-      if (data.source === "internal" || data.source === "external") setClockSource(data.source, ws, data.preserveTransport === true);
+      if (clockSource !== "link" && (data.source === "internal" || data.source === "external")) {
+        setClockSource(data.source, ws, data.source === "external" && data.preserveTransport === true);
+      }
+      break;
+    case "set_ableton_link":
+      if (localNordClients.has(ws) && typeof data.enabled === "boolean") {
+        setAbletonLink(data.enabled, ws, data.nextStep);
+      }
       break;
     case "set_clock_out":
       clockOutEnabled = !!data.enabled;
@@ -1747,7 +1774,12 @@ function handleClientMessage(ws, data) {
       broadcastClockInputs();
       break;
     case "transport":
-      if (!data.source || data.source === clockSource) {
+      if (clockSource === "link") {
+        if (data.source === "link" && localNordClients.has(ws)) {
+          if (data.action === "start" && !transport.running) startLinkTransport(ws);
+          if (data.action === "stop" && transport.running) stopTick(ws);
+        }
+      } else if (!data.source || data.source === clockSource) {
         const action = data.action || data.subtype;
         if (action === "start") {
           if (data.source === "external" || !transport.running || lastReceivedTick == null) {
@@ -1766,10 +1798,8 @@ function handleClientMessage(ws, data) {
       }
       break;
     case "prepare_step":
-      if (transport.running && data.source === clockSource && (!clockDriver || clockDriver === ws)) {
-        const nextStep = lastReceivedTick == null
-          ? Math.ceil(transport.tick / TICKS_PER_STEP_EXT) * TICKS_PER_STEP_EXT
-          : (Math.floor(lastReceivedTick / TICKS_PER_STEP_EXT) + 1) * TICKS_PER_STEP_EXT;
+      if (clockSource !== "link" && transport.running && data.source === clockSource && (!clockDriver || clockDriver === ws)) {
+        const nextStep = nextTransportStep();
         const leadMs = data.atMs - performance.timeOrigin - performance.now();
         if (!preparedStep && data.tick === nextStep && Number.isFinite(data.atMs) && leadMs > 0 &&
             leadMs <= stepLookaheadForLockLeadMs(Math.max(nativeLockLead.g2, liveLockLeadMs())) + 2 &&
@@ -1793,7 +1823,8 @@ function handleClientMessage(ws, data) {
       break;
     case "clockTicks":
       {
-        if ((data.source && data.source !== clockSource) || !transport.running || (clockDriver && clockDriver !== ws)) break;
+        if (clockSource === "link" || (data.source && data.source !== clockSource) ||
+            !transport.running || (clockDriver && clockDriver !== ws)) break;
         const ticks = Array.isArray(data.ticks)
           ? data.ticks
           : [{ tick: data.tick, intervalMs: data.intervalMs, atMs: data.atMs }];
@@ -1958,7 +1989,7 @@ function handleClientMessage(ws, data) {
         if (state.loadSnapshot(snap)) {
           queueNordG2Discovery();
           broadcastParameterConfig(null, { reset: true, keepValidation: data.history === true });
-          transport.bpm = state.tempo;
+          if (clockSource !== "link") transport.bpm = state.tempo;
           if (typeof snap.autoFill === "boolean") {
             autoFillBars = !!snap.autoFill;
             broadcast({ type: "auto_fill", enabled: autoFillBars });
@@ -2117,11 +2148,12 @@ function prepareMusicalStep(tick, { atMs, intervalMs }) {
   const externalStepMs = transport.mode === "EXTERNAL_MIDI"
     ? (pulseMs || 60000 / (state.tempo * PPQN_EXT)) * TICKS_PER_STEP_EXT
     : null;
-  const duration = externalStepMs ?? 15000 / state.tempo;
+  const bpm = transport.mode === "LINK" && pulseMs ? 60000 / (pulseMs * PPQN_EXT) : state.tempo;
+  const duration = externalStepMs ?? 15000 / bpm;
   state.deferStepPresentation = true;
   let step;
   try {
-    step = state.tick(followEnabled, externalStepMs, tick);
+    step = state.tick(followEnabled, externalStepMs, tick, { bpm });
   } finally {
     state.deferStepPresentation = false;
   }
@@ -2189,6 +2221,7 @@ function prepareMusicalStep(tick, { atMs, intervalMs }) {
 }
 
 function presentMusicalStep({ clock, duration, midiEvents, patternSwitches, barChanges, barPlayheadChanges }) {
+  lastPresentedClock = clock;
   const now = performance.now();
   for (const event of midiEvents) {
     if (event.type === "midi_note") state.presentMidiNote(event);
@@ -2222,6 +2255,134 @@ function setTransportRunning(running) {
   onTransportChange?.(running);
 }
 
+function updateLinkStatus() {
+  if (clockSource !== "link") return;
+  transport.bpm = link.tempo;
+  broadcastClockStatus();
+}
+
+function nextTransportStep() {
+  return lastReceivedTick == null
+    ? Math.ceil(transport.tick / TICKS_PER_STEP_EXT) * TICKS_PER_STEP_EXT
+    : (Math.floor(lastReceivedTick / TICKS_PER_STEP_EXT) + 1) * TICKS_PER_STEP_EXT;
+}
+
+function setAbletonLink(enabled, ws, nextStep) {
+  if (enabled === (clockSource === "link")) {
+    broadcastClockStatus(ws);
+    return;
+  }
+  if (enabled) {
+    const driver = clockDriver;
+    const handoff = clockSource === "internal" && transport.running && driver;
+    try {
+      if (!link) {
+        const { Link } = require("aalink");
+        link = new Link(state.tempo);
+        link.quantum = LINK_QUANTUM;
+        link.on("tempo", updateLinkStatus);
+        link.on("peers", updateLinkStatus);
+      } else {
+        link.tempo = state.tempo;
+      }
+      if (handoff) {
+        const tick = nextTransportStep();
+        const now = performance.timeOrigin + performance.now();
+        const intervalMs = 60000 / (state.tempo * PPQN_EXT);
+        const rendererAtMs = ws === driver && nextStep?.tick === tick &&
+          Math.abs(nextStep.atMs - now) <= 15000 / state.tempo ? nextStep.atMs : null;
+        const atMs = preparedStep?.clock.atMs ?? rendererAtMs ?? (lastPresentedClock
+          ? lastPresentedClock.atMs + intervalMs * TICKS_PER_STEP_EXT : now + STEP_LOOKAHEAD_MS);
+        const beat = tick / PPQN_EXT;
+        // Seed the disabled peer from the running clock before joining any session.
+        link.forceBeat(linkBeatAtTime({ beat, atMs, bpm: state.tempo }, now));
+        linkNextStep = { tick, beat };
+      }
+      link.enabled = true;
+    } catch (error) {
+      linkNextStep = null;
+      console.warn("Ableton Link unavailable:", error.message);
+      ws.send(JSON.stringify({ type: "ableton_link_error", message: "Ableton Link is unavailable in this build." }));
+      broadcastClockStatus(ws);
+      return;
+    }
+    setClockSource("link", driver, handoff);
+    if (handoff) startLinkTimer();
+  } else {
+    const driver = clockDriver;
+    const handoff = transport.running && driver && lastPresentedClock;
+    const sample = handoff && sampleLinkClock(link);
+    const tick = nextTransportStep();
+    const intervalMs = 60000 / (Math.max(20, Math.min(300, link.tempo)) * PPQN_EXT);
+    const atMs = preparedStep?.clock.atMs ?? (sample && linkNextStep
+      ? linkTimeAtBeat(sample, linkNextStep.beat)
+      : lastPresentedClock?.atMs + intervalMs * TICKS_PER_STEP_EXT);
+    const prepared = Boolean(preparedStep);
+    state.setTempo(link.tempo);
+    link.enabled = false;
+    clearLinkTransport();
+    setClockSource("internal", driver, handoff);
+    broadcastTempo();
+    if (handoff) {
+      driver.send(JSON.stringify({ type: "clock_handoff", tick, atMs, intervalMs, prepared }));
+    }
+  }
+}
+
+function startLinkTransport(ws) {
+  clockDriver = ws;
+  startTick({ initiator: ws });
+  startLinkTimer();
+}
+
+function startLinkTimer() {
+  linkTimer = setInterval(pumpLinkTransport, LINK_POLL_MS);
+  linkTimer.unref();
+}
+
+function pumpLinkTransport() {
+  if (preparedStep) {
+    if (performance.timeOrigin + performance.now() < preparedStep.clock.atMs) return;
+    const step = preparedStep;
+    preparedStep = null;
+    lastReceivedTick = transport.tick = linkNextStep.tick;
+    linkLaunchAtMs = null;
+    linkNextStep.tick += TICKS_PER_STEP_EXT;
+    linkNextStep.beat += LINK_STEP_BEATS;
+    presentMusicalStep(step);
+    broadcastClockStatus();
+    return;
+  }
+
+  const sample = sampleLinkClock(link);
+  if (!sample) return;
+  const leadMs = stepLookaheadForLockLeadMs(Math.max(nordG2Permission ? nativeLockLead.g2 : 0, liveLockLeadMs()));
+  const phaseShift = linkPreviousSample &&
+    Math.abs(linkTimeAtBeat(linkPreviousSample, sample.beat) - sample.atMs) > 60000 / sample.bpm * LINK_STEP_BEATS;
+  linkPreviousSample = sample;
+  if (!linkNextStep || phaseShift) {
+    const tick = linkNextStep?.tick ?? 0;
+    const quantum = tick === 0 ? LINK_QUANTUM : LINK_STEP_BEATS;
+    linkNextStep = { tick, beat: nextLinkBoundary(sample, quantum, leadMs) };
+  }
+
+  let atMs = linkTimeAtBeat(sample, linkNextStep.beat);
+  const intervalMs = 60000 / (sample.bpm * PPQN_EXT);
+  // Recover from a missed deadline without emitting a burst of overdue steps.
+  if (atMs <= sample.atMs) {
+    const quantum = linkNextStep.tick === 0 ? LINK_QUANTUM : LINK_STEP_BEATS;
+    linkNextStep.beat = nextLinkBoundary(sample, quantum, leadMs);
+    atMs = linkTimeAtBeat(sample, linkNextStep.beat);
+  }
+  if (!lastPresentedClock && (linkLaunchAtMs == null || Math.abs(linkLaunchAtMs - atMs) > 12)) {
+    linkLaunchAtMs = atMs;
+    broadcastClockStatus();
+  }
+  if (atMs - sample.atMs <= leadMs) {
+    preparedStep = prepareMusicalStep(linkNextStep.tick, { atMs, intervalMs });
+  }
+}
+
 function setClockSource(source, owner = null, preserveTransport = false) {
   if (source === "external") externalClockOwner ??= owner;
   else {
@@ -2233,8 +2394,9 @@ function setClockSource(source, owner = null, preserveTransport = false) {
     return;
   }
   clockSource = source;
-  transport.mode = source === "external" ? "EXTERNAL_MIDI" : "INTERNAL";
-  if (source === "external" && preserveTransport && transport.running) {
+  transport.mode = source === "link" ? "LINK" : source === "external" ? "EXTERNAL_MIDI" : "INTERNAL";
+  transport.bpm = source === "link" ? link.tempo : state.tempo;
+  if (preserveTransport && transport.running) {
     clockDriver = owner;
     lastExternalTickIntervalMs = null;
     broadcastClockStatus();
@@ -2256,6 +2418,7 @@ function advancePlaybackGeneration(initiator) {
 
 function startTick({ tick = 0, initiator } = {}) {
   preparedStep = null;
+  lastPresentedClock = null;
   advancePlaybackGeneration(initiator);
   resetParameterPlayback();
   setTransportRunning(true);
@@ -2280,7 +2443,7 @@ function syncStateToTransport() {
   advancePlaybackGeneration();
   resetParameterPlayback();
   const baseStepIndex = Math.max(0, Math.floor((transport.tick || 0) / TICKS_PER_STEP_EXT));
-  const nextStepIndex = baseStepIndex + 1;
+  const nextStepIndex = clockSource === "link" && !lastPresentedClock ? 0 : baseStepIndex + 1;
   state.resetTickCounters();
   state.tickCount = nextStepIndex % 1024;
   state.playheads[0] = baseStepIndex % LAUNCHER_PARAMETER_LENGTH;
@@ -2299,7 +2462,17 @@ function syncStateToTransport() {
   broadcastClockStatus();
 }
 
+function clearLinkTransport() {
+  clearInterval(linkTimer);
+  linkTimer = null;
+  linkNextStep = null;
+  linkPreviousSample = null;
+  linkLaunchAtMs = null;
+}
+
 function stopTick(initiator) {
+  clearLinkTransport();
+  lastPresentedClock = null;
   preparedStep = null;
   clockDriver = null;
   advancePlaybackGeneration(initiator);
@@ -2333,6 +2506,14 @@ function broadcastClockStatus(ws = null) {
     bpm: transport.bpm,
     generation: playbackGeneration
   };
+  if (clockSource === "link") {
+    status.link = {
+      peers: link.numPeers,
+      waiting: transport.running && !lastPresentedClock,
+      launchAtMs: linkLaunchAtMs,
+      clock: lastPresentedClock
+    };
+  }
   const message = { type: "clock_status", data: status };
   if (ws) ws.send(JSON.stringify(message));
   else broadcast(message);
@@ -2448,7 +2629,8 @@ function pushNiSurface() {
   }
   const [, ui] = getNiUiClient();
   const payload = JSON.stringify({ type: "ni_surface", ...niSurfaceSnapshot(state, frame, clockSource, {
-    uiMode: fullScaleMode, midiOutputs: ui?.midiOutputs
+    uiMode: fullScaleMode, midiOutputs: ui?.midiOutputs,
+    tempo: clockSource === "link" ? Math.round(transport.bpm * 10) / 10 : state.tempo
   }), gridImage: niGridFrame?.image });
   for (const [ws, previous] of niSurfaces) {
     if (previous === payload || ws.readyState !== ws.OPEN || ws.bufferedAmount > 16384) continue;
@@ -2704,6 +2886,10 @@ export function startServer(port = PORT, options = {}) {
         clearInterval(poll);
         clearInterval(sample);
         clearInterval(pollLive);
+        if (clockSource === "link") {
+          clearInterval(linkTimer);
+          link.enabled = false;
+        }
         abletonPlayback.disconnect();
         void disconnectNordG2();
       });

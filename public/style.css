@@ -460,6 +460,12 @@ body {
 .transport-btn.active:hover {
   background: var(--fg);
 }
+.transport-btn [hidden] {
+  display: none;
+}
+#ableton-link-countdown {
+  font-variant-numeric: tabular-nums;
+}
 .transport-play.active i {
   color: var(--fg);
 }
