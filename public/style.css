@@ -2650,7 +2650,7 @@ button.icon-btn-plain:focus-visible i { filter: drop-shadow(0 0 2px var(--fg)); 
 
 #trig-editor [hidden], #parameter-step-menu[hidden], #parameter-step-menu [hidden] { display: none; }
 
-#trig-editor fieldset label:not(.trig-field) {
+#trig-editor fieldset label:not(.trig-field, [hidden]) {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2685,15 +2685,16 @@ button.icon-btn-plain:focus-visible i { filter: drop-shadow(0 0 2px var(--fg)); 
   color: var(--danger);
 }
 .trig-pitch-toggle { align-self: flex-start; }
-.parameter-step.trig-conditioned::after {
+.parameter-step.trig-conditioned::before {
   content: "";
   position: absolute;
-  width: 5px;
-  height: 5px;
+  width: 4px;
+  height: 4px;
   top: 3px;
-  right: 3px;
-  background: currentColor;
-  transform: rotate(45deg);
+  right: 4px;
+  border-radius: 50%;
+  background: var(--bg);
+  pointer-events: none;
 }
 
 /* Inline sequencer controls */

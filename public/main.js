@@ -299,6 +299,7 @@ const appVersion = document.getElementById("app-version");
 const transportPlay = document.getElementById("transport-toggle");
 const transportStop = document.getElementById("transport-stop");
 const abletonLinkToggle = document.getElementById("ableton-link-enable");
+const linkStartStopSyncToggle = document.getElementById("link-start-stop-sync");
 const abletonLinkStatus = document.getElementById("ableton-link-status");
 const abletonLinkState = document.getElementById("ableton-link-state");
 const abletonLinkCountdown = document.getElementById("ableton-link-countdown");
@@ -1284,6 +1285,7 @@ const NON_DIRTY_WS_TYPES = new Set([
   "set_mono_slide_pad",
   "set_clock_source",
   "set_ableton_link",
+  "set_link_start_stop_sync",
   "set_clock_input",
   "set_clock_out",
   "set_clock_out_device",
@@ -2121,6 +2123,7 @@ function connectWS() {
     } else if (msg.type === "clock_status") {
       const status = msg.data || {};
       if (pendingClockSource && status.clockSource !== pendingClockSource && status.clockSource !== "link") return;
+      linkStartStopSyncToggle.checked = status.linkStartStopSync === true;
       const enteringLink = status.clockSource === "link" && clockSource !== "link";
       const leavingLink = status.clockSource === "internal" && clockSource === "link";
       const stopMidiClockOut = enteringLink && running && clockOutEnabled;
@@ -3707,6 +3710,16 @@ abletonLinkToggle?.addEventListener("change", () => {
   abletonLinkToggle.checked = clockSource === "link";
 });
 
+function sendLinkStartStopSync(enabled) {
+  if (ws?.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ type: "set_link_start_stop_sync", enabled }));
+  }
+}
+
+linkStartStopSyncToggle.addEventListener("change", () => {
+  sendLinkStartStopSync(linkStartStopSyncToggle.checked);
+});
+
 function displayedTempo() {
   if (clockSource === "link") return linkBpm ?? tempo;
   if (clockSource === "external") return externalClock.displayBpm ?? reportedExternalBpm ?? tempo;
@@ -3717,6 +3730,7 @@ function applyLinkStatusUI() {
   const enabled = clockSource === "link";
   const waiting = enabled && linkStatus?.waiting;
   if (abletonLinkToggle) abletonLinkToggle.checked = enabled;
+  linkStartStopSyncToggle.disabled = !enabled || ws?.readyState !== WebSocket.OPEN;
   const stateLabel = enabled ? "Enabled" : "Disabled";
   if (abletonLinkState && abletonLinkState.textContent !== stateLabel) abletonLinkState.textContent = stateLabel;
   if (abletonLinkStatus) {
@@ -4918,6 +4932,7 @@ if (settingsSaveCfg) {
         clockInput: clockInputId,
         clockOut: !!clockOutEnabled,
         clockOutDevice: clockOutPortId,
+        linkStartStopSync: linkStartStopSyncToggle.checked,
         g2LockLeadMs,
         showLog: !!(showLogToggle && showLogToggle.checked),
         autoFill: !!autoFillBars,
@@ -4955,6 +4970,8 @@ if (settingsSaveCfg) {
 }
 if (settingsRestoreCfg) {
   settingsRestoreCfg.onclick = () => {
+    linkStartStopSyncToggle.checked = false;
+    sendLinkStartStopSync(false);
     allowAllLiveTracksToggle.checked = false;
     showG2LockLead(DEFAULT_G2_LOCK_LEAD_MS);
     sendG2LockLead(g2LockLeadMs);
@@ -8366,6 +8383,7 @@ function loadSavedConfig() {
     const parsed = rawFull ? JSON.parse(rawFull) : (rawLegacy ? { ledLevels: JSON.parse(rawLegacy) } : null);
     if (!parsed || typeof parsed !== "object") return;
     applyParameterControlStyle(parsed.parameterControlStyle);
+    linkStartStopSyncToggle.checked = parsed.linkStartStopSync === true;
     allowAllLiveTracksToggle.checked = parsed.allowAllLiveTracks === true;
     if (isG2LockLeadMs(parsed.g2LockLeadMs)) showG2LockLead(parsed.g2LockLeadMs);
     if (typeof parsed.clearParameterLocksWhenStepInactive === "boolean") {
@@ -8478,6 +8496,9 @@ function loadSavedConfig() {
 
 function pushSavedConfigToServer() {
   if (!cachedConfig || !ws || ws.readyState !== WebSocket.OPEN) return;
+  if (typeof cachedConfig.linkStartStopSync === "boolean") {
+    sendLinkStartStopSync(cachedConfig.linkStartStopSync);
+  }
   if (isG2LockLeadMs(cachedConfig.g2LockLeadMs)) sendG2LockLead(cachedConfig.g2LockLeadMs);
   if (typeof cachedConfig.clearParameterLocksWhenStepInactive === "boolean") {
     sendClearParameterLocksSetting(cachedConfig.clearParameterLocksWhenStepInactive);
@@ -8832,6 +8853,11 @@ function isTypingTarget(el) {
   if (["input", "textarea", "select", "option", "button"].includes(tag)) return true;
   return !!el.isContentEditable || !!el.closest?.("[contenteditable='true']");
 }
+
+function sequencerShortcutOverlayOpen() {
+  return document.querySelector("dialog[open], .modal:not(dialog, .hidden), .context-menu:not(.hidden, [hidden]), .custom-select.is-open");
+}
+
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     closeColorModal();
@@ -8870,9 +8896,13 @@ document.addEventListener("keydown", (e) => {
     return;
   }
   if (e.code === "Space" || e.key === " ") {
-    if (isTypingTarget(e.target) || e.target.closest?.("#parameter-strip, #parameter-settings, .transport button, [data-vertical-drag], .pattern-tab")) return;
+    if (e.defaultPrevented || e.isComposing || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey ||
+        isTextEditingTarget(e.target) || sequencerShortcutOverlayOpen()) return;
+    const control = e.target.closest?.("button, a[href], [role='button']");
+    if (control !== transportPlay && control !== transportStop && control?.id !== "fill-btn" &&
+        (control?.matches(":focus-visible") || e.target.closest?.("#parameter-strip, [data-vertical-drag], .pattern-tab"))) return;
     e.preventDefault();
-    toggleTransport();
+    if (!e.repeat) toggleTransport();
     return;
   }
   if (patternControlActive) return;

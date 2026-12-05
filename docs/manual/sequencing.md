@@ -53,8 +53,11 @@
 On the experimental Link build, enable **Settings → MIDI → Ableton Link (experimental)**
 to follow the session tempo and phase. Editing the BPM changes the shared tempo.
 **Play** counts down to the next four-beat boundary. **Stop** cancels a queued
-launch or stops Studio Grid locally. Switching between the internal clock and
-Ableton Link with zero peers keeps playback running. Turning Ableton Link off
+launch or stops playback. Turn on **Start/Stop Sync** to share Play and Stop with
+Link peers that also enable it. Incoming Play waits for the next available
+four-beat boundary. The option defaults to off, which keeps transport local.
+Use **Save Config** to remember your preference. Switching between the internal
+clock and Ableton Link with zero peers keeps playback running. Turning Ableton Link off
 returns to automatic clock selection. MIDI clock output is unavailable while
 Ableton Link is enabled.
 

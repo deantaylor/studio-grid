@@ -148,12 +148,12 @@ export function mountFill(send) {
   };
   button.onpointerup = button.onpointercancel = button.onlostpointercapture = (event) => endPress(event.pointerId);
   button.onkeydown = (event) => {
-    if (event.key !== " " && event.key !== "Enter") return;
+    if (event.key !== "Enter") return;
     event.preventDefault();
     if (!event.repeat) beginPress(event.key);
   };
-  window.addEventListener("keyup", (event) => endPress(event.key));
-  button.onblur = cancelPress;
+  window.addEventListener("keyup", (event) => endPress(event.key), true);
+  button.onblur = () => endPress("Enter");
   window.addEventListener("blur", cancelPress);
   window.addEventListener("pagehide", cancelPress);
   return ({ active }) => button.setAttribute("aria-pressed", String(active));

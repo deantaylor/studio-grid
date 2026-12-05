@@ -56,7 +56,7 @@
             <button id="transport-record" class="transport-btn transport-record hidden" title="Record">
               <i class="iconoir-circle" aria-hidden="true"></i>
             </button>
-            <button id="transport-toggle" class="transport-btn transport-play" title="Play">
+            <button id="transport-toggle" class="transport-btn transport-play" title="Play (Space toggles playback)" aria-keyshortcuts="Space">
               <i class="iconoir-play-solid" aria-hidden="true"></i>
               <span id="ableton-link-countdown" aria-hidden="true" hidden></span>
             </button>
@@ -425,6 +425,10 @@
                   <span id="ableton-link-state">Disabled</span>
                 </label>
                 <div id="ableton-link-status" role="status" hidden></div>
+                <label class="switch-option">
+                  <input type="checkbox" id="link-start-stop-sync" disabled />
+                  <span class="label-text">Start/Stop Sync</span>
+                </label>
                 <label id="clock-source-wrap" class="hidden"><span class="label-text">Clock In</span>
                   <div class="select-wrap">
                     <select id="clock-input"></select>

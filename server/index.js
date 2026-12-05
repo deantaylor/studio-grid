@@ -533,6 +533,7 @@ let playbackGeneration = 0;
 let clockDriver = null;
 let preparedStep = null;
 let link = null;
+let linkStartStopSync = false;
 let linkTimer = null;
 let linkNextStep = null;
 let linkPreviousSample = null;
@@ -1775,6 +1776,16 @@ function handleClientMessage(ws, data) {
         setAbletonLink(data.enabled, ws, data.nextStep);
       }
       break;
+    case "set_link_start_stop_sync":
+      if (localNordClients.has(ws) && typeof data.enabled === "boolean") {
+        linkStartStopSync = data.enabled;
+        if (clockSource === "link") {
+          link.startStopSyncEnabled = linkStartStopSync;
+          if (linkStartStopSync) clockDriver = null;
+        }
+        broadcastClockStatus();
+      }
+      break;
     case "set_clock_out":
       clockOutEnabled = !!data.enabled;
       broadcastClockOut();
@@ -1790,8 +1801,14 @@ function handleClientMessage(ws, data) {
     case "transport":
       if (clockSource === "link") {
         if (data.source === "link" && localNordClients.has(ws)) {
-          if (data.action === "start" && !transport.running) startLinkTransport(ws);
-          if (data.action === "stop" && transport.running) stopTick(ws);
+          if (data.action === "start" && !transport.running) {
+            link.playing = true;
+            startLinkTransport(ws);
+          }
+          if (data.action === "stop" && transport.running) {
+            link.playing = false;
+            stopTick(ws);
+          }
         }
       } else if (!data.source || data.source === clockSource) {
         const action = data.action || data.subtype;
@@ -2290,6 +2307,13 @@ function updateLinkStatus() {
   broadcastClockStatus();
 }
 
+function followLinkTransport(playing) {
+  if (clockSource !== "link" || !linkStartStopSync || playing !== link.playing ||
+      playing === transport.running) return;
+  if (playing) startLinkTransport();
+  else stopTick();
+}
+
 function nextTransportStep() {
   return lastReceivedTick == null
     ? Math.ceil(transport.tick / TICKS_PER_STEP_EXT) * TICKS_PER_STEP_EXT
@@ -2311,6 +2335,7 @@ function setAbletonLink(enabled, ws, nextStep) {
         link.quantum = LINK_QUANTUM;
         link.on("tempo", updateLinkStatus);
         link.on("peers", updateLinkStatus);
+        link.on("playing", followLinkTransport);
       } else {
         link.tempo = state.tempo;
       }
@@ -2327,6 +2352,7 @@ function setAbletonLink(enabled, ws, nextStep) {
         link.forceBeat(linkBeatAtTime({ beat, atMs, bpm: state.tempo }, now));
         linkNextStep = { tick, beat };
       }
+      link.startStopSyncEnabled = linkStartStopSync;
       link.enabled = true;
     } catch (error) {
       linkNextStep = null;
@@ -2335,10 +2361,10 @@ function setAbletonLink(enabled, ws, nextStep) {
       broadcastClockStatus(ws);
       return;
     }
-    setClockSource("link", driver, handoff);
+    setClockSource("link", linkStartStopSync ? null : driver, handoff);
     if (handoff) startLinkTimer();
   } else {
-    const driver = clockDriver;
+    const driver = clockDriver ?? ws;
     const handoff = transport.running && driver && lastPresentedClock;
     const sample = handoff && sampleLinkClock(link);
     const tick = nextTransportStep();
@@ -2348,7 +2374,9 @@ function setAbletonLink(enabled, ws, nextStep) {
       : lastPresentedClock?.atMs + intervalMs * TICKS_PER_STEP_EXT);
     const prepared = Boolean(preparedStep);
     state.setTempo(link.tempo);
+    link.startStopSyncEnabled = false;
     link.enabled = false;
+    link.playing = false;
     clearLinkTransport();
     setClockSource("internal", driver, handoff);
     broadcastTempo();
@@ -2359,7 +2387,7 @@ function setAbletonLink(enabled, ws, nextStep) {
 }
 
 function startLinkTransport(ws) {
-  clockDriver = ws;
+  clockDriver = linkStartStopSync ? null : ws;
   startTick({ initiator: ws });
   startLinkTimer();
 }
@@ -2538,6 +2566,7 @@ function broadcastClockStatus(ws = null) {
     mode: transport.mode,
     clockSource,
     clockInput: clockInputId,
+    linkStartStopSync,
     tick: transport.tick,
     bpm: transport.bpm,
     clock: lastPresentedClock,
@@ -2931,6 +2960,7 @@ export function startServer(port = PORT, options = {}) {
         clearInterval(pollLive);
         if (clockSource === "link") {
           clearInterval(linkTimer);
+          link.startStopSyncEnabled = false;
           link.enabled = false;
         }
         abletonPlayback.disconnect();

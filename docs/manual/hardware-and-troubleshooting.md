@@ -14,6 +14,7 @@
 - Per-device colors and default color palette support
 
 ## Keyboard and Mouse Shortcuts
+- **Space** starts or stops the sequencer.
 - `Shift + Arrow`: shift pattern content
 - Hover popup `Up/Down`: octave nudge
 - Right-click step: step context menu
