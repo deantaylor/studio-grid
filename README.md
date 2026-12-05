@@ -11,9 +11,11 @@ studio:grid is a MIDI step sequencer for hardware synths and drum machines. Buil
 
 ## Screens
 
-![Desktop sequencer playing measure two of a 303 pattern, with measure progress under each track](docs/screens/sequencer.png)
+![Studio Grid desktop window showing a 16-step drum pattern on Track 1](docs/screens/sequencer.png)
 
-![Desktop Pattern Launcher showing active patterns across eight tracks during playback](docs/screens/pattern-launcher.png)
+![Track 1’s drum pattern variation with red kick decay locks in the expanded parameter strip](docs/screens/parameter-locks.png)
+
+![Pattern Launcher showing patterns across eight tracks and the global parameter lock lane](docs/screens/pattern-launcher.png)
 
 studio:grid has a built-in exetension allowing control and visuals from Native Instrmuments controllers withe dual displays.
 
