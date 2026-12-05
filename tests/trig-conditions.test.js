@@ -144,6 +144,33 @@ test("failed lock-only and note-and-lock trigs send no visits, while an accepted
   assert.deepEqual(next.parameterVisits.map(({ page, step, hasNote }) => [page, step, hasNote]), [[1, 0, false]]);
 });
 
+test("removing an active note clears its conditions even when a parameter lock stays", () => {
+  const state = new SGridState();
+  const pat = getPattern(state);
+  const rule = { condition: "fill", pitch: { condition: "first", semitones: 12 } };
+  state.pages[1].parameterLanes[0] = { id: "lock" };
+  state.setParameterStep(1, 1, 0, 0, { lock: 10 });
+  state.setParameterStep(1, 1, 0, 1, { lock: 20 });
+  assert.ok(state.setTrig(1, 1, 1, { condition: "fill" }));
+  note(state, 1, 0, rule);
+  for (const pressed of [1, 0]) state.handleGridKey(0, 6, pressed);
+  assert.equal(pat.steps[0].on, false);
+  assert.equal(pat.steps[0].trig, undefined);
+  assert.equal(pat.parameterSteps[0][0].lock, 10);
+  assert.deepEqual(pat.steps[1].trig, { condition: "fill" });
+  assert.deepEqual(state.tick().parameterVisits.map(({ step, hasNote }) => [step, hasNote]), [[0, false]]);
+});
+
+test("removing one note from a chord clears the step conditions and leaves the other notes", () => {
+  const state = new SGridState();
+  state.pages[1].sequencerType = "poly";
+  const step = note(state, 1, 0, { condition: "fill" }, 1, { notes: [0, 2] });
+  for (const pressed of [1, 0]) state.handleGridKey(0, 6, pressed);
+  assert.equal(step.on, true);
+  assert.deepEqual(step.notes, [2]);
+  assert.equal(step.trig, undefined);
+});
+
 test("pitch conditions offset chords up or down independently without changing the saved sequence", () => {
   const state = new SGridState();
   state.pages[1].sequencerType = "poly";

@@ -1,12 +1,23 @@
 import assert from "node:assert/strict";
 import dgram from "node:dgram";
 import test from "node:test";
-import osc from "osc";
-import { AbletonOSC } from "../server/ableton-osc.js";
+import { MaxForLiveBridge } from "../server/max-for-live.js";
 import { AbletonPlayback } from "../server/ableton-playback.js";
 import { SGridState } from "../server/state.js";
 import { ParameterPlayback } from "../public/parameter-playback.js";
 import { mountAbletonBrowser } from "../public/ableton-browser.js";
+import { formatParameterValue } from "../public/parameter-target.js";
+
+test("knob readouts distinguish native values from host-formatted labels", () => {
+  const frequency = { adapter: "live", live: { min: 20, max: 20000, value: 2500, display: "2500 Hz" } };
+  assert.equal(formatParameterValue(frequency, 16, { baseline: true }), "2.5\u202fkHz");
+  assert.equal(formatParameterValue(frequency, 127), "20000");
+  const mix = { adapter: "live", live: { min: 0, max: 1, value: 0.32, display: "32 %" } };
+  assert.equal(formatParameterValue(mix, 41, { baseline: true }), "32\u202f%");
+  assert.equal(formatParameterValue(mix, 80), "0.6299");
+  assert.equal(formatParameterValue({ adapter: "live", live: { min: -48, max: 48, value: 0, quantized: true } }, 80), "12");
+  assert.equal(formatParameterValue({}, 127), "127");
+});
 
 test("manual Live selections survive a set round trip and remain independent of MIDI routing", () => {
   const state = new SGridState();
@@ -44,7 +55,7 @@ test("manual Live selections survive a set round trip and remain independent of 
 
 test("the parameter browser lists every Live track and reads devices after an explicit selection", (t) => {
   const control = () => ({
-    value: "", children: [], classList: { toggle() {} },
+    value: "", dataset: {}, children: [], classList: { toggle() {} },
     replaceChildren(...children) { this.children = children; this.value = children[0]?.value ?? ""; },
     append(...children) { this.children.push(...children); }
   });
@@ -61,13 +72,15 @@ test("the parameter browser lists every Live track and reads devices after an ex
   };
   globalThis.document = { createElement: control };
   const controls = new Map(Array.from(
-    ["data-live-reconnect", "data-live-connection", "data-live-refresh"],
+    ["data-live-reconnect", "data-live-connection", "data-live-refresh", "data-live-browse-all"],
     (key) => [`[${key}]`, control()]));
   const root = { querySelector: (key) => controls.get(key) };
   const form = { ...root, elements: { liveTrack: control(), liveParameter: control() } };
   const commands = [];
-  const browser = mountAbletonBrowser({ root, form, send: (command) => (commands.push(command), true), changed() {} });
-  browser.connection({ version: "12.4" });
+  let allowAllTracks = true;
+  const browser = mountAbletonBrowser({ root, form, send: (command) => (commands.push(command), true), changed() {},
+    allowAllTracks: () => allowAllTracks, enableAllTracks: () => { allowAllTracks = true; } });
+  browser.connection({ version: "2" });
   browser.show(null, null);
   assert.deepEqual(commands.at(-1), { type: "live_list_tracks", requestId: 1 });
   browser.receive({ requestId: 1, tracks: [{ index: 0, name: "Bass" }, { index: 1, name: "Audio" }] });
@@ -78,6 +91,7 @@ test("the parameter browser lists every Live track and reads devices after an ex
   assert.deepEqual(commands.at(-1), { type: "live_read_devices", requestId: 2, track: 1 });
   browser.receive({ requestId: 2, devices: [{ index: 0, name: "Filter",
     parameters: [{ index: 1, name: "Cutoff", min: 20, max: 20000, value: 250 }] }] });
+  assert.equal(form.elements.liveParameter.children[1].dataset.deviceIndex, "0");
   form.elements.liveParameter.value = "0/1";
   assert.match(browser.sync(false), /Current value 250/);
   assert.deepEqual(browser.selected().native, { device: 0, parameter: 1, deviceName: "Filter", parameterName: "Cutoff" });
@@ -85,64 +99,79 @@ test("the parameter browser lists every Live track and reads devices after an ex
   assert.equal(controls.get("[data-live-connection]").textContent, "Connected via Max for Live");
   controls.get("[data-live-reconnect]").onclick();
   assert.deepEqual(commands.at(-1), { type: "live_reconnect" });
+
+  allowAllTracks = false;
+  const route = { outId: "iac-1", port: " IAC Bus 1 ", channel: 4 };
+  const tracks = [
+    { index: 0, name: "Bass", midiInput: { port: "IAC (Bus 1)", channel: 4, allPorts: false } },
+    { index: 1, name: "Audio", midiInput: null },
+    { index: 2, name: "Keys", midiInput: { port: "IAC Bus 1", channel: 7, allPorts: false } }
+  ];
+  const liveTrack = form.elements.liveTrack;
+  liveTrack.onchange = () => browser.show(browser.trackChoice(), null, route);
+  browser.reload();
+  browser.show(null, null, route);
+  browser.receive({ requestId: 3, tracks: [...tracks,
+    { index: 3, name: "All channels", midiInput: { port: "IAC Bus 1", channel: null, allPorts: false } },
+    { index: 4, name: "All ports", midiInput: { port: "All Ins", channel: 4, allPorts: true } }
+  ] });
+  assert.deepEqual(liveTrack.children.map(({ value }) => value), ["", "0"]);
+  assert.equal(liveTrack.value, "0");
+  assert.deepEqual(commands.at(-1), { type: "live_read_devices", requestId: 4, track: 0 });
+  browser.receive({ requestId: 4, devices: [] });
+  browser.reload();
+  browser.show(null, null, route);
+  browser.receive({ requestId: 5, tracks: [...tracks, {
+    index: 3, name: "Layer", midiInput: { port: "IAC Bus 1", channel: 4, allPorts: false }
+  }] });
+  assert.deepEqual(liveTrack.children.map(({ value }) => value), ["", "0", "3"]);
+  assert.equal(liveTrack.value, "");
+  assert.deepEqual(commands.at(-1), { type: "live_list_tracks", requestId: 5 });
+
+  browser.reload();
+  browser.receive({ requestId: 6, tracks: [{ index: 0, name: "Bass" }] });
+  const browseAll = controls.get("[data-live-browse-all]");
+  assert.match(browser.sync(false), /Studio Grid Bridge\.amxd loaded in Ableton Live/);
+  assert.equal(browseAll.hidden, false);
+  assert.equal(allowAllTracks, false);
+  browseAll.onclick();
+  assert.equal(allowAllTracks, true);
+
+  allowAllTracks = false;
+  browser.show(null, null, { outId: "" });
+  assert.equal(browseAll.hidden, false);
+  assert.equal(browser.sync(false), "Choose a Live track.");
+  assert.equal(browseAll.hidden, true);
+  assert.deepEqual(liveTrack.children.map(({ value }) => value), ["", "0"]);
+  assert.equal(liveTrack.value, "");
+
+  const launcher = { launcher: true };
+  liveTrack.onchange = () => browser.show(browser.trackChoice(), null, launcher);
+  browser.reload();
+  browser.show(null, null, launcher);
+  browser.receive({ requestId: 7, tracks: [...tracks, { index: 3, name: "Main", midiInput: null }] });
+  assert.deepEqual(liveTrack.children.map(({ value }) => value), ["", "3"]);
+  assert.equal(liveTrack.value, "3");
+  assert.deepEqual(commands.at(-1), { type: "live_read_devices", requestId: 8, track: 3 });
+  browser.receive({ requestId: 8, devices: [] });
+  allowAllTracks = true;
+  browser.show(browser.trackChoice(), null, launcher);
+  assert.deepEqual(liveTrack.children.map(({ value }) => value), ["", "0", "1", "2", "3"]);
+  assert.equal(liveTrack.value, "3");
 });
 
-test("AbletonOSC reads native parameter values through the local OSC socket", async (t) => {
-  const target = dgram.createSocket("udp4");
-  try {
-    await new Promise((resolve, reject) => {
-      target.once("error", reject);
-      target.bind(0, "127.0.0.1", resolve);
-    });
-  } catch (error) {
-    if (error.code !== "EPERM") throw error;
-    target.close();
-    return t.skip("Loopback UDP is disabled by the sandbox");
-  }
-  t.after(() => target.close());
-  let observed;
-  const observation = new Promise((resolve) => { observed = resolve; });
-  const writes = [];
-  const bridge = new AbletonOSC({ outputPort: target.address().port, inputPort: 0, onValue: observed });
-  t.after(() => bridge.close());
-  target.on("message", (packet, remote) => {
-    const { address, args } = osc.readPacket(packet, { metadata: false });
-    if (address === "/live/device/set/parameter/value") {
-      writes.push(args);
-      return;
-    }
-    if (address === "/live/device/start_listen/parameter/value") {
-      assert.deepEqual(args, [0, 0, 0]);
-      return target.send(osc.writePacket({ address: "/live/device/get/parameter/value", args: [...args, 345.25] }),
-        remote.port, "127.0.0.1");
-    }
-    const replies = {
-      "/live/application/get/version": [12, 1, 0],
-      "/live/song/get/track_names": ["Bass", "Audio"],
-      "/live/track/get/devices/name": ["Filter"],
-      "/live/device/get/parameters/name": ["Frequency"],
-      "/live/device/get/parameters/min": [20],
-      "/live/device/get/parameters/max": [20000],
-      "/live/device/get/parameters/value": [120.5]
-    };
-    assert.ok(Object.hasOwn(replies, address), address);
-    target.send(osc.writePacket({ address, args: [...args, ...replies[address]] }), remote.port, "127.0.0.1");
-  });
-  assert.equal(await bridge.connect(), "12.1.0");
-  assert.deepEqual(await bridge.tracks(), [{ index: 0, name: "Bass" }, { index: 1, name: "Audio" }]);
-  assert.deepEqual(await bridge.devices(0), [
-    { name: "Filter", index: 0, parameters: [{ index: 0, name: "Frequency", value: 120.5, min: 20, max: 20000 }] }
-  ]);
-  const completed = new Promise((resolve, reject) => {
-    assert.equal(bridge.setParameter([0, 0, 0], 456.75, (error) => error ? reject(error) : resolve()), true);
-  });
-  await completed;
-  assert.equal(bridge.listenParameter([0, 0, 0], true), true);
-  assert.deepEqual(await observation, [0, 0, 0, 345.25]);
-  assert.deepEqual(writes, [[0, 0, 0, 456.75]]);
+test("the Live adapter stays disconnected when Studio Grid Bridge cannot connect", async (t) => {
+  const sockets = t.mock.method(dgram, "createSocket");
+  t.mock.method(MaxForLiveBridge.prototype, "connect", async () => { throw new Error("Bridge unavailable"); });
+  const statuses = [];
+  const controller = new AbletonPlayback({ changed: assert.fail, status: (status) => statuses.push(status) });
+  await controller.poll({ tracks: [] });
+  assert.equal(sockets.mock.callCount(), 1);
+  assert.equal(controller.bridge, null);
+  assert.deepEqual(statuses, [{ version: null, error: undefined }]);
 });
 
-test("AbletonOSC lanes play all assignments, learn manual changes, restore exact values and fence deleted tracks", async () => {
+test("Max for Live lanes play all assignments, learn manual changes, restore exact values and fence deleted tracks", async () => {
   const state = new SGridState();
   assert.equal(state.setParameterDevice(1, "live", 0, { index: 0, name: "Bass" }), null);
   const names = ["Cutoff", "Resonance", "Drive", "Mix"];
@@ -155,7 +184,7 @@ test("AbletonOSC lanes play all assignments, learn manual changes, restore exact
   const writes = [];
   const listeners = [];
   let tracks = [{ index: 0, name: "Bass" }, { index: 1, name: "Audio" }];
-  let onValue;
+  let onValue, onLayout;
   let now = 0;
   let connections = 0;
   const controller = new AbletonPlayback({
@@ -163,16 +192,14 @@ test("AbletonOSC lanes play all assignments, learn manual changes, restore exact
     changed: configure,
     status: () => {},
     open(options) {
-      onValue = options.onValue;
+      ({ onValue, onLayout } = options);
       return {
-        connect: async () => (connections++, "12.4"),
+        connect: async () => (connections++, "2"),
         tracks: async () => tracks,
         deviceNames: async () => ["Filter"],
-        parameterProperty: async (_track, _device, key) =>
-          key === "name" ? names : Array(4).fill({ min: 20, max: 20000, is_quantized: false }[key]),
-        parameterValue: async () => [831.375],
+        parameterDetails: async (address) => ({ name: names[address[2]], min: 20, max: 20000, value: 831.375 }),
         listenParameter: (address, enabled) => (listeners.push([address[2], enabled]), true),
-        setParameter: (address, value) => (writes.push([address, value]), true)
+        setParameter: (address, value, completed) => (writes.push([address, value]), completed(), true)
       };
     }
   });
@@ -205,6 +232,7 @@ test("AbletonOSC lanes play all assignments, learn manual changes, restore exact
   ]);
 
   tracks = [{ index: 0, name: "Audio" }];
+  onLayout();
   await controller.poll(state.parameterConfig());
   assert.match(playback.tracks[1].lanes[0].liveProblem, /Bass.*deleted/);
   visits.forEach((visit) => playback.visit(visit));
@@ -224,7 +252,6 @@ test("Operator Pe Peak lock feedback leaves the default intact when Live truncat
   const address = [12, 0, 127];
   const writes = [];
   let now = 0;
-  let current = -12;
   let onValue;
   const controller = new AbletonPlayback({
     now: () => now,
@@ -233,28 +260,29 @@ test("Operator Pe Peak lock feedback leaves the default intact when Live truncat
     open(options) {
       onValue = options.onValue;
       return {
-        connect: async () => "12.4",
-        version: async () => [12, 4],
+        connect: async () => "2",
+        version: async () => "2",
         tracks: async () => Array.from({ length: 13 }, (_, index) => ({
           index, name: index === 12 ? "13-Operator" : `Track ${index + 1}`
         })),
         deviceNames: async () => ["Operator"],
-        parameterProperty: async (_track, _device, key) =>
-          Array(128).fill({ name: "Pe Peak", min: -48, max: 48, is_quantized: false }[key]),
-        parameterValue: async () => [current],
+        parameterDetails: async () => ({ name: "Pe Peak", min: -48, max: 48, value: -12 }),
         listenParameter: () => true,
-        setParameter: (_address, value) => (writes.push(value), true)
+        setParameter: (_address, value, completed) => (writes.push(value), completed(), true)
       };
     }
   });
   const lane = () => controller.enrich(state.parameterConfig()).tracks[2].lanes[0];
-  const feedback = (value) => onValue([...address, value]);
+  const feedback = (value, label) => onValue([...address, value], label);
   await controller.poll(state.parameterConfig());
+  feedback(-12, "-12 dB");
+  assert.equal(lane().live.display, "-12 dB");
   for (const [lock, reported] of [[56, -5], [100, 27], [40, -17], [73, 7]]) {
     assert.equal(controller.write(lane(), lock, { kind: "boundary" }), true);
     assert.equal(Math.trunc(writes.at(-1)), reported);
-    feedback(reported);
+    feedback(reported, `${reported} dB`);
     assert.equal(lane().live.value, -12);
+    assert.equal(lane().live.display, "-12 dB");
   }
   feedback(-17);
   assert.equal(lane().live.value, -12, "earlier feedback can arrive after a newer write");
@@ -262,20 +290,24 @@ test("Operator Pe Peak lock feedback leaves the default intact when Live truncat
   feedback(7);
   assert.equal(lane().live.value, -12, "the current lock can be reported after the echo window");
   now = 2800;
-  current = 7;
   await controller.poll(state.parameterConfig());
-  assert.equal(lane().live.value, -12, "readback of a held lock preserves the default");
+  assert.equal(lane().live.value, -12, "a bridge health check preserves the default");
   feedback(-10);
   assert.equal(lane().live.value, -10, "a change made in Live updates the default");
+  assert.equal(lane().live.display, undefined, "a different default clears the previous formatted label");
+  assert.equal(controller.write(lane(), 0, { kind: "restore" }), true);
+  assert.equal(writes.length, 4, "restoring skips a value already set by the user");
+  assert.equal(controller.write(lane(), 127, { kind: "boundary" }), true);
   assert.equal(controller.write(lane(), 0, { kind: "restore" }), true);
   assert.equal(writes.at(-1), -10);
 });
 
-test("Max for Live reads assigned targets on binding and layout changes and receives defaults by subscription", async () => {
+test("Max for Live binds mixer sends directly and receives defaults by subscription", async () => {
   const state = new SGridState();
+  const sendDeviceIndex = 2147483647;
   state.setParameterDevice(1, "live", 0, { index: 0, name: "Bass" });
   assert.equal(state.setParameterAssignment(1, 0, {
-    id: "cutoff", native: { device: 0, deviceName: "Filter", parameter: 1, parameterName: "Cutoff" }
+    id: "reverb", native: { device: sendDeviceIndex, deviceName: "Mixer Sends", parameter: 1, parameterName: "Send B — Reverb" }
   }), null);
 
   let callbacks;
@@ -287,7 +319,7 @@ test("Max for Live reads assigned targets on binding and layout changes and rece
   const subscriptions = [];
   const writes = [];
   const acknowledgements = [];
-  const target = [0, 0, 1];
+  const target = [0, sendDeviceIndex, 1];
   const controller = new AbletonPlayback({
     now: () => now,
     changed: () => updates++,
@@ -296,18 +328,16 @@ test("Max for Live reads assigned targets on binding and layout changes and rece
     open(options) {
       callbacks = options;
       return {
-        assignedOnly: true,
+        sendDeviceIndex,
         liveCatalog: true,
         connect: async () => "2",
         version: async () => { healthChecks++; },
         tracks: async () => (reads.push("tracks"), [{ index: 0, name: "Bass" }]),
-        deviceNames: async (track) => (reads.push(track), ["Filter"]),
+        deviceNames: async () => assert.fail("Mixer sends are independent of device indexes"),
         parameterDetails: async (address) => {
           reads.push(address);
-          return { name: "Cutoff", min: 0, max: 127, value: 30, quantized: true };
+          return { name: "Send B — Reverb", min: 0, max: 127, value: 30, quantized: true };
         },
-        parameterProperty: assert.fail,
-        parameterValue: assert.fail,
         listenParameter: (address, enabled) => (subscriptions.push([address, enabled]), true),
         setParameter: (address, value, completed) => {
           writes.push([address, value]);
@@ -326,13 +356,13 @@ test("Max for Live reads assigned targets on binding and layout changes and rece
     await poll();
   }
   assert.ok(healthChecks > 0);
-  assert.deepEqual(reads, ["tracks", 0, target]);
+  assert.deepEqual(reads, ["tracks", target]);
   assert.deepEqual(subscriptions, [[target, true]]);
   assert.equal(updates, 1);
 
   for (const value of [30, 70, 70]) assert.equal(controller.write(lane(), value, { kind: "boundary" }), true);
   assert.deepEqual(writes, [[target, 70]]);
-  callbacks.onValue([0, 0, 2, 20]);
+  callbacks.onValue([0, sendDeviceIndex, 2, 20]);
   callbacks.onValue([...target, 30]); // The initial subscription response arrives after the first write.
   assert.equal(controller.write(lane(), 50, { kind: "intermediate" }), false);
   assert.equal(controller.write(lane(), 90, { kind: "boundary" }), false);
@@ -354,7 +384,7 @@ test("Max for Live reads assigned targets on binding and layout changes and rece
   callbacks.onLayout();
   await poll();
   assert.equal(refreshes, 1);
-  assert.deepEqual(reads, ["tracks", 0, target, "tracks", 0, target]);
+  assert.deepEqual(reads, ["tracks", target, "tracks", target]);
   assert.deepEqual(subscriptions, [[target, true]]);
   assert.equal(lane().live.value, 40);
 });

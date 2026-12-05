@@ -6,6 +6,8 @@ outlets = 1;
 var ready = false;
 var ownDevice = 0;
 var activeTest = null;
+// This catalog entry keeps its address when devices are inserted or removed.
+var sendDeviceIndex = 2147483647;
 
 function init() {
   ownDevice = Number(new LiveAPI(null, "this_device").id);
@@ -103,11 +105,36 @@ function trackIds() {
 
 function tracks() {
   return trackIds().map(function (id, index) {
-    return { index: index, name: String(scalar(object(id), "name")) };
+    var track = object(id);
+    return { index: index, name: String(scalar(track, "name")), midiInput: midiInput(track) };
   });
 }
 
-// Keep top-level device indexes compatible with AbletonOSC. Append nested devices.
+function routingName(track, property) {
+  var raw = track.get(property);
+  if (Array.isArray(raw)) {
+    raw = raw[0] === "dictionary" ? new Dict(raw[1]).stringify() : raw.join(" ");
+  }
+  var routing = typeof raw === "string" ? JSON.parse(raw) : raw;
+  return String((routing[property] || routing).display_name || "").trim();
+}
+
+function midiInput(track) {
+  if (Number(scalar(track, "has_midi_input")) !== 1) return null;
+  try {
+    var port = routingName(track, "input_routing_type");
+    var channelName = routingName(track, "input_routing_channel");
+    var match = /^(?:ch(?:annel)?\.?\s*)?(\d+)$/i.exec(channelName);
+    var channel = match ? Number(match[1]) : null;
+    if (!port || /^no input$/i.test(port) ||
+        (channel === null ? !/^all channels$/i.test(channelName) : channel < 1 || channel > 16)) return null;
+    return { port: port, channel: channel, allPorts: /^all ins$/i.test(port) };
+  } catch (error) {
+    return null;
+  }
+}
+
+// Preserve the indexes of top-level devices in saved assignments.
 function appendDevices(container, prefix, result, nested) {
   children(container, "devices").forEach(function (id) {
     var device = object(id);
@@ -131,6 +158,12 @@ function trackDevices(index) {
 }
 
 function parameterIds(track, device) {
+  if (device === sendDeviceIndex) {
+    var trackId = trackIds()[track];
+    if (!trackId) return [];
+    var mixer = children(object(trackId), "mixer_device")[0];
+    return mixer ? children(object(mixer), "sends") : [];
+  }
   var entry = trackDevices(track)[device];
   if (!entry || entry.id === ownDevice) return [];
   return children(object(entry.id), "parameters");
@@ -141,9 +174,14 @@ function canWrite(parameter) {
     Number(scalar(parameter, "automation_state")) === 0;
 }
 
-function parameterDetails(parameter, index) {
+function parameterDetails(parameter, index, device) {
+  var name = String(scalar(parameter, "name"));
+  if (device === sendDeviceIndex) {
+    var returnId = children(new LiveAPI(null, "live_set"), "return_tracks")[index];
+    if (returnId) name = "Send " + String.fromCharCode(65 + index) + " — " + String(scalar(object(returnId), "name"));
+  }
   return {
-    index: index, id: Number(parameter.id), name: String(scalar(parameter, "name")),
+    index: index, id: Number(parameter.id), name: name,
     value: Number(scalar(parameter, "value")), min: Number(scalar(parameter, "min")),
     max: Number(scalar(parameter, "max")), quantized: Number(scalar(parameter, "is_quantized")) === 1,
     writable: canWrite(parameter)
@@ -154,7 +192,7 @@ function readParameters(track, device, start) {
   var ids = parameterIds(track, device);
   var end = Math.min(start + 48, ids.length);
   var parameters = [];
-  for (var index = start; index < end; index++) parameters.push(parameterDetails(object(ids[index]), index));
+  for (var index = start; index < end; index++) parameters.push(parameterDetails(object(ids[index]), index, device));
   return { parameters: parameters, next: end < ids.length ? end : null };
 }
 
@@ -187,10 +225,16 @@ function observeParameter(data) {
     delete subscriptions[key];
   }
   if (!data.enabled) return;
-  var id = Number(addressedParameter(data).id);
+  var parameter = addressedParameter(data);
+  var id = Number(parameter.id);
   var observer = new LiveAPI(function (atoms) {
     if (atoms[0] !== "value" || typeof atoms[1] !== "number" || !isFinite(atoms[1])) return;
-    outlet(0, "event", JSON.stringify({ peer: data.peer, address: address, value: atoms[1] }));
+    var display;
+    try {
+      display = parameter.call("str_for_value", atoms[1]);
+      if (Array.isArray(display)) display = display.join(" ");
+    } catch (error) { /* The raw value is still available. */ }
+    outlet(0, "event", JSON.stringify({ peer: data.peer, address: address, value: atoms[1], display: display }));
   }, "id " + id);
   subscriptions[key] = observer;
   observer.property = "value";
@@ -254,11 +298,11 @@ function request(json) {
     data = JSON.parse(json);
     if (!ready) init();
     if (!ready) throw Error("Open the bridge as a device in a Live Set.");
-    if (data.op === "hello") reply(data.target, { protocol: 2, device: ownDevice, liveCatalog: true, batchWrites: true });
+    if (data.op === "hello") reply(data.target, { protocol: 2, device: ownDevice, liveCatalog: true, batchWrites: true, sendDeviceIndex: sendDeviceIndex });
     else if (data.op === "tracks") reply(data.target, tracks());
     else if (data.op === "deviceNames") reply(data.target, trackDevices(data.track).map(function (entry) { return entry.name; }));
     else if (data.op === "parameters") reply(data.target, readParameters(data.track, data.device, data.start));
-    else if (data.op === "parameterDetails") reply(data.target, parameterDetails(addressedParameter(data), data.parameter));
+    else if (data.op === "parameterDetails") reply(data.target, parameterDetails(addressedParameter(data), data.parameter, data.device));
     else if (data.op === "watchLayout") {
       var watching = Object.keys(layoutPeers).length > 0;
       layoutPeers[data.peer] = true;

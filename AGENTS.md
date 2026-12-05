@@ -197,6 +197,8 @@ Do not default to the most powerful model for routine operations. Optimize for c
 
 ### Task-Based Model Routing
 
+Goal is to use as little tokens as possible.
+
 **Lightweight tasks — use a cheap, fast model (prefer GPT-6 Luna when available):**
 - Reading files and locating relevant code.
 - Searching the codebase for functions, classes, or references.

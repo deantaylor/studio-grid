@@ -1,5 +1,5 @@
 # Ableton Live — research only
-Studio Grid uses explicit Live track selection in the parameter setup modal. The routing investigation below is historical.
+Studio Grid connects to Live through the Studio Grid Bridge for Max for Live and uses explicit Live track selection in the parameter setup modal. The candidate evaluation and routing investigation below are historical.
 Status: external parameter read/write and subscriptions documented in existing software; no local Live testing. Likely low/medium complexity with existing bridge.
 ## Preferred candidate: AbletonOSC
 Existing MIDI Remote Script exposes Live Object Model through OSC. No need to develop Max for Live bridge first if installed version meets needs. Check supported Live versions, repository license (not audited here), install instructions and local security/port configuration. Use localhost by default; confirm whether script binds other interfaces.

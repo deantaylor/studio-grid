@@ -4,11 +4,15 @@ const { contextBridge, ipcRenderer, webFrame } = require("electron");
 webFrame.insertCSS(`
   html, body { scrollbar-width: none !important; }
   html::-webkit-scrollbar, body::-webkit-scrollbar { display: none !important; }
+  body {
+    --window-chrome-height: 28px;
+    padding-block-start: var(--window-chrome-height);
+  }
   body::before {
     content: "";
     position: fixed;
     inset: 0 0 auto;
-    height: 28px;
+    height: var(--window-chrome-height);
     z-index: 10000;
     background: var(--bg, #151515);
     -webkit-app-region: drag;

@@ -1,6 +1,6 @@
 {
   "color": {
-    "bg": { "value": "#2E2E2E", "type": "color" },
+    "bg": { "value": "#151515", "type": "color" },
     "surface": { "value": "#3C3C3C", "type": "color" },
     "muted": { "value": "#6F6F75", "type": "color" },
     "label": { "value": "#8F8F8F", "type": "color" },
@@ -36,6 +36,7 @@
       "value": "color-mix(in oklch, {color.bg}, {color.surface} 85%)",
       "type": "color"
     },
+    "controlIndicator": { "value": "{color.panelStrong}", "type": "color" },
     "inputBg": {
       "value": "color-mix(in oklch, {color.bg}, {color.surface} 82%)",
       "type": "color"
@@ -90,6 +91,7 @@
       "value": "color-mix(in oklch, {color.fg}, {color.bg} 28%)",
       "type": "color"
     },
+    "transportPlaying": { "value": "{color.device.4}", "type": "color" },
     "danger": { "value": "{color.deviceStrong.1}", "type": "color" },
     "led": {
       "0": { "value": "{color.surface}", "type": "color" },
@@ -156,15 +158,32 @@
       "16": { "value": "{color.fg}", "type": "color" }
     }
   },
+  "typography": {
+    "heading": {
+      "size": { "value": "18px", "type": "dimension" },
+      "lineHeight": { "value": "22px", "type": "dimension" },
+      "weight": { "value": 600, "type": "number" }
+    },
+    "controlLabelSize": { "value": "9px", "type": "dimension" }
+  },
   "size": {
-    "gridWidth": { "value": "692px", "type": "dimension" },
+    "gridWidth": { "value": "880px", "type": "dimension" },
     "radiusSm": { "value": "2px", "type": "dimension" },
     "radiusMd": { "value": "2px", "type": "dimension" },
     "radiusLg": { "value": "2px", "type": "dimension" },
     "padMd": { "value": "8px", "type": "dimension" },
     "gapSm": { "value": "4px", "type": "dimension" },
     "gapMd": { "value": "8px", "type": "dimension" },
-    "gapLg": { "value": "16px", "type": "dimension" }
+    "gapLg": { "value": "16px", "type": "dimension" },
+    "workspacePadTop": { "value": "24px", "type": "dimension" },
+    "workspacePadBottom": { "value": "32px", "type": "dimension" },
+    "inputWidth": {
+      "xs": { "value": "48px", "type": "dimension" },
+      "sm": { "value": "72px", "type": "dimension" },
+      "md": { "value": "120px", "type": "dimension" },
+      "lg": { "value": "144px", "type": "dimension" },
+      "xl": { "value": "192px", "type": "dimension" }
+    }
   },
   "number": {
     "uiScale": { "value": 1.5, "type": "number" },

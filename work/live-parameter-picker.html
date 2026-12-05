@@ -1,0 +1,180 @@
+<div id="sg-live-picker-preview" class="viz-carousel viz-dotted-background" aria-label="Live parameter picker concepts">
+  <section data-variant="Searchable table">
+    <div class="sg-preview-dialog" data-layout="table">
+      <header>
+        <h2>Choose parameter</h2>
+        <span class="sg-context">Bass · IAC Bus 1 · Ch. 4</span>
+      </header>
+      <div class="sg-toolbar">
+        <input type="search" aria-label="Search parameters" placeholder="Search parameters or devices">
+        <select aria-label="Filter by device">
+          <option value="">All devices</option>
+          <option>Mixer Sends</option>
+          <option>Operator</option>
+          <option>Auto Filter</option>
+        </select>
+      </div>
+      <div class="sg-results"></div>
+      <footer><span aria-live="polite">Lane 1 · Send A — Reverb</span></footer>
+    </div>
+  </section>
+  <section data-variant="Device browser" hidden>
+    <div class="sg-preview-dialog" data-layout="devices">
+      <header>
+        <h2>Choose parameter</h2>
+        <span class="sg-context">Bass · IAC Bus 1 · Ch. 4</span>
+      </header>
+      <div class="sg-toolbar">
+        <input type="search" aria-label="Search parameters" placeholder="Search this device">
+      </div>
+      <div class="sg-device-browser">
+        <nav aria-label="Devices">
+          <button type="button" aria-pressed="true">Mixer Sends</button>
+          <button type="button" aria-pressed="false">Operator</button>
+          <button type="button" aria-pressed="false">Auto Filter</button>
+        </nav>
+        <div class="sg-results"></div>
+      </div>
+      <footer><span aria-live="polite">Lane 1 · Send A — Reverb</span></footer>
+    </div>
+  </section>
+</div>
+<style>
+  #sg-live-picker-preview {
+    --sg-bg: #151515;
+    --sg-surface: #313131;
+    --sg-divider: #444444;
+    --sg-fg: #e6e1d4;
+    --sg-label: #a4a4a4;
+    --sg-track: #ff7468;
+  }
+  #sg-live-picker-preview .sg-preview-dialog {
+    box-sizing: border-box;
+    color: var(--sg-fg);
+    background: var(--sg-bg);
+    border: 1px solid var(--sg-divider);
+    border-radius: 12px;
+    color-scheme: dark;
+    font: 14px/1.35 Inter, system-ui, sans-serif;
+    margin: 0 auto;
+    min-height: 430px;
+    max-width: 680px;
+    padding: 24px;
+  }
+  #sg-live-picker-preview h2 { font-size: 24px; font-weight: 500; margin: 0; }
+  #sg-live-picker-preview .sg-context { color: var(--sg-label); font-size: 12px; }
+  #sg-live-picker-preview .sg-toolbar { display: flex; gap: 8px; margin: 16px 0 12px; flex-wrap: wrap; }
+  #sg-live-picker-preview :is(input, select, nav button) {
+    background: var(--sg-surface);
+    border: 1px solid transparent;
+    border-radius: 5px;
+    color: inherit;
+    font: inherit;
+    min-height: 34px;
+    padding: 5px 8px;
+  }
+  #sg-live-picker-preview input { flex: 1; min-width: 140px; }
+  #sg-live-picker-preview input::placeholder { color: var(--sg-label); }
+  #sg-live-picker-preview table { border-collapse: collapse; width: 100%; }
+  #sg-live-picker-preview :is(th, td) { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--sg-divider); }
+  #sg-live-picker-preview th { color: var(--sg-label); font-weight: 500; font-size: 12px; }
+  #sg-live-picker-preview .sg-value { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  #sg-live-picker-preview td button {
+    color: inherit;
+    font: inherit;
+    background: transparent;
+    border: 0;
+    padding: 2px 0;
+    text-align: left;
+  }
+  #sg-live-picker-preview tr:has(button[aria-pressed="true"]) td { background: var(--sg-surface); }
+  #sg-live-picker-preview tr:has(button[aria-pressed="true"]) td:first-child { box-shadow: inset 2px 0 var(--sg-track); }
+  #sg-live-picker-preview footer { margin-top: 16px; }
+  #sg-live-picker-preview .sg-device-browser { display: grid; grid-template-columns: 140px minmax(0, 1fr); gap: 16px; }
+  #sg-live-picker-preview nav { display: grid; gap: 4px; align-content: start; }
+  #sg-live-picker-preview nav button { text-align: left; }
+  #sg-live-picker-preview nav button[aria-pressed="true"] { border-color: var(--sg-track); }
+  @media (max-width: 440px) {
+    #sg-live-picker-preview .sg-preview-dialog { padding: 16px; min-height: 450px; }
+    #sg-live-picker-preview .sg-device-browser { display: block; }
+    #sg-live-picker-preview nav { display: flex; flex-wrap: wrap; margin-bottom: 8px; }
+    #sg-live-picker-preview :is(th, td) { padding-inline: 5px; }
+    #sg-live-picker-preview .sg-toolbar input { font-size: 16px; min-width: 100%; }
+  }
+  @media (pointer: coarse) {
+    #sg-live-picker-preview :is(input, select, button) { min-height: 44px; }
+  }
+</style>
+<script>
+  (() => {
+    const root = document.getElementById("sg-live-picker-preview");
+    const parameters = [
+      { device: "Mixer Sends", name: "Send A — Reverb", value: "−18 dB" },
+      { device: "Mixer Sends", name: "Send B — Echo", value: "−∞ dB" },
+      { device: "Operator", name: "Filter Frequency", value: "2.5 kHz" },
+      { device: "Operator", name: "Filter Resonance", value: "28%" },
+      { device: "Operator", name: "Oscillator A Level", value: "−9 dB" },
+      { device: "Auto Filter", name: "Frequency", value: "960 Hz" },
+      { device: "Auto Filter", name: "Resonance", value: "17%" }
+    ];
+    for (const dialog of root.querySelectorAll(".sg-preview-dialog")) {
+      const input = dialog.querySelector("input");
+      const filter = dialog.querySelector("select");
+      const deviceButtons = [...dialog.querySelectorAll("nav button")];
+      const result = dialog.querySelector(".sg-results");
+      const footer = dialog.querySelector("footer span");
+      let selected = parameters[0];
+      let device = filter ? "" : "Mixer Sends";
+
+      function render() {
+        const query = input.value.trim().toLowerCase();
+        const matches = parameters.filter((parameter) => (!device || parameter.device === device) &&
+          (parameter.name + " " + parameter.device).toLowerCase().includes(query));
+        if (!matches.length) {
+          result.textContent = "No matching parameters";
+          return;
+        }
+        const table = document.createElement("table");
+        table.setAttribute("aria-label", "Available parameters");
+        table.innerHTML = filter
+          ? '<thead><tr><th scope="col">Parameter</th><th scope="col">Device</th><th scope="col" class="sg-value">Value</th></tr></thead>'
+          : '<thead><tr><th scope="col">Parameter</th><th scope="col" class="sg-value">Value</th></tr></thead>';
+        const body = table.createTBody();
+        for (const parameter of matches) {
+          const row = body.insertRow();
+          const button = document.createElement("button");
+          button.type = "button";
+          button.textContent = parameter.name;
+          button.setAttribute("aria-pressed", String(selected === parameter));
+          button.addEventListener("click", () => {
+            selected = parameter;
+            footer.textContent = "Lane 1 · " + parameter.name;
+            result.querySelector('button[aria-pressed="true"]')?.setAttribute("aria-pressed", "false");
+            button.setAttribute("aria-pressed", "true");
+          });
+          row.insertCell().append(button);
+          if (filter) row.insertCell().textContent = parameter.device;
+          const value = row.insertCell();
+          value.className = "sg-value";
+          value.textContent = parameter.value;
+        }
+        result.replaceChildren(table);
+      }
+
+      input.addEventListener("input", render);
+      filter?.addEventListener("change", () => {
+        device = filter.value;
+        render();
+      });
+      for (const button of deviceButtons) {
+        button.addEventListener("click", () => {
+          device = button.textContent;
+          for (const entry of deviceButtons) entry.setAttribute("aria-pressed", String(entry === button));
+          input.value = "";
+          render();
+        });
+      }
+      render();
+    }
+  })();
+</script>

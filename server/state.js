@@ -2669,6 +2669,7 @@ export class SGridState {
               const chainEndAbs = inChain ? this.polyChainEnd(pat2, abs2, targetDeg) : abs2;
               const prevOct = this.getNoteOctave(step2, targetDeg);
               step2.notes.splice(idx, 1);
+              delete step2.trig;
               if (Array.isArray(step2.accented)) step2.accented = step2.accented.filter((n) => n !== targetDeg);
               if (step2.noteOctaves && typeof step2.noteOctaves === "object") {
                 delete step2.noteOctaves[targetDeg];
@@ -3414,6 +3415,7 @@ export class SGridState {
       const exists = step.notes.includes(tgt);
       if (exists) {
         step.notes = step.notes.filter((n) => n !== tgt);
+        delete step.trig;
         if (Array.isArray(step.accented)) step.accented = step.accented.filter((n) => n !== tgt);
         delete step.noteOctaves[tgt];
         delete step.octaveOrigins?.[tgt];
@@ -3497,8 +3499,8 @@ export class SGridState {
     if (step.on && this.clearParameterLocksWhenStepInactive && !preserveParameterLocks && !keepParameterLocksAt?.has(abs)) {
       for (const lane of pat.parameterSteps) delete lane[abs];
     }
+    if (step.on || !this.hasTrig(pat, abs)) delete step.trig;
     step.on = false;
-    if (!this.hasTrig(pat, abs)) delete step.trig;
     step.degree = 0;
     step.octave = 0;
     step.micro = 0;
@@ -4903,6 +4905,7 @@ export class SGridState {
     if (idx === -1) return;
     const prevOct = this.getNoteOctave(step, degree);
     step.notes.splice(idx, 1);
+    delete step.trig;
     if (Array.isArray(step.accented)) step.accented = step.accented.filter((n) => n !== degree);
     if (step.noteOctaves && typeof step.noteOctaves === "object") {
       delete step.noteOctaves[degree];

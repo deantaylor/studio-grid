@@ -70,7 +70,7 @@ max.addHandler("event", (json) => {
   try { event = JSON.parse(json); } catch { return; }
   if (!Number.isSafeInteger(event?.peer) || event.peer < 1 || event.peer > 65535) return;
   if (event.event === "layout") send({ port: event.peer }, { event: "layout" });
-  else send({ port: event.peer }, { event: "value", address: event.address, value: event.value });
+  else send({ port: event.peer }, { event: "value", address: event.address, value: event.value, display: event.display });
 });
 
 socket.bind(11002, host, () => max.outlet("status", "Listening on localhost · port 11002"));

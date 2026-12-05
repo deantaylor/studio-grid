@@ -35,7 +35,8 @@ for (const event of events) {
     }
     if (kind === "parameter_step") lockWrites.push(["midi lock timestamp vs note", event, targetAtMs]);
     else if (event.adapter === "g1") lockWrites.push(["G1 lock timestamp vs note", event, targetAtMs]);
-  } else if (stage === "g2-write-start" || stage === "g2-write-complete" || stage === "osc-submit" || stage === "osc-send-complete") {
+  } else if (["g2-write-start", "g2-write-complete", "live-write-submit", "live-write-complete",
+    "osc-submit", "osc-send-complete"].includes(stage)) {
     lockWrites.push([`${stage} vs note`, event, event.atMs]);
   }
 }

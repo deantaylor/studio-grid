@@ -3,10 +3,12 @@ import {
   isLauncherParameterPage, isLockCC, LAUNCHER_PARAMETER_PAGE, PARAMETER_LANE_COUNT, SPECIAL_CONTROLLERS
 } from "./parameter-midi.js";
 import { parameterSlideDistance } from "./parameter-engine.js";
-import { parameterAddressKey, parameterValue } from "./parameter-target.js";
+import { formatParameterValue, parameterAddressKey, parameterValue } from "./parameter-target.js";
 import { mountNordG1Browser } from "./nord-g1-browser.js";
 
 const DRAG_DISTANCE = 4;
+const DRAG_RANGE = 160;
+const FINE_DRAG_MULTIPLIER = 0.25;
 const SNAP_DISTANCE = 3;
 
 function fillRatio(lane, value) {
@@ -15,7 +17,7 @@ function fillRatio(lane, value) {
   return (value - min) / (max - min || 1);
 }
 
-export function mountParameterUI({ view, playback, ableton, midi, requestMidiAccessSysex, g1Changed, nearStep, listen, send, editTrig, resize, report, syncSelect, buildSelect }) {
+export function mountParameterUI({ view, playback, ableton, midi, requestMidiAccessSysex, g1Changed, nearStep, listen, send, editTrig, report, syncSelect, buildSelect }) {
   const strip = document.getElementById("parameter-strip");
   const toggle = document.getElementById("parameter-toggle");
   const reveal = document.getElementById("parameter-strip-reveal");
@@ -107,15 +109,6 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
       track?.device.adapter === "g1" && track.lanes.some(Boolean)).map((track) => track.device.slot))],
     restore: () => playback.releaseAdapter("g1")
   });
-  // Track the same layout animation that moves the toolbar below the lane.
-  let revealHeight = 0;
-  new ResizeObserver(([entry]) => {
-    const height = entry.contentRect.height;
-    if (height === revealHeight) return;
-    revealHeight = height;
-    resize();
-  }).observe(reveal);
-
   function edit(target, changes) {
     return laneAt(target) && send({ type: "set_parameter_step", ...target, ...changes });
   }
@@ -175,23 +168,30 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
       updateMarquee(event.clientX, event.clientY);
       return;
     }
-    const { target, lane, bounds, absolute, initial, anchors, startValue } = pointer;
+    const { lane, bounds, absolute, initial, anchors, startValue, rangePixels } = pointer;
+    if (!absolute && event.clientY === pointer.lastY) return;
     const min = lane.native?.min ?? 0;
     const max = lane.native?.max ?? 127;
-    const scale = (max - min) / bounds.height;
-    const raw = absolute ? min + (bounds.bottom - event.clientY) * scale : startValue - dy * scale;
     const low = min - Math.min(...initial.values());
     const high = max - Math.max(...initial.values());
-    const delta = Math.round(Math.max(low, Math.min(high, raw - startValue)));
-    let aligned = delta;
-    let closest = SNAP_DISTANCE * scale;
-    for (const anchor of anchors) {
-      for (const value of initial.values()) {
-        const candidate = anchor - value;
-        const distance = Math.abs(candidate - (raw - startValue));
-        if (candidate < low || candidate > high || distance > closest) continue;
-        aligned = candidate;
-        closest = distance;
+    const fine = !absolute && (event.metaKey || event.ctrlKey);
+    const scale = (max - min) / rangePixels * (fine ? FINE_DRAG_MULTIPLIER : 1);
+    const rawDelta = absolute
+      ? min - startValue + (bounds.bottom - event.clientY) * scale
+      : pointer.delta + (pointer.lastY - event.clientY) * scale;
+    pointer.delta = Math.max(low, Math.min(high, rawDelta));
+    pointer.lastY = event.clientY;
+    let aligned = Math.round(pointer.delta);
+    if (!fine) {
+      let closest = SNAP_DISTANCE * scale;
+      for (const anchor of anchors) {
+        for (const value of initial.values()) {
+          const candidate = anchor - value;
+          const distance = Math.abs(candidate - rawDelta);
+          if (candidate < low || candidate > high || distance > closest) continue;
+          aligned = candidate;
+          closest = distance;
+        }
       }
     }
     updateLocks(Array.from(initial, ([step, value]) => ({ step, lock: value + aligned })));
@@ -217,16 +217,32 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
     number.setAttribute("aria-label", `Edit lane ${index + 1}`);
     number.textContent = String(index + 1);
     number.onclick = () => focusRow(index);
-    const wrap = document.createElement("div");
-    wrap.className = "select-wrap";
-    const picker = document.createElement("select");
-    picker.setAttribute("aria-label", `Lane ${index + 1} parameter`);
+    function laneSelect(label) {
+      const wrap = document.createElement("div");
+      wrap.className = "select-wrap";
+      const select = document.createElement("select");
+      select.setAttribute("aria-label", `Lane ${index + 1} ${label}`);
+      wrap.append(select);
+      wrap.addEventListener("focusin", () => focusRow(index));
+      wrap.addEventListener("click", (event) => {
+        if (event.target.closest(".custom-select-trigger")) focusRow(index);
+      }, true);
+      return { wrap, select };
+    }
+    const { wrap: deviceWrap, select: devicePicker } = laneSelect("device");
+    const { wrap: parameterWrap, select: picker } = laneSelect("parameter");
+    deviceWrap.classList.add("parameter-device-wrap");
+    deviceWrap.hidden = true;
+    devicePicker.onchange = () => {
+      const choice = devicePicker.value;
+      focusRow(index);
+      drafts[index].liveDeviceChoice = choice;
+      updateStatus();
+    };
     picker.onchange = () => chooseParameter(index, picker.value);
-    wrap.append(picker);
-    wrap.addEventListener("focusin", () => focusRow(index));
-    wrap.addEventListener("click", (event) => {
-      if (event.target.closest(".custom-select-trigger")) focusRow(index);
-    }, true);
+    const pickers = document.createElement("div");
+    pickers.className = "parameter-row-pickers";
+    pickers.append(deviceWrap, parameterWrap);
     const clear = document.createElement("button");
     clear.type = "button";
     clear.className = "icon-btn icon-btn-plain parameter-clear";
@@ -241,10 +257,11 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
       resetRow(drafts[index], drafts[index].original !== null);
       loadAssignment();
     };
-    row.append(number, wrap, clear);
+    row.append(number, pickers, clear);
     assignmentList.append(row);
+    buildSelect(devicePicker, { searchLabel: "Search devices", noResultsLabel: "No matching devices" });
     buildSelect(picker, { searchLabel: "Search parameters" });
-    return { number, picker, clear };
+    return { number, deviceWrap, devicePicker, picker, clear };
   });
   const laneButtons = Array.from({ length: PARAMETER_LANE_COUNT }, (_, index) => {
     const button = document.createElement("button");
@@ -262,7 +279,15 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
     const button = document.createElement("button");
     button.type = "button";
     button.className = "parameter-step";
-    button.append(document.createElement("span"));
+    const fill = document.createElement("span");
+    fill.className = "parameter-fader-fill";
+    const knob = document.createElement("span");
+    knob.className = "parameter-knob-dial";
+    knob.setAttribute("aria-hidden", "true");
+    const readout = document.createElement("span");
+    readout.className = "parameter-knob-value";
+    readout.setAttribute("aria-hidden", "true");
+    button.append(fill, knob, readout);
     button.ondblclick = () => {
       const target = targetAt(index);
       if (releases.some((release) => release.adjusted || release.step !== target.step)) return;
@@ -301,12 +326,16 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
     if (!lane) return;
     const { length, bar } = view();
     const steps = playback.tracks[target.page].steps[target.pattern]?.[target.lane] ?? {};
-    const locked = index >= 0 && !button.disabled && steps[target.step]?.lock != null;
-    const absolute = (event.metaKey || event.ctrlKey) && index >= 0 && !button.disabled;
+    const editable = index >= 0 && !button.disabled;
+    const locked = editable && steps[target.step]?.lock != null;
+    const fine = editable && (event.metaKey || event.ctrlKey);
+    const absolute = editable && event.altKey && !fine;
     const inSelection = locked && selectedLocks.has(target.step);
-    const onFill = locked && event.clientY >= button.firstElementChild.getBoundingClientRect().top;
-    const selecting = event.shiftKey || !(absolute || onFill);
-    if (absolute) event.preventDefault();
+    const knobs = strip.dataset.controlStyle === "knobs";
+    const onKnob = knobs && editable;
+    const onFill = !knobs && locked && event.clientY >= button.firstElementChild.getBoundingClientRect().top;
+    const selecting = event.shiftKey || !(absolute || fine || onKnob || onFill);
+    if (!selecting && (absolute || fine)) event.preventDefault();
     const indices = !selecting && inSelection ? [...selectedLocks] : [target.step];
     const startValue = parameterValue(lane, steps[target.step]?.lock ?? lane.baseline?.value ?? lane.native?.min ?? 0);
     const initial = new Map(indices.map((step) => [step, parameterValue(lane, steps[step]?.lock ?? startValue)]));
@@ -315,19 +344,23 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
     ).map(([, entry]) => parameterValue(lane, entry.lock));
     const fills = selecting ? stepButtons.flatMap((column, i) => {
       const step = bar * 16 + i;
-      return column.disabled || steps[step]?.lock == null ? [] : [[step, column.firstElementChild.getBoundingClientRect()]];
+      if (column.disabled || steps[step]?.lock == null) return [];
+      const face = knobs ? column.querySelector(".parameter-knob-dial") : column.firstElementChild;
+      return [[step, face.getBoundingClientRect()]];
     }) : [];
+    const bounds = (selecting ? columns : button).getBoundingClientRect();
     pointer = {
       id: event.pointerId, button, target, lane, absolute, selecting, startValue, initial, anchors, fills,
-      x: event.clientX, y: event.clientY, bounds: (selecting ? columns : button).getBoundingClientRect(),
+      x: event.clientX, y: event.clientY, lastY: event.clientY, delta: 0, bounds,
+      rangePixels: selecting || absolute ? bounds.height : DRAG_RANGE * bounds.height / button.offsetHeight,
       values: new Map(locked && !selecting ? initial : [])
     };
     (button || columns).setPointerCapture(event.pointerId);
   });
-  columns.addEventListener("pointermove", (event) => {
+  document.addEventListener("pointermove", (event) => {
     if (pointer?.id === event.pointerId) updatePointer(event);
-  });
-  columns.addEventListener("pointerup", (event) => {
+  }, true);
+  document.addEventListener("pointerup", (event) => {
     if (pointer?.id !== event.pointerId) return;
     updatePointer(event);
     const { target, selecting, drag, wheeled } = pointer;
@@ -336,7 +369,7 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
     if (releases.length > 2) releases.shift();
     finishPointer();
     render();
-  });
+  }, true);
   for (const type of ["pointercancel", "lostpointercapture"]) {
     columns.addEventListener(type, (event) => {
       if (pointer?.id !== event.pointerId) return;
@@ -369,9 +402,10 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
     if (event.key === "Escape") menu.hidden = true;
   };
 
-  function paint(button, value, filled, lane) {
+  function paint(button, value, readout, filled, lane) {
     const text = value == null ? "" : String(value);
     if (button.dataset.value !== text) button.dataset.value = text;
+    if (button.lastElementChild.textContent !== readout) button.lastElementChild.textContent = readout;
     button.classList.toggle("unknown", value == null);
     if (filled) {
       const fill = String(fillRatio(lane, value));
@@ -407,8 +441,7 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
     }
     const laneStatus = playback.status(target.page, target.lane);
     const baseline = lane?.baseline?.value;
-    const displayedBaseline = lane?.adapter === "live" && lane.live
-      ? Number(lane.live.value.toPrecision(7)) : baseline;
+    const displayedBaseline = formatParameterValue(lane, baseline, { baseline: true });
     const baselineLabel = baseline == null ? "Default unknown" :
       laneStatus.valid ? `Default ${displayedBaseline}` : `Saved default ${displayedBaseline}, confirmation required`;
     const steps = { ...track?.steps[pattern]?.[target.lane] };
@@ -469,12 +502,15 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
       button.classList.toggle("sliding", sliding);
       button.classList.toggle("playing", inPattern && index === playheadColumn);
       const value = locked ? parameterValue(lane, step.lock) : slideValue ?? baseline;
-      const title = `Step ${abs + 1}, ${!lane ? "lane unassigned" : locked ? `lock ${value}` : slideValue !== undefined ? "slide in progress" : baselineLabel}${sliding ? ", slide" : ""}${conditional ? ", conditional" : ""}`;
+      const readout = formatParameterValue(lane, value, { baseline: !locked && slideValue === undefined });
+      const detail = !lane ? "lane unassigned" : locked ? `lock ${readout}` :
+        slideValue !== undefined ? `slide ${readout}` : baselineLabel;
+      const title = `Step ${abs + 1}, ${detail}${sliding ? ", slide" : ""}${conditional ? ", conditional" : ""}`;
       if (button.title !== title) {
         button.title = title;
         button.setAttribute("aria-label", title);
       }
-      paint(button, value, locked || slideValue !== undefined, lane);
+      paint(button, value, readout, locked || slideValue !== undefined, lane);
       button.classList.toggle("locked", locked);
     });
   }
@@ -524,18 +560,43 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
 
   function syncRows(busy) {
     rows.forEach((controls, index) => {
-      const { number, picker, clear } = controls;
+      const { number, deviceWrap, devicePicker, picker, clear } = controls;
       const row = drafts[index];
       const device = devices.get(row.page).draft;
+      const live = device.adapter === "live";
       const name = pickerNames[device.adapter];
       const canonical = fields[name];
       const sameDestination = row.page === editingPage || device.adapter === "midi";
-      const value = pickerValue(row.assignment, device.adapter);
+      const savedDevice = live && row.assignment?.native ? String(row.assignment.native.device) : "";
+      const deviceChoice = live ? row.liveDeviceChoice ?? savedDevice : "";
+      const value = live && deviceChoice !== savedDevice ? "" : pickerValue(row.assignment, device.adapter);
       const version = sameDestination ? `${name}/${catalogVersions.get(name)}` : "";
-      if (controls.version !== version) {
-        controls.version = version;
+      deviceWrap.hidden = !live;
+      const deviceVersion = live ? `${version}/${savedDevice}/${row.assignment?.native?.deviceName || ""}` : "";
+      if (controls.deviceVersion !== deviceVersion) {
+        controls.deviceVersion = deviceVersion;
+        const options = [new Option("Select a device", "")];
+        if (live && sameDestination) {
+          for (const group of canonical.querySelectorAll("optgroup")) {
+            options.push(new Option(group.label, group.dataset.deviceIndex));
+          }
+        }
+        if (savedDevice && !options.some((option) => option.value === savedDevice)) {
+          options.push(new Option(row.assignment.native.deviceName, savedDevice));
+        }
+        devicePicker.replaceChildren(...options);
+      }
+      if (devicePicker.value !== deviceChoice) devicePicker.value = deviceChoice;
+      const parameterVersion = `${version}/${deviceChoice}`;
+      if (controls.version !== parameterVersion) {
+        controls.version = parameterVersion;
         controls.value = null;
-        const options = sameDestination ? Array.from(canonical.children, (option) => option.cloneNode(true)) : [];
+        const group = live && sameDestination && deviceChoice
+          ? canonical.querySelector(`optgroup[data-device-index="${deviceChoice}"]`) : null;
+        const options = live
+          ? [new Option("Select a parameter", ""), ...Array.from(group?.children || [], (option) => option.cloneNode(true))]
+          : sameDestination ? Array.from(canonical.children, (option) => option.cloneNode(true)) : [];
+        if (live) options[0].disabled = true;
         picker.replaceChildren(...(options.length ? options : [new Option("Select a parameter", "")]));
       }
       if (controls.value !== value) {
@@ -554,7 +615,9 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
       const active = String(index === activeRow);
       if (number.getAttribute("aria-pressed") !== active) number.setAttribute("aria-pressed", active);
       number.disabled = busy;
-      const disabled = busy || (sameDestination && index === activeRow && canonical.disabled);
+      devicePicker.disabled = busy || (sameDestination && canonical.disabled);
+      const disabled = busy || (live && !deviceChoice) ||
+        (sameDestination && (live || index === activeRow) && canonical.disabled);
       if (picker.disabled !== disabled) picker.disabled = disabled;
       clear.disabled = busy || !row.assignment;
     });
@@ -656,7 +719,8 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
     let statusText = "";
     if (liveSelected) {
       const current = laneAt(drafts[activeRow]);
-      statusText = ableton.sync(trackBusy, current?.id === assigned?.id ? current : assigned);
+      statusText = ableton.sync(trackBusy, current?.id === assigned?.id ? current : assigned,
+        drafts[activeRow].liveDeviceChoice ?? (assigned?.native ? String(assigned.native.device) : ""));
     }
     if (g1Selected) statusText = g1.sync(trackBusy);
     syncRows(trackBusy);
@@ -729,8 +793,14 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
       fields.launcherChannel.value = String(row.route.channel);
       syncSelect(fields.launcherChannel);
     }
-    if (adapter === "live") ableton.show(liveTrack, assigned);
-    else ableton.hide();
+    if (adapter === "live") {
+      const { outId, channel } = view().route(editingPage) || {};
+      const output = midi()?.outputs.get(outId);
+      ableton.show(liveTrack, assigned, {
+        outId, port: output?.state === "connected" ? output.name : "", channel,
+        launcher: isLauncherParameterPage(editingPage)
+      });
+    } else ableton.hide();
     syncDeviceFields();
     if (adapter === "g2") {
       rebuildG2Picker();
@@ -847,6 +917,7 @@ export function mountParameterUI({ view, playback, ableton, midi, requestMidiAcc
     for (const row of drafts) {
       if (row.page !== editingPage) continue;
       resetRow(row);
+      delete row.liveDeviceChoice;
       if (restoring) row.assignment = row.original;
     }
     loadAssignment();

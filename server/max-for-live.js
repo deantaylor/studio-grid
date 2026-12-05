@@ -3,12 +3,12 @@ import dgram from "node:dgram";
 const HOST = "127.0.0.1";
 const LEGACY_WRITE_LIMIT = 8;
 const BATCH_SIZE = 40;
+export const LIVE_SEND_GROUP = "Mixer Sends";
 
 export class MaxForLiveBridge {
   constructor({ port = 11002, onValue = () => {}, onLayout = () => {} } = {}) {
     this.port = port;
     this.label = "Max for Live";
-    this.assignedOnly = true;
     this.socket = dgram.createSocket("udp4");
     this.pending = new Map();
     this.targets = new Map();
@@ -22,7 +22,7 @@ export class MaxForLiveBridge {
       try { reply = JSON.parse(bytes.toString("utf8")); } catch { return; }
       if (reply?.event === "value") {
         if (reply.address?.length === 3 && reply.address.every(Number.isSafeInteger) && Number.isFinite(reply.value)) {
-          onValue([...reply.address, reply.value]);
+          onValue([...reply.address, reply.value], typeof reply.display === "string" ? reply.display : undefined);
         }
         return;
       }
@@ -64,6 +64,7 @@ export class MaxForLiveBridge {
     this.device = details.device;
     this.liveCatalog = details.liveCatalog === true;
     this.batchWrites = details.batchWrites === true;
+    this.sendDeviceIndex = Number.isSafeInteger(details.sendDeviceIndex) ? details.sendDeviceIndex : null;
     return "2";
   }
 
@@ -98,6 +99,10 @@ export class MaxForLiveBridge {
   async devices(track) {
     const names = await this.deviceNames(track);
     const devices = [];
+    if (this.sendDeviceIndex != null) {
+      const parameters = await this.readParameters(track, this.sendDeviceIndex);
+      if (parameters.length) devices.push({ name: LIVE_SEND_GROUP, index: this.sendDeviceIndex, parameters });
+    }
     for (const [index, name] of names.entries()) {
       devices.push({ name, index, parameters: await this.readParameters(track, index) });
     }

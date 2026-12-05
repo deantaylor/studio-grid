@@ -2,7 +2,9 @@
 
 Expand the strip with the chevron below the grid. The four numbered squares select the lane you see. Assigned lanes are bright, the visible lane is highlighted, and empty lanes are dim. All assigned lanes run together. Open **…**, choose an adapter, and use the dropdown on each numbered row to assign a parameter. Search by parameter, device, or module name within that list. Use **×** to clear a row and **Save** to apply your edits. All four Generic MIDI lanes share the track’s existing MIDI output and channel. After changing either setting on the track, confirm the lane defaults for the new destination.
 
-Assign a parameter to the lane before editing its steps. Drag the filled part of an existing lock vertically to change its value. It updates as you drag and snaps near other lock values in the lane. Hold Cmd (Ctrl off macOS) and drag on any column to set an absolute value. Click and hold a column while scrolling to adjust by one increment. On an empty step, scrolling starts from the saved default or minimum and adds a lock. Double-click an existing lock to remove it and its slide.
+Assign a parameter to the lane before editing its steps. Drag a knob or the filled part of a fader vertically to change its value. A regular drag snaps near other lock values in the lane. Hold Cmd (Ctrl off macOS) while dragging for quarter-speed adjustment without snapping. On an empty step, start the drag with Cmd or Ctrl held to create a lock from the saved default or minimum. Hold Option (Alt off macOS) and drag on any column to set the value from the pointer position. Click and hold a column while scrolling to adjust by one increment. Double-click an existing lock to remove it and its slide.
+
+Knob readouts show MIDI CC values from 0 to 127 and raw Nord parameter values. Live readouts use the native parameter range. Devices built from the current Studio Grid Bridge source also supply Live’s formatted labels for default values.
 
 Drag a selection box from the empty area above any lock, a gap between columns, or an unlocked column. Hold Shift to start a box from a filled lock. Drag any of the selected locks to move the group. The whole group stops when one lock reaches either end of the range, preserving the spacing between values.
 
@@ -61,17 +63,19 @@ Studio Grid prompts when a set has lanes assigned to a disconnected Nord. **Reco
 
 ## Ableton Live parameter discovery
 
-Add the frozen Studio Grid Bridge to a Live MIDI track. Studio Grid prefers the bridge and can also connect through the AbletonOSC control surface. Check the connection in **Settings → Adapters → Ableton Live**. [Studio Grid Bridge setup](../../bridges/max-for-live/README.md)
+Add the frozen Studio Grid Bridge Max for Live device to a Live MIDI track. Check the connection in **Settings → Adapters → Ableton Live**. [Studio Grid Bridge setup](../../bridges/max-for-live/README.md)
 
-In the parameter setup modal, choose **Ableton Live**, select the **Live track**, then select a device parameter for each lane. The bridge exposes devices inside rack chains. AbletonOSC exposes top-level devices. Studio Grid saves the selections with the set.
+In the parameter setup modal, choose **Ableton Live** and select the **Live track**. For each lane, select a device first, then choose a parameter from that device. The bridge exposes devices inside rack chains. Studio Grid saves the selections with the set.
 
-The lane displays the native default and range. Lock values from 0 to 127 span that range. Studio Grid sends locks and slides through OSC and restores the current default on the next unlocked note or when you stop. Studio Grid filters feedback from its own writes before using Live’s reported changes to update the default. Live’s automation and parameter permissions can affect whether writes take effect.
+With the current bridge, Studio Grid matches the sequencer track’s MIDI output to Live tracks set to that exact input port and channel. A single exact match is preselected. If several tracks share that route, choose one from the list. A Studio Grid track with no MIDI output can browse every Live track. The Pattern Launcher defaults to Live’s Main track. Enable **Allow parameter locks to control all tracks** under **Settings → Adapters → Ableton Live** to browse the full Live Set from any lane. Saved assignments keep their existing targets.
 
-AbletonOSC defaults to zero advance. To test sending note-linked OSC locks earlier from a source checkout, use `STUDIO_GRID_LIVE_LOCK_LEAD_MS=8 npm run electron`. The setting accepts 0–32 ms and leaves the track’s MIDI note timestamps alone.
+Live’s return-send knobs appear under **Mixer Sends** in the parameter picker, labeled by return track. MIDI route matching and send targets require a device built and frozen from the current bridge source.
 
-When a saved target is removed, moved, or renamed, Studio Grid pauses its locks and prompts you to **Choose new target** or **Keep inactive**. Keeping the lane inactive preserves its assignment and step edits. Give the target track and device unique names so Studio Grid can verify their positions. AbletonOSC addresses targets by index. Studio Grid checks their identities in the background, so a change can take a fraction of a second to detect.
+The lane displays the native default and range. Lock values from 0 to 127 span that range. Studio Grid sends locks and slides through the bridge and restores the current default on the next unlocked note or when you stop. Studio Grid filters feedback from its own writes before using Live’s reported changes to update the default. Live’s automation and parameter permissions can affect whether writes take effect.
 
-- [AbletonOSC installation and API](https://github.com/ideoforms/AbletonOSC)
+Studio Grid schedules note-linked Live locks 40 ms ahead of their notes by default. From a source checkout, use `STUDIO_GRID_LIVE_LOCK_LEAD_MS=8 npm run electron` to test an 8 ms lead. The setting accepts 0–100 ms and leaves MIDI note timestamps unchanged.
+
+When Studio Grid detects that a saved target was removed, moved, or renamed, it pauses those locks and prompts you to **Choose new target** or **Keep inactive**. Keeping the lane inactive preserves its assignment and step edits. Give the target track and device unique names so Studio Grid can verify their positions. During playback, the bridge addresses the verified Live parameter directly by its Live object ID.
 
 ## Engine API
 

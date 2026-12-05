@@ -35,6 +35,7 @@ const require = createRequire(import.meta.url);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, "..", "public");
 const PORT = process.env.PORT || 3000;
+const { version: appVersion } = require("../package.json");
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host}`);
@@ -161,7 +162,7 @@ async function handleLiveRequest(ws, data) {
   const browser = liveBrowsers.get(ws);
   if (!browser) return reply({ error: "Open Studio Grid on localhost to use the Live adapter." });
   const bridge = abletonPlayback.bridge;
-  if (!abletonPlayback.version || !bridge) return reply({ error: "Waiting for Studio Grid Bridge or AbletonOSC in Live." });
+  if (!abletonPlayback.version || !bridge) return reply({ error: "Waiting for Studio Grid Bridge in Live." });
   if (browser.busy) return reply({ error: "A Live request is already in progress." });
   browser.busy = true;
   const catalogGeneration = browser.catalogGeneration;
@@ -227,7 +228,7 @@ const liveLeadFromEnv = Number(process.env.STUDIO_GRID_LIVE_LOCK_LEAD_MS?.trim()
 function liveLockLeadMs() {
   if (!abletonPlayback.version) return 0;
   if (isLiveLockLeadMs(liveLeadFromEnv)) return liveLeadFromEnv;
-  return abletonPlayback.bridge?.assignedOnly ? DEFAULT_MAX_FOR_LIVE_LOCK_LEAD_MS : 0;
+  return DEFAULT_MAX_FOR_LIVE_LOCK_LEAD_MS;
 }
 
 const G2_NOTIFICATION_GUARD_MS = 4;
@@ -490,13 +491,12 @@ const serial = new SerialOSCBridge({ prefix: "sgrid" });
 const state = new SGridState();
 state.requestRender = () => renderAndPush();
 const fillHolds = new Set();
-let fillLatched = false;
 
 function broadcastFill(ws = null) {
-  const active = fillLatched || fillHolds.size > 0;
+  const active = fillHolds.size > 0;
   const changed = state.fill !== active;
   state.fill = active;
-  const message = { type: "fill_state", active, latched: fillLatched };
+  const message = { type: "fill_state", active };
   if (ws) ws.send(JSON.stringify(message));
   else broadcast(message);
   if (changed && transport.running) renderAndPush();
@@ -958,6 +958,7 @@ function broadcastState(ws = null) {
   const deviceStopped = state.pages.map((p, idx) => (idx === 0 ? null : !!p?.sequencerStopped));
   const msg = JSON.stringify({
     type: "state",
+    appVersion,
     tempo: state.tempo,
     externalBpm,
     swing: state.swing,
@@ -1474,7 +1475,7 @@ function handleClientMessage(ws, data) {
       const liveTrack = data.liveTrack == null ? null : liveConnection?.tracks.find(({ index, name }) =>
         index === data.liveTrack.index && name === data.liveTrack.name);
       const error = data.adapter === "live" && (!abletonPlayback.version || !liveConnection || liveTrack === undefined)
-        ? "Enable AbletonOSC in Live and choose a Live track."
+        ? "Add Studio Grid Bridge to Live and choose a Live track."
         : state.setParameterDevice(data.page, data.adapter, data.slot, liveTrack);
       if (error) ws.send(JSON.stringify({ type: "parameter_error", error }));
       else {
@@ -1573,10 +1574,6 @@ function handleClientMessage(ws, data) {
     case "fill_hold":
       if (data.active === true) fillHolds.add(ws);
       else fillHolds.delete(ws);
-      broadcastFill();
-      break;
-    case "fill_latch":
-      fillLatched = !fillLatched;
       broadcastFill();
       break;
     case "set_parameter_playback_enabled":
@@ -1799,7 +1796,8 @@ function handleClientMessage(ws, data) {
       } else if (!data.source || data.source === clockSource) {
         const action = data.action || data.subtype;
         if (action === "start") {
-          if (data.source === "external" || !transport.running || lastReceivedTick == null) {
+          if (data.source === "external" || !transport.running || lastReceivedTick == null ||
+              data.restart === true) {
             startTick({ tick: data.tick, initiator: ws });
             clockDriver = ws;
           }
@@ -2079,6 +2077,7 @@ function guessContentType(p) {
   if (p.endsWith(".js")) return "application/javascript";
   if (p.endsWith(".css")) return "text/css";
   if (p.endsWith(".json")) return "application/json";
+  if (p.endsWith(".svg")) return "image/svg+xml";
   return "text/plain";
 }
 

@@ -42,7 +42,9 @@ test("the companion discovers a nested parameter and reads back both the test an
   const extra = Array.from({ length: 49 }, (_, i) => 200 + i);
   const objects = new Map([
     [1, { tracks: ["id", 21, "id", 22], return_tracks: ["id", 23], master_track: ["id", 24] }],
-    [21, { name: "Bass", devices: ["id", 31, "id", 100] }],
+    [21, { name: "Bass", devices: ["id", 31, "id", 100], mixer_device: ["id", 81], has_midi_input: 1,
+      input_routing_type: [JSON.stringify({ input_routing_type: { display_name: "IAC Bus 1" } })],
+      input_routing_channel: ["dictionary", "bass-channel"] }],
     [22, { name: "Audio", devices: ["id", 32] }],
     [23, { name: "Reverb", devices: [] }],
     [24, { name: "Main", devices: [] }],
@@ -51,6 +53,8 @@ test("the companion discovers a nested parameter and reads back both the test an
     [41, { name: "Synth", devices: ["id", 51] }],
     [51, { name: "Filter", can_have_chains: 0, parameters: ["id", 61] }],
     [61, frequency],
+    [81, { sends: ["id", 82] }],
+    [82, { ...frequency, name: "A", min: 0, max: 1, value: 0.25 }],
     [100, { name: "Studio Grid Bridge", can_have_chains: 0 }],
     ...extra.map((id) => [id, { ...frequency, name: `Parameter ${id}` }])
   ]);
@@ -58,12 +62,16 @@ test("the companion discovers a nested parameter and reads back both the test an
     constructor(callback, path) {
       this.callback = callback;
       this.id = path === "this_device" ? 100 : path === "live_set" ? 1 : Number(path.slice(3));
-      this.type = this.id >= 200 || this.id === 61 ? "DeviceParameter" : "Device";
+      this.type = this.id >= 200 || this.id === 61 || this.id === 82 ? "DeviceParameter" : "Device";
     }
     get(key) {
       reads.push([this.id, key]);
       const value = objects.get(this.id)[key];
       return Array.isArray(value) ? value : [value];
+    }
+    call(method, value) {
+      assert.equal(method, "str_for_value");
+      return [String(value), "Hz"];
     }
     set(key, value) {
       writes.push(value);
@@ -83,7 +91,11 @@ test("the companion discovers a nested parameter and reads back both the test an
     schedule() { queueMicrotask(this.callback); }
   }
   const handlers = new Map();
-  const context = vm.createContext({ LiveAPI, Task, outlet: (_, name, data) => handlers.get(name)(data) });
+  class Dict {
+    constructor(name) { assert.equal(name, "bass-channel"); }
+    stringify() { return JSON.stringify({ display_name: "Ch. 4" }); }
+  }
+  const context = vm.createContext({ LiveAPI, Dict, Task, outlet: (_, name, data) => handlers.get(name)(data) });
   vm.runInContext(await readFile(new URL("studio-grid-live.js", deviceFolder), "utf8"), context);
   const maxApi = {
     addHandler(name, handler) { handlers.set(name, handler); },
@@ -101,20 +113,28 @@ test("the companion discovers a nested parameter and reads back both the test an
   const feedback = new Promise((resolve) => { observed = resolve; });
   const layouts = [];
   const bridge = new MaxForLiveBridge({
-    port: socket.address().port, onValue: observed, onLayout: () => layouts.push("layout")
+    port: socket.address().port, onValue: (value, display) => observed({ value, display }), onLayout: () => layouts.push("layout")
   });
   t.after(() => bridge.close());
   assert.equal(await bridge.connect(), "2");
   assert.deepEqual(await bridge.tracks(), [
-    { index: 0, name: "Bass" }, { index: 1, name: "Audio" },
-    { index: 2, name: "Reverb" }, { index: 3, name: "Main" }
+    { index: 0, name: "Bass", midiInput: { port: "IAC Bus 1", channel: 4, allPorts: false } },
+    { index: 1, name: "Audio", midiInput: null },
+    { index: 2, name: "Reverb", midiInput: null }, { index: 3, name: "Main", midiInput: null }
   ]);
   const devices = await bridge.devices(0);
-  assert.deepEqual(devices.map(({ name }) => name), ["Instrument Rack", "Studio Grid Bridge", "Instrument Rack / Synth / Filter"]);
-  const parameter = devices[2].parameters[0];
+  assert.deepEqual(devices.map(({ name }) => name), ["Mixer Sends", "Instrument Rack", "Studio Grid Bridge", "Instrument Rack / Synth / Filter"]);
+  const parameter = devices[3].parameters[0];
   assert.equal(parameter.value, 120.5);
   assert.equal(parameter.writable, true);
   assert.equal((await bridge.devices(1))[0].parameters.length, 49);
+  const sendAddress = [0, devices[0].index, 0];
+  assert.equal(devices[0].parameters[0].name, "Send A — Reverb");
+  assert.equal((await bridge.parameterDetails(sendAddress)).name, "Send A — Reverb");
+  await new Promise((resolve, reject) => {
+    assert.equal(bridge.setParameter(sendAddress, 0.75, (error) => error ? reject(error) : resolve()), true);
+  });
+  assert.deepEqual(await bridge.parameterValue(sendAddress), [0.75]);
 
   assert.equal(bridge.liveCatalog, true);
   assert.ok(layoutObservers.has("1/tracks"));
@@ -132,11 +152,11 @@ test("the companion discovers a nested parameter and reads back both the test an
   await new Promise((resolve, reject) => {
     assert.equal(bridge.setParameter(address, 360, (error) => error ? reject(error) : resolve()), true);
   });
-  assert.deepEqual(await feedback, [0, 2, 0, 360]);
+  assert.deepEqual(await feedback, { value: [0, 2, 0, 360], display: "360 Hz" });
   assert.deepEqual(await bridge.testParameter({ track: 0, device: 2, parameter: 0, value: 640 }), { tested: 640, restored: 360 });
   frequency.automation_state = 1;
   await assert.rejects(bridge.testParameter({ track: 0, device: 2, parameter: 0, value: 860 }), /without active Live automation/);
-  assert.deepEqual(writes, [360, 640, 360]);
+  assert.deepEqual(writes, [0.75, 360, 640, 360]);
 
   frequency.automation_state = 0;
   const second = [1, 0, 0];

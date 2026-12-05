@@ -90,7 +90,6 @@ const CHAIN_HANDLE_WIDTH_PX = 6;
 const CANVAS_WIDTH = WIDTH * CELL_SIZE + (WIDTH - 1) * CELL_GAP;
 const CANVAS_HEIGHT = HEIGHT * CELL_SIZE + (HEIGHT - 1) * CELL_GAP;
 const BASE_WINDOW_WIDTH = 1080;
-const BASE_WINDOW_HEIGHT = 690;
 const DEVICE_COLOR_TOKENS = ["--dev-1", "--dev-2", "--dev-3", "--dev-4", "--dev-5", "--dev-6", "--dev-7", "--dev-8"];
 let deviceColorPalette = [];
 const BASE_DEFAULT_DEVICE_COLOR = getCssVar("--dev-3") || getCssVar("--dev-1") || resolveCssColorVar("--fg");
@@ -112,7 +111,6 @@ const INT_MULT = PPQN_INT / PPQN_EXT;
 const TICKS_PER_STEP_EXT = PPQN_EXT / 4;
 const TICKS_PER_STEP_INT = TICKS_PER_STEP_EXT * INT_MULT;
 const TAB_PROGRESS_BAR_HEIGHT = 2;
-const TAB_PROGRESS_BAR_GAP = 2;
 const TAB_PROGRESS_SEG_GAP = 2;
 const TAB_PROGRESS_BAR_X_PAD = 0;
 const PATTERN_CONTROL_GRID_X = 15;
@@ -289,11 +287,7 @@ const logEl = document.getElementById("log");
 const wsStatus = document.getElementById("ws-status");
 const midiStatus = document.getElementById("midi-status");
 const tempoInput = document.getElementById("tempo");
-const tempoLabelTop = document.getElementById("tempo-label-top");
-const tempoBlock = document.getElementById("tempo-block");
-const swingInput = document.getElementById("swing");
-const swingLabelTop = document.getElementById("swing-label-top");
-const swingBlock = document.getElementById("swing-block");
+const swingControl = document.getElementById("swing");
 const midiSel = document.getElementById("midi-out");
 const midiChan = document.getElementById("midi-chan");
 const midiChanLabel = document.getElementById("midi-chan-label");
@@ -301,14 +295,14 @@ const tabs = document.getElementById("page-tabs");
 const deviceTabProgressCanvas = document.getElementById("device-tab-progress");
 const deviceTabProgressCtx = deviceTabProgressCanvas?.getContext("2d") || null;
 const clockSourceSel = document.getElementById("clock-source");
-const clockSourceTopSel = document.getElementById("clock-source-top");
-const clockSourceTopWrap = document.getElementById("clock-source-top-wrap");
+const appVersion = document.getElementById("app-version");
+const transportPlay = document.getElementById("transport-toggle");
+const transportStop = document.getElementById("transport-stop");
 const abletonLinkToggle = document.getElementById("ableton-link-enable");
 const abletonLinkStatus = document.getElementById("ableton-link-status");
 const abletonLinkState = document.getElementById("ableton-link-state");
 const abletonLinkCountdown = document.getElementById("ableton-link-countdown");
 const clockInputSel = document.getElementById("clock-input");
-const clockToggleBtn = document.getElementById("clock-toggle-btn");
 const clockOutToggle = document.getElementById("clock-out-enable");
 const clockOutPortSel = document.getElementById("clock-out-port");
 const g2LockLeadInput = document.getElementById("g2-lock-lead");
@@ -375,7 +369,7 @@ const ledInputs = {
   device_active: document.getElementById("led-dev-active"),
 };
 const patternRow = document.getElementById("pattern-row");
-const patternSelect = document.getElementById("pattern-select");
+const patternButtons = patternRow?.querySelectorAll("[data-pattern]") || [];
 const patternLengthBtns = document.querySelectorAll("[data-pattern-length]");
 const patternScaleToggle = document.getElementById("pattern-scale-toggle");
 
@@ -407,16 +401,17 @@ function getSelectLabel(select) {
 function updateCustomSelect(select) {
   const custom = select.__customSelect;
   if (!custom) return;
-  const { trigger, menu } = custom;
-  trigger.textContent = getSelectLabel(select);
-  if (custom.fieldLabel) trigger.setAttribute("aria-label", [custom.fieldLabel, trigger.textContent].filter(Boolean).join(", "));
-  const options = Array.from(menu.querySelectorAll(".custom-select-option"));
+  const { trigger, menu, value } = custom;
+  value.textContent = getSelectLabel(select);
+  if (select.id === "scale-mode" || select.id === "midi-out") trigger.title = value.textContent;
+  if (custom.fieldLabel) trigger.setAttribute("aria-label", [custom.fieldLabel, value.textContent].filter(Boolean).join(", "));
+  const options = menu?.querySelectorAll(".custom-select-option") || [];
   options.forEach((btn) => {
     const isSelected = btn.dataset.value === select.value;
     btn.classList.toggle("is-selected", isSelected);
     btn.setAttribute("aria-selected", isSelected ? "true" : "false");
   });
-  trigger.disabled = select.disabled;
+  trigger.disabled = select.disabled || (select.hasAttribute("data-vertical-drag") && select.dataset.readonly === "true");
 }
 
 function filterCustomSelect({ search, listbox, noResults }) {
@@ -579,22 +574,66 @@ function handleCustomSelectMenuKeydown(e, select) {
   }
 }
 
-function buildCustomSelect(select, { searchLabel } = {}) {
+function bindVerticalDrag(button, adjust, click = () => adjust(1)) {
+  let drag = null;
+  let moved = false;
+  button.dataset.clickOnUp = "true";
+  const move = (event) => {
+    if (drag?.id !== event.pointerId || button.disabled) return;
+    const steps = Math.trunc((drag.y - event.clientY) / 8);
+    if (steps === drag.steps) return;
+    moved = true;
+    adjust(steps - drag.steps);
+    drag.steps = steps;
+  };
+  const end = (event) => {
+    if (drag?.id !== event.pointerId) return;
+    drag = null;
+    document.removeEventListener("pointermove", move, true);
+    document.removeEventListener("pointerup", end, true);
+    document.removeEventListener("pointercancel", end, true);
+  };
+  button.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0 || !event.isPrimary || button.disabled) return;
+    drag = { id: event.pointerId, y: event.clientY, steps: 0 };
+    moved = false;
+    button.setPointerCapture(event.pointerId);
+    document.addEventListener("pointermove", move, true);
+    document.addEventListener("pointerup", end, true);
+    document.addEventListener("pointercancel", end, true);
+  });
+  if (click) {
+    button.addEventListener("click", (event) => {
+      if (!moved || event.detail === 0) click(event);
+    });
+  }
+  button.addEventListener("keydown", (event) => {
+    if (!["ArrowUp", "ArrowDown"].includes(event.key) || event.altKey || event.ctrlKey || event.metaKey) return;
+    event.preventDefault();
+    event.stopPropagation();
+    adjust(event.key === "ArrowUp" ? 1 : -1);
+  });
+}
+
+function buildCustomSelect(select, { searchLabel, noResultsLabel = "No matching parameters" } = {}) {
   const wrap = select.closest(".select-wrap");
   if (!wrap || wrap.classList.contains("custom-select")) return;
+  const drag = select.hasAttribute("data-vertical-drag");
   wrap.classList.add("custom-select");
   const sizeClass = Array.from(select.classList).find((name) => name.startsWith("input-"));
   if (sizeClass) wrap.classList.add(sizeClass);
   const trigger = document.createElement("button");
   trigger.type = "button";
   trigger.className = "custom-select-trigger";
-  trigger.setAttribute("aria-haspopup", "listbox");
-  trigger.setAttribute("aria-expanded", "false");
-  const menu = document.createElement("div");
-  menu.className = "custom-select-menu";
+  if (!drag) {
+    trigger.setAttribute("aria-haspopup", "listbox");
+    trigger.setAttribute("aria-expanded", "false");
+  }
+  const menu = drag ? null : document.createElement("div");
+  if (menu) menu.className = "custom-select-menu";
   let listbox = menu;
   let search, noResults;
-  if (searchLabel) {
+  if (searchLabel && menu) {
     menu.classList.add("is-searchable");
     search = document.createElement("input");
     search.type = "search";
@@ -608,34 +647,51 @@ function buildCustomSelect(select, { searchLabel } = {}) {
     noResults = document.createElement("div");
     noResults.className = "custom-select-no-results";
     noResults.setAttribute("role", "status");
-    noResults.textContent = "No matching parameters";
+    noResults.textContent = noResultsLabel;
     menu.append(search, listbox, noResults);
     search.addEventListener("input", () => filterCustomSelect(select.__customSelect));
   }
-  listbox.setAttribute("role", "listbox");
+  listbox?.setAttribute("role", "listbox");
   wrap.appendChild(trigger);
-  wrap.appendChild(menu);
+  if (menu) wrap.appendChild(menu);
   select.tabIndex = -1;
   select.setAttribute("aria-hidden", "true");
   const fieldLabel = select.getAttribute("aria-label") || select.closest("label")?.querySelector(".label-text")?.textContent.trim();
-  if (!wrap.querySelector(".select-caret")) {
+  if (!drag && !wrap.querySelector(".select-caret")) {
     const caret = document.createElement("i");
     caret.className = "iconoir-nav-arrow-down select-caret";
     caret.setAttribute("aria-hidden", "true");
     wrap.appendChild(caret);
   }
-  select.__customSelect = { trigger, menu, fieldLabel, listbox, search, noResults };
-  customSelects.add(select);
-  rebuildCustomSelect(select);
-  trigger.addEventListener("click", (e) => {
-    e.preventDefault();
-    toggleCustomSelect(select);
-  });
-  trigger.addEventListener("keydown", (e) => handleCustomSelectKeydown(e, select));
-  menu.addEventListener("keydown", (e) => handleCustomSelectMenuKeydown(e, select));
+  const value = drag ? document.createElement("span") : trigger;
+  select.__customSelect = { trigger, menu, fieldLabel, listbox, search, noResults, value };
+  if (drag) {
+    trigger.appendChild(value);
+    wrap.classList.add("drag-select");
+    trigger.dataset.verticalDrag = "";
+    const adjust = (delta) => {
+      const options = Array.from(select.options).filter((option) => !option.disabled && !option.closest("optgroup:disabled"));
+      const index = options.indexOf(select.selectedOptions[0]);
+      const next = options[Math.max(0, Math.min(options.length - 1, index + delta))];
+      if (!next || next.value === select.value) return;
+      select.value = next.value;
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    };
+    bindVerticalDrag(trigger, adjust);
+  } else {
+    customSelects.add(select);
+    rebuildCustomSelect(select);
+    trigger.addEventListener("click", (e) => {
+      e.preventDefault();
+      toggleCustomSelect(select);
+    });
+    trigger.addEventListener("keydown", (e) => handleCustomSelectKeydown(e, select));
+    menu.addEventListener("keydown", (e) => handleCustomSelectMenuKeydown(e, select));
+  }
+  if (drag) updateCustomSelect(select);
   select.addEventListener("change", () => updateCustomSelect(select));
   const observer = new MutationObserver((changes) => {
-    if (changes.every((change) => change.target === select && change.attributeName === "disabled")) updateCustomSelect(select);
+    if (drag || changes.every((change) => change.target === select && change.attributeName === "disabled")) updateCustomSelect(select);
     else rebuildCustomSelect(select);
   });
   observer.observe(select, { childList: true, subtree: true, attributes: true, attributeFilter: ["disabled", "label"] });
@@ -657,9 +713,6 @@ const scaleNotesWrap = document.getElementById("scale-notes");
 const deviceToolbar = document.querySelector(".device-toolbar");
 const patternToolbar = document.querySelector(".pattern-toolbar");
 const followBtn = document.getElementById("follow-btn");
-const fillBtn = document.getElementById("fill-btn");
-const patternFillSlot = fillBtn.parentElement;
-const launcherFillSlot = document.getElementById("launcher-fill-slot");
 const copyPatternBtn = document.getElementById("copy-pattern-btn");
 const copyBarBtn = document.getElementById("copy-bar-btn");
 const pasteBtn = document.getElementById("paste-btn");
@@ -699,6 +752,9 @@ const tempWarmBtn = document.getElementById("temp-warm");
 const tempColdBtn = document.getElementById("temp-cold");
 const colorsPastelBtn = document.getElementById("colors-pastel");
 const colorsSolidBtn = document.getElementById("colors-solid");
+const parameterStrip = document.getElementById("parameter-strip");
+const parameterControlStyleButtons = document.querySelectorAll("#parameter-control-style button");
+const allowAllLiveTracksToggle = document.getElementById("allow-all-live-tracks");
 const renameModal = document.getElementById("rename-modal");
 const renameTitle = document.getElementById("rename-title");
 const renameLabel = document.getElementById("rename-label");
@@ -799,16 +855,19 @@ const initNumberSteppers = () => {
     stepper.className = "number-stepper";
     stepper.setAttribute("aria-label", "Adjust value");
     stepper.dataset.clickOnUp = "true";
-    stepper.innerHTML = "<i class=\"iconoir-arrow-separate-vertical\" aria-hidden=\"true\"></i>";
+    const drag = input.hasAttribute("data-vertical-drag");
+    stepper.innerHTML = drag
+      ? '<i class="vertical-drag-icon" aria-hidden="true"></i>'
+      : '<i class="iconoir-arrow-separate-vertical" aria-hidden="true"></i>';
+    if (drag) {
+      wrap.classList.add("drag-number");
+      stepper.dataset.verticalDrag = "";
+      stepper.setAttribute("aria-label", `Adjust ${input.getAttribute("aria-label")}`);
+    }
     wrap.appendChild(stepper);
 
-    stepper.addEventListener("pointerdown", (event) => {
-      if (event.button !== 0) return;
-      if (input.disabled) return;
-      event.preventDefault();
-      event.stopPropagation();
-      const rect = stepper.getBoundingClientRect();
-      const isUp = event.clientY - rect.top < rect.height / 2;
+    const adjust = (delta) => {
+      if (input.disabled || input.readOnly) return;
       const stepAttr = input.step;
       const stepVal = stepAttr && stepAttr !== "any" ? Number(stepAttr) : 1;
       const step = Number.isFinite(stepVal) && stepVal > 0 ? stepVal : 1;
@@ -818,13 +877,25 @@ const initNumberSteppers = () => {
       const baseVal = Number.isFinite(Number(input.value))
         ? Number(input.value)
         : (Number.isFinite(minVal) ? minVal : 0);
-      let next = baseVal + (isUp ? step : -step);
+      let next = baseVal + delta * step;
       if (Number.isFinite(minVal)) next = Math.max(minVal, next);
       if (Number.isFinite(maxVal)) next = Math.min(maxVal, next);
       input.value = decimals > 0 ? String(Number(next.toFixed(decimals))) : String(Math.round(next));
 
       input.dispatchEvent(new Event("input", { bubbles: true }));
       input.dispatchEvent(new Event("change", { bubbles: true }));
+    };
+    const clickAdjust = (event) => {
+      const rect = stepper.getBoundingClientRect();
+      const increase = (event.type === "click" && event.detail === 0) || event.clientY - rect.top < rect.height / 2;
+      adjust(increase ? 1 : -1);
+    };
+    if (drag) bindVerticalDrag(stepper, adjust, clickAdjust);
+    else stepper.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0 || input.disabled || input.readOnly) return;
+      event.preventDefault();
+      event.stopPropagation();
+      clickAdjust(event);
       input.focus();
     });
 
@@ -1000,7 +1071,6 @@ let pendingStepsStateId = 1;
 const pendingStepsStateRequests = new Map();
 let pendingMoveStepsId = 1;
 const pendingMoveStepsRequests = new Map();
-let tempoDisplayMode = "input";
 
 const formatTempoDisplay = (val) => {
   const num = Math.max(20, Math.min(300, Number(val) || tempo));
@@ -1011,7 +1081,6 @@ const formatTempoDisplay = (val) => {
 const initialTempoDisplay = formatTempoDisplay(tempo);
 if (tempoInput) tempoInput.value = initialTempoDisplay;
 if (settingsTempoInput) settingsTempoInput.value = initialTempoDisplay;
-if (swingInput) swingInput.value = swing;
 
 // unified setters so either UI (main or settings) keeps things in sync
 function updateTempo(val, opts = {}) {
@@ -1062,7 +1131,8 @@ function updateSwing(val, opts = {}) {
   const broadcast = opts.broadcast !== false;
   const swingVal = Math.max(50, Math.min(80, Number(val) || swing));
   swing = swingVal;
-  if (swingInput) swingInput.value = swingVal;
+  swingControl.firstElementChild.textContent = String(swingVal);
+  swingControl.setAttribute("aria-label", `Swing, ${swingVal} percent`);
   if (broadcast) {
     ws?.readyState === WebSocket.OPEN && ws.send(JSON.stringify({ type: "set_swing", swing: swingVal }));
   }
@@ -1082,7 +1152,6 @@ logMissingDom([
   "page-tabs",
   "transport-toggle",
   "follow-btn",
-  "pattern-select",
   "pattern-length-toggle",
   "pattern-scale-toggle",
   "pattern-row",
@@ -1180,7 +1249,6 @@ const NON_DIRTY_WS_TYPES = new Set([
   "begin_note_press",
   "finish_note_press",
   "fill_hold",
-  "fill_latch",
   "preview_shorten_chain",
   "copy_bar",
   "copy_pattern",
@@ -1269,6 +1337,7 @@ const monitoredClockInputs = new Set();
 let lastMidiClockAt = null;
 let midiClockWatchdog = null;
 let externalStopped = false;
+let externalRestartPending = false;
 let pendingClockSource = null;
 let lastSentExternalTick = -1;
 let lastPreparedTick = -1;
@@ -1292,7 +1361,7 @@ let pendingTransportRequest = null;
 let nextTransportRequest = 0;
 let uiScale = 1; //default Scale UI
 let uiScaleInitialized = false;
-let parameterWindowSize = null;
+let fittedWindowSize = null;
 // pattern lengths not tracked client-side
 let barViews = Array.from({ length: 9 }, () => Array(9).fill(0));
 let barPlayheads = Array.from({ length: 9 }, () => Array(9).fill(null));
@@ -1776,6 +1845,9 @@ function connectWS() {
       if (msg.scale) scale = msg.scale;
       applyScaleUI();
     } else if (msg.type === "state") {
+      if (appVersion && typeof msg.appVersion === "string") {
+        appVersion.textContent = `v${msg.appVersion.replace(/^(\d+\.\d+)\.0$/, "$1")}`;
+      }
       if (typeof msg.patternControlMode === "boolean") setPatternLauncherActive(msg.patternControlMode);
       tempo = msg.tempo || tempo;
       reportedExternalBpm = msg.externalBpm ?? null;
@@ -2008,7 +2080,7 @@ function connectWS() {
         deviceColorOverrides[msg.page] = !isDefault;
       }
       applyDeviceBadge();
-      renderPatternRow();
+      renderTabs();
       renderFrame(frames[currentPage]);
     } else if (msg.type === "device_order") {
       if (Array.isArray(msg.order)) {
@@ -2094,16 +2166,8 @@ function connectWS() {
           if (typeof msg.active === "number") {
             currentPattern = msg.active;
           }
-          const patternChanged = typeof msg.active === "number" && msg.active !== prevPattern;
-          if (patternChanged) {
-            hoveredStep = null;
-            lastOctaveTarget = null;
-            octaveOverlayLock = false;
-            octaveControls.style.display = "none";
-            microControls.style.display = "none";
-          }
+          if (currentPattern !== prevPattern) resetOctaveOverlayUI();
           applyPatternSelectUI();
-          renderPatternRow();
           applyPatternLengthUI();
           applyPatternScaleUI();
           renderBarRow();
@@ -2136,6 +2200,7 @@ function connectWS() {
         if (msg.page === currentPage) renderBarRow();
       }
     } else if (msg.type === "pattern_control") {
+      const launcherChanged = patternControlActive !== !!msg.enabled;
       setPatternLauncherActive(!!msg.enabled);
       if (!patternControlActive) {
         const requestedPage = pendingLauncherExitPage;
@@ -2143,6 +2208,7 @@ function connectWS() {
         updatePage(requestedPage || currentPage, { fromServer: !requestedPage });
       }
       applyPatternLauncherTypeUI();
+      if (launcherChanged && patternControlActive) renderBarRow();
       renderTabs();
       renderDeviceTabProgressFrame();
       renderFrame(frames[currentPage]);
@@ -2358,9 +2424,6 @@ function refreshMIDIDevices() {
     clockOutPortSel.innerHTML = "";
     clockOutPortSel.append(new Option("None", ""));
   }
-  let firstOut = null;
-  let preferredOut = null;
-  const preferredOutName = "None"; // default midi outport name preference
   const outs = [];
   const ins = [];
   midiAccess?.outputs.forEach((out) => {
@@ -2369,8 +2432,6 @@ function refreshMIDIDevices() {
     if (clockOutPortSel) {
       clockOutPortSel.append(new Option(out.name, out.id));
     }
-    if (!firstOut) firstOut = out;
-    if (!preferredOut && out.name.includes(preferredOutName)) preferredOut = out;
     outs.push(out.name);
   });
   midiAccess?.inputs.forEach((input) => {
@@ -2399,21 +2460,7 @@ function refreshMIDIDevices() {
     sendMidiConfig();
     updateTd3ExportVisibility();
   };
-  // Restore previous or per-page selection if available
-  const cfgId = midiSettings[currentPage]?.outId || "";
-  const targetId = midiAccess?.outputs.get(cfgId)
-    ? cfgId
-    : (midiAccess?.outputs.get(prevSelectedId)
-      ? prevSelectedId
-      : (preferredOut ? preferredOut.id : ""));
-  if (targetId && midiAccess?.outputs.get(targetId)) {
-    midiSel.value = targetId;
-    midiOut = midiAccess.outputs.get(targetId);
-  } else if (firstOut && !midiOut) {
-    midiSel.value = "";
-    midiOut = null;
-  }
-  updateTd3ExportVisibility();
+  applyPageMidi();
   if (midiStatus) midiStatus.textContent = `MIDI: ${midiAccess ? midiAccess.outputs.size : 0} outputs`;
   if (outs.length) log(`Available MIDI outs: ${outs.join(", ")}`);
   sendNiMidiOutputs();
@@ -2460,13 +2507,14 @@ function sendNiMidiOutputs() {
 
 function start() {
   if (clockSource === "link") {
+    if (running || pendingTransportRequest != null) return;
     ensureScheduler();
     sendClockTransport("start", 0);
     return;
   }
   if (hasActiveMidiClock()) {
-    externalStopped = false;
-    externalStartSent = false;
+    externalRestartPending = true;
+    updateTransportButtons();
     return;
   }
   if (clockSource === "external") releaseMidiClock();
@@ -2484,14 +2532,20 @@ function stop() {
   stopInternalTransport();
 }
 
-function sendClockTransport(action, tick) {
+function sendClockTransport(action, tick, restart = false) {
   if (ws?.readyState === WebSocket.OPEN) {
     pendingTransportRequest = ++nextTransportRequest;
-    ws.send(JSON.stringify({ type: "transport", source: clockSource, action, tick, requestId: pendingTransportRequest }));
+    ws.send(JSON.stringify({ type: "transport", source: clockSource, action, tick, restart, requestId: pendingTransportRequest }));
   }
 }
 
 function startInternalTransport() {
+  const restarting = running;
+  if (restarting) {
+    stopInternalClockLoop();
+    flushPlayback();
+    parameterPlayback.reset();
+  }
   ensureScheduler();
   internalTickPeriodSec = 60 / (tempo * PPQN_EXT);
   internalStartTimeSec = getNowSec() + stepLookaheadMs() / 1000;
@@ -2501,7 +2555,7 @@ function startInternalTransport() {
   setTransportTickExt(0);
   scheduler?.clear();
   setRunningState(true);
-  sendClockTransport("start", 0);
+  sendClockTransport("start", 0, restarting);
   if (clockOutEnabled) sendMidiClockTransport("start", audioTimeToPerfMs(internalStartTimeSec));
   startInternalClockLoop();
   pumpClockLookahead();
@@ -2515,6 +2569,11 @@ function stopInternalTransport() {
   if (clockOutEnabled) sendMidiClockTransport("stop");
 }
 
+function updateTransportButtons() {
+  transportPlay.classList.toggle("active", running);
+  transportStop.disabled = !running && !externalRestartPending;
+}
+
 function setRunningState(isRunning) {
   if (!isRunning && running) {
     stopInternalClockLoop();
@@ -2524,15 +2583,7 @@ function setRunningState(isRunning) {
   running = !!isRunning;
   parameterUI?.render();
   parameterUI?.updateStatus();
-  const transportBtn = document.getElementById("transport-toggle");
-  if (transportBtn) {
-    const icon = transportBtn.querySelector("i");
-    transportBtn.title = running ? "Stop" : "Play";
-    transportBtn.setAttribute("aria-pressed", running);
-    transportBtn.setAttribute("aria-label", running ? "Stop" : "Play");
-    transportBtn.classList.toggle("active", running);
-    if (icon) icon.className = running ? "iconoir-pause" : "iconoir-play";
-  }
+  updateTransportButtons();
   if (running) {
     startDeviceTabProgressLoop();
   } else {
@@ -2544,11 +2595,8 @@ function setRunningState(isRunning) {
 function toggleTransport() {
   if (clockSource === "link" && pendingTransportRequest != null) return;
   if (midiClockIn && !hasActiveMidiClock()) releaseMidiClock();
-  if (running) {
-    stop();
-  } else {
-    start();
-  }
+  if (running || externalRestartPending) stop();
+  else start();
 }
 
 function audioTimeToPerfMs(timeSec) {
@@ -3567,17 +3615,6 @@ if (tempoInput) {
     }
   };
 }
-if (tempoLabelTop) {
-  tempoLabelTop.onclick = (event) => {
-    if (!clockSourceTopWrap) return;
-    event.preventDefault();
-    event.stopPropagation();
-    const isHidden = clockSourceTopWrap.classList.contains("hidden");
-    clockSourceTopWrap.classList.toggle("hidden", !isHidden);
-    if (isHidden && clockSourceTopSel) clockSourceTopSel.focus();
-  };
-}
-
 if (settingsTempoInput) {
   const commitSettingsTempo = () => commitTempoEdit(settingsTempoInput);
   const nudgeSettingsTempo = (delta) => {
@@ -3605,22 +3642,9 @@ if (settingsTempoInput) {
     }
   };
 }
-if (swingLabelTop) {
-  swingLabelTop.onclick = null;
-}
-const transportToggle = document.getElementById("transport-toggle");
-if (transportToggle) {
-  transportToggle.onclick = toggleTransport;
-  setRunningState(running);
-}
-
-document.addEventListener("click", (event) => {
-  if (!clockSourceTopWrap || clockSourceTopWrap.classList.contains("hidden")) return;
-  if (clockSourceTopWrap.contains(event.target) || tempoLabelTop?.contains(event.target)) {
-    return;
-  }
-  clockSourceTopWrap.classList.add("hidden");
-});
+transportPlay.onclick = start;
+transportStop.onclick = stop;
+setRunningState(running);
 
 function resetExternalTiming({ keepClock = false } = {}) {
   if (!keepClock) {
@@ -3633,6 +3657,7 @@ function resetExternalTiming({ keepClock = false } = {}) {
   lastPreparedTick = -1;
   lastSentExternalTick = -1;
   externalStartSent = false;
+  externalRestartPending = false;
   autoStartPending = false;
   autoStartFirstMs = 0;
   autoStartTicks = 0;
@@ -3721,12 +3746,6 @@ function applyLinkStatusUI() {
     for (const input of [tempoInput, settingsTempoInput]) {
       if (input && input !== document.activeElement && input.value !== display) input.value = display;
     }
-    const transportBtn = document.getElementById("transport-toggle");
-    if (transportBtn) {
-      const label = linkStatus?.waiting ? "Cancel queued start" : running ? "Stop" : "Play";
-      transportBtn.title = label;
-      transportBtn.setAttribute("aria-label", label);
-    }
   }
 }
 
@@ -3738,16 +3757,10 @@ function updateLinkCountdown() {
 
 function applyClockSourceUI() {
   if (clockSourceSel) clockSourceSel.value = clockSource || "internal";
-  if (clockSourceTopSel) clockSourceTopSel.value = clockSource || "internal";
   const wrap = document.getElementById("clock-source-wrap");
   if (wrap) wrap.classList.toggle("hidden", clockSource === "link");
-  if (clockToggleBtn) {
-    clockToggleBtn.textContent = clockSource === "link" ? "Ableton Link" : clockSource === "external" ? "Ext" : "Int";
-    clockToggleBtn.classList.toggle("active", clockSource !== "internal");
-  }
   refreshClockInputListeners();
   const readOnlyTempo = clockSource === "external";
-  tempoDisplayMode = readOnlyTempo ? "display" : "input";
   const tempoWrap = tempoInput?.closest(".tempo-block");
   if (tempoInput && tempoWrap) {
     tempoInput.readOnly = readOnlyTempo;
@@ -3758,17 +3771,14 @@ function applyClockSourceUI() {
       tempoInput.removeAttribute("tabindex");
     }
   }
-  const tempoStepperWrap = tempoInput?.closest(".number-wrap");
-  if (tempoStepperWrap) {
-    tempoStepperWrap.dataset.stepperHidden = "false";
-  }
+  const tempoStepper = tempoInput?.closest(".number-wrap")?.querySelector(".number-stepper");
+  if (tempoStepper) tempoStepper.disabled = readOnlyTempo;
   showTempo(displayedTempo());
   if (settingsTempoInput) settingsTempoInput.readOnly = readOnlyTempo;
   if (clockOutToggle) clockOutToggle.disabled = clockSource === "link";
   if (clockOutPortSel) clockOutPortSel.disabled = clockSource === "link";
   applyLinkStatusUI();
-  const transportBtn = document.getElementById("transport-toggle");
-  if (transportBtn) transportBtn.classList.remove("hidden");
+  updateTransportButtons();
 }
 
 function populateClockInputs() {
@@ -3818,10 +3828,24 @@ function checkMidiClock() {
   else releaseMidiClock();
 }
 
+function startExternalTransport() {
+  flushPlayback();
+  parameterPlayback.reset();
+  ensureScheduler();
+  resetExternalTiming({ keepClock: true });
+  externalTick = 0;
+  externalStopped = false;
+  externalStartSent = true;
+  setTransportTickExt(0);
+  setRunningState(true);
+  sendClockTransport("start", 0);
+  if (clockOutEnabled) sendMidiClockTransport("start");
+}
+
 function stopExternalTransport() {
-  setRunningState(false);
   resetExternalTiming({ keepClock: true });
   externalStopped = true;
+  setRunningState(false);
   sendClockTransport("stop");
   if (clockOutEnabled) sendMidiClockTransport("stop");
 }
@@ -3850,17 +3874,7 @@ function handleClockMessage(evt) {
   }
 
   if (status === 0xfa) {
-    flushPlayback();
-    parameterPlayback.reset();
-    ensureScheduler();
-    resetExternalTiming({ keepClock: true });
-    externalTick = 0;
-    externalStopped = false;
-    externalStartSent = true;
-    setTransportTickExt(0);
-    setRunningState(true);
-    sendClockTransport("start", 0);
-    if (clockOutEnabled) sendMidiClockTransport("start");
+    startExternalTransport();
     return;
   }
   if (status === 0xfc) {
@@ -3889,6 +3903,7 @@ function handleClockMessage(evt) {
     if (running) sendClockTransport("continue", tick);
     return;
   }
+  if (externalRestartPending) startExternalTransport();
   ensureScheduler();
   const nowMs = Number.isFinite(evt.timeStamp) ? evt.timeStamp : performance.now();
   if (!audioTimeOriginMs) audioTimeOriginMs = nowMs;
@@ -4764,6 +4779,26 @@ function setSettingsTab(panelId) {
   if (tempColdBtn) tempColdBtn.onclick = () => updatePendingTemp("cold");
   if (colorsPastelBtn) colorsPastelBtn.onclick = () => updatePendingColors("pastel");
   if (colorsSolidBtn) colorsSolidBtn.onclick = () => updatePendingColors("solid");
+  for (const button of parameterControlStyleButtons) {
+    button.onclick = () => {
+      applyParameterControlStyle(button.dataset.value);
+      cachedConfig = { ...cachedConfig, parameterControlStyle: parameterStrip.dataset.controlStyle };
+      try {
+        localStorage.setItem(LOCAL_CONFIG_KEY, JSON.stringify(cachedConfig));
+      } catch {
+        log("Unable to save config");
+      }
+    };
+  }
+  allowAllLiveTracksToggle.onchange = () => {
+    cachedConfig = { ...cachedConfig, allowAllLiveTracks: allowAllLiveTracksToggle.checked };
+    try {
+      localStorage.setItem(LOCAL_CONFIG_KEY, JSON.stringify(cachedConfig));
+    } catch {
+      log("Unable to save config");
+    }
+    abletonBrowser?.reload();
+  };
   if (rainbowChainSweepToggle) {
     rainbowChainSweepToggle.onchange = () => {
       rainbowChainSweep = rainbowChainSweepToggle.checked;
@@ -4890,7 +4925,6 @@ if (settingsSaveCfg) {
         autoLoadSet: !!autoLoadSet,
         baseDivision,
         gateLength,
-        midiSettings,
         patternControlLatch,
         showMonomeControls,
         monomeRotation,
@@ -4902,6 +4936,8 @@ if (settingsSaveCfg) {
         colorMode,
         rainbowChainSweep,
         colorGridKeysByTrack,
+        parameterControlStyle: parameterStrip.dataset.controlStyle,
+        allowAllLiveTracks: allowAllLiveTracksToggle.checked,
         uiScale,
         isomorphicLayout
       };
@@ -4919,6 +4955,7 @@ if (settingsSaveCfg) {
 }
 if (settingsRestoreCfg) {
   settingsRestoreCfg.onclick = () => {
+    allowAllLiveTracksToggle.checked = false;
     showG2LockLead(DEFAULT_G2_LOCK_LEAD_MS);
     sendG2LockLead(g2LockLeadMs);
     clockOutEnabled = false;
@@ -4962,6 +4999,7 @@ if (settingsRestoreCfg) {
     trackColorKeysToggle.checked = false;
     applyWhiteMode("warm");
     applyColorMode("pastel");
+    applyParameterControlStyle("faders");
     rainbowChainSweep = true;
     if (rainbowChainSweepToggle) rainbowChainSweepToggle.checked = rainbowChainSweep;
     multiColorDefault = false;
@@ -5462,6 +5500,7 @@ function applyTrackActivity(mask) {
 }
 
 function renderTabs({ force = false } = {}) {
+  patternRow?.style.setProperty("--pattern-cue", getDeviceDisplayColor(currentPage));
   const nextKey = buildTabsRenderKey();
   if (!force && nextKey === lastTabsRenderKey) return;
   lastTabsRenderKey = nextKey;
@@ -5670,10 +5709,10 @@ function renderDeviceTabProgressFrame(timeNow = performance.now()) {
     parameterUI?.setSlideBeat(animationTick / PPQN_INT);
   }
   const syncZeroTick = 0;
-  const beatTicks = PPQN_INT;
-  const beatIndex = Math.floor((transportTickNow - syncZeroTick) / beatTicks);
-  const blinkOn = (beatIndex % 2) === 0;
-  const baseBg = resolveCssColorVar("--panel-strong") || resolveCssColorVar("--surface");
+  const eighthNoteIndex = Math.floor((transportTickNow - syncZeroTick) / (PPQN_INT / 2));
+  const blinkOn = !running || reducedMotion.matches || (eighthNoteIndex % 2) === 0;
+  patternRow?.classList.toggle("cue-dim", pendingPatterns[currentPage] != null && !blinkOn);
+  const baseBg = resolveCssColorVar("--surface");
   const mutedBg = colorWithAlpha(baseBg, 0.6);
   const followColor = resolveCssColorVar("--fg");
   const tabButtons = tabs.querySelectorAll("button");
@@ -5682,7 +5721,6 @@ function renderDeviceTabProgressFrame(timeNow = performance.now()) {
     if (!Number.isFinite(page)) return;
     const tabRect = btn.getBoundingClientRect();
     const tabX = tabRect.left - canvasRect.left;
-    const deviceColor = followColor;
     const patIdx = activePatterns[page] || 1;
     const lengthSteps = (patternLengths[page] && patternLengths[page][patIdx]) || null;
     const timeScaleRaw = (patternTimeScales[page] && patternTimeScales[page][patIdx]) || 1;
@@ -5693,6 +5731,7 @@ function renderDeviceTabProgressFrame(timeNow = performance.now()) {
     const playheadKnown = playheadEntry !== undefined;
     const hasPlayhead = Number.isFinite(playingBar);
     const isQueued = pendingPatterns[page] != null;
+    const deviceColor = isQueued ? getDeviceDisplayColor(page) : followColor;
     const isSelected = page === selectedDevicePage;
     let pageHasData = deviceHasData[page];
     if (page === currentPage) {
@@ -5826,11 +5865,6 @@ function getCssVar(name, fallback) {
   return val || fallback || "";
 }
 
-function renderPatternRow() {
-  if (!patternRow) return;
-  patternRow.innerHTML = "";
-}
-
 function renderBarRow() {
   if (!barRow) return;
   barRow.innerHTML = "";
@@ -5885,14 +5919,21 @@ function applyPatternLengthUI() {
   patternLengthBtns.forEach((btn) => {
     btn.textContent = String(len);
     btn.dataset.patternLength = String(len);
+    btn.setAttribute("aria-label", `Pattern length, ${len} steps`);
     btn.classList.toggle("active", true);
   });
 }
 
 function applyPatternSelectUI() {
-  if (!patternSelect) return;
   const patIdx = activePatterns[currentPage] || 1;
-  patternSelect.value = String(patIdx);
+  const pending = pendingPatterns[currentPage];
+  for (const button of patternButtons) {
+    const pattern = Number(button.dataset.pattern);
+    const queued = pattern === pending;
+    button.classList.toggle("queued", queued);
+    button.setAttribute("aria-pressed", String(pattern === patIdx));
+    button.setAttribute("aria-label", queued ? `Pattern ${pattern}, queued` : `Pattern ${pattern}`);
+  }
 }
 
 function applyPatternScaleUI() {
@@ -5901,6 +5942,7 @@ function applyPatternScaleUI() {
   const scaleVal = (patternTimeScales[currentPage] && patternTimeScales[currentPage][patIdx]) || 1;
   patternScaleToggle.textContent = String(1 / scaleVal);
   patternScaleToggle.dataset.patternScale = String(scaleVal);
+  patternScaleToggle.setAttribute("aria-label", `Pattern scale, ${1 / scaleVal}`);
 }
 
 function updatePage(page, { fromServer = false, deferFrame = false } = {}) {
@@ -5919,7 +5961,6 @@ function updatePage(page, { fromServer = false, deferFrame = false } = {}) {
   applyPageMidi();
   applyPageTranspose();
   applyDeviceBadge();
-  renderPatternRow();
   applyPatternSelectUI();
   applyPatternLengthUI();
   applyPatternScaleUI();
@@ -6012,10 +6053,8 @@ function applySeqTypeUI({ deferFrame = false } = {}) {
     midiChan.setAttribute("aria-readonly", disableChan ? "true" : "false");
     if (disableChan) {
       midiChan.value = "";
-      midiChan.tabIndex = -1;
     } else {
       midiChan.value = String(midiSettings[currentPage]?.channel || 1);
-      midiChan.removeAttribute("tabindex");
     }
   }
   applyScaleNotesUI();
@@ -6038,10 +6077,7 @@ function applyPatternLauncherTypeUI() {
   const type = sequencerTypes[currentPage] || "mono";
   seqTypeWrap.classList.toggle("hidden", showLauncher);
   patternLauncherType.classList.toggle("hidden", !showLauncher);
-  if (patternToolbar) patternToolbar.classList.toggle("hidden", showLauncher);
-  launcherFillSlot.classList.toggle("hidden", !showLauncher);
-  const fillSlot = showLauncher ? launcherFillSlot : patternFillSlot;
-  if (fillBtn.parentElement !== fillSlot) fillSlot.append(fillBtn);
+  patternToolbar.classList.toggle("is-launcher", showLauncher);
   if (scaleNotesWrap) {
     const showScaleNotes = type === "mono" || type === "poly" || type === "mdtonal" || type === "cc";
     scaleNotesWrap.classList.toggle("hidden", showLauncher || !showScaleNotes);
@@ -6062,7 +6098,7 @@ function applyPatternLauncherTypeUI() {
   disableControls(seqTypeSel);
   disableControls(midiSel);
   disableControls(midiChan);
-  disableControls(patternSelect);
+  patternButtons.forEach(disableControls);
   disableControls(patternScaleToggle);
   patternLengthBtns.forEach((btn) => {
     btn.disabled = showLauncher;
@@ -7201,12 +7237,6 @@ canvas.addEventListener("pointerleave", () => {
   updateGridNoteCursor();
 });
 
-gridWrap.addEventListener("pointerdown", () => gridWrap.classList.add("pointer-focus"), true);
-document.addEventListener("keydown", (event) => {
-  const navigatesGrid = !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey &&
-    ["ArrowUp", "ArrowDown", "PageUp", "PageDown"].includes(event.key);
-  if (event.key === "Tab" || navigatesGrid) gridWrap.classList.remove("pointer-focus");
-}, true);
 document.addEventListener("selectstart", (event) => {
   if (!isTextEditingTarget(event.target)) event.preventDefault();
 }, true);
@@ -7469,7 +7499,6 @@ buildScaleSelectors();
 applyScaleUI();
 applySeqTypeUI();
 renderTabs();
-renderPatternRow();
 applyPatternSelectUI();
 applyPatternLengthUI();
 applyPatternScaleUI();
@@ -7665,49 +7694,34 @@ function applyScaleUI() {
   applyScaleNotesUI();
 }
 
-function fitWindowToParameterStrip() {
-  if (!window.electronAPI?.resizeForScale) return;
+function windowContentHeight() {
   const shell = document.getElementById("app-shell");
+  return Math.ceil(shell.getBoundingClientRect().bottom + window.scrollY);
+}
+
+function fitWindowToWorkspace(keepPosition = true) {
   const width = Math.round(BASE_WINDOW_WIDTH * uiScale);
-  const height = Math.ceil(Math.max(shell.offsetHeight, BASE_WINDOW_HEIGHT) * uiScale);
-  if (parameterWindowSize?.width === width && parameterWindowSize?.height === height) return;
-  parameterWindowSize = { width, height };
-  window.electronAPI.resizeForScale({ scale: uiScale, width, height, keepPosition: true });
+  const height = windowContentHeight();
+  if (fittedWindowSize?.width === width && fittedWindowSize?.height === height) return;
+  fittedWindowSize = { width, height };
+  window.electronAPI.resizeForScale({ scale: uiScale, width, height, keepPosition });
 }
 
 function applyUiScale(val) {
-  parameterWindowSize = null;
+  fittedWindowSize = null;
   const num = Math.max(0.75, Math.min(1.25, Number(val) || 1));
   const prev = uiScale;
   uiScale = num;
-  // Measure natural (zoom:1) content dimensions before applying the new scale.
-  // Temporarily setting --ui-scale to 1 forces a synchronous reflow at zoom:1, giving
-  // accurate unscaled dimensions. No visible flicker — the browser paints only after
-  // this synchronous task completes, so only the final state (zoom:num) is rendered.
-  const appShellEl = document.getElementById("app-shell");
-  document.documentElement.style.setProperty("--ui-scale", 1);
-  // Only measure height from the DOM — the app width is fixed by design (BASE_WINDOW_WIDTH).
-  // Measuring scrollWidth from body/documentElement can return inflated values from
-  // absolutely-positioned elements (menus, toasts) that extend beyond the layout width.
-  const naturalH = appShellEl
-    ? Math.max(appShellEl.scrollHeight || 0, BASE_WINDOW_HEIGHT)
-    : BASE_WINDOW_HEIGHT;
   document.documentElement.style.setProperty("--ui-scale", num);
   if (uiScaleSel) uiScaleSel.value = String(num);
-  // Send exact target dimensions so the main process doesn't have to guess from BASE_HEIGHT.
-  // main.cjs already supports { scale, width, height } and uses the provided values directly.
-  window.electronAPI?.resizeForScale?.({
-    scale: num,
-    width: Math.round(BASE_WINDOW_WIDTH * num),
-    height: Math.round(naturalH * num)
-  });
+  if (window.electronAPI?.resizeForScale) fitWindowToWorkspace(false);
   // Fallback resize for non-Electron browser context (window.resizeTo sets outer window
   // size which conflicts with Electron's setContentSize — only use when electronAPI absent)
   if (!window.electronAPI && (!uiScaleInitialized || num !== prev)) {
     uiScaleInitialized = true;
     if (typeof window.resizeTo === "function" && window.innerWidth) {
       const w = Math.round(BASE_WINDOW_WIDTH * uiScale);
-      const h = Math.round(BASE_WINDOW_HEIGHT * uiScale);
+      const h = windowContentHeight();
       try {
         window.resizeTo(w, h);
       } catch (e) {
@@ -7844,17 +7858,18 @@ for (const option of transposeOptions) {
   });
 }
 
-if (swingInput) {
-  swingInput.addEventListener("change", () => updateSwing(swingInput.value));
-}
+bindVerticalDrag(swingControl, (delta) => updateSwing(swing + delta), null);
 if (patternLengthBtns && patternLengthBtns.length) {
   const lenCycle = [16, 32, 48, 64];
   patternLengthBtns.forEach((btn) => {
-    btn.onclick = () => {
+    const adjust = (delta, cycle = false) => {
       const patIdx = activePatterns[currentPage] || 1;
-      const current = (patternLengths[currentPage] && patternLengths[currentPage][patIdx]) || 16;
-      const nextIdx = (lenCycle.indexOf(current) + 1) % lenCycle.length;
-      const nextLen = lenCycle[nextIdx];
+      const current = patternLengths[currentPage]?.[patIdx] || 16;
+      const index = lenCycle.indexOf(current);
+      const base = index >= 0 ? index : lenCycle.filter((length) => length < current).length - (delta > 0 ? 1 : 0);
+      const nextIndex = cycle ? (index + 1) % lenCycle.length : Math.max(0, Math.min(lenCycle.length - 1, base + delta));
+      const nextLen = lenCycle[nextIndex];
+      if (nextLen === current) return;
       if (!patternLengths[currentPage]) patternLengths[currentPage] = [];
       patternLengths[currentPage][patIdx] = nextLen;
       ws?.readyState === WebSocket.OPEN &&
@@ -7863,6 +7878,7 @@ if (patternLengthBtns && patternLengthBtns.length) {
       renderBarRow();
       showToast(`Length set to ${nextLen}`);
     };
+    bindVerticalDrag(btn, adjust, () => adjust(1, true));
     btn.oncontextmenu = (e) => {
       e.preventDefault();
       e.stopPropagation();
@@ -7871,32 +7887,22 @@ if (patternLengthBtns && patternLengthBtns.length) {
   });
 }
 
-function setPattern(val) {
-  const pat = Math.max(1, Math.min(8, Number(val) || 1));
-  activePatterns[currentPage] = pat;
-  currentPattern = pat;
-  pendingPatterns[currentPage] = null;
-  if (patternSelect) patternSelect.value = String(pat);
-  resetOctaveOverlayUI();
-  ws?.readyState === WebSocket.OPEN && ws.send(JSON.stringify({ type: "set_pattern", pattern: pat }));
-  applyPatternSelectUI();
-  applyPatternLengthUI();
-  applyPatternScaleUI();
-  renderBarRow();
-  renderFrame(frames[currentPage]);
-}
-
-if (patternSelect) {
-  patternSelect.onchange = () => setPattern(patternSelect.value);
+for (const button of patternButtons) {
+  button.onclick = () => {
+    ws?.readyState === WebSocket.OPEN &&
+      ws.send(JSON.stringify({ type: "set_pattern", pattern: Number(button.dataset.pattern) }));
+  };
 }
 
 if (patternScaleToggle) {
   const scaleCycle = [1, 2, 4];
-  patternScaleToggle.onclick = () => {
+  const adjust = (delta, cycle = false) => {
     const patIdx = activePatterns[currentPage] || 1;
     const current = Number(patternScaleToggle.dataset.patternScale) || 1;
-    const nextIdx = (scaleCycle.indexOf(current) + 1) % scaleCycle.length;
+    const index = scaleCycle.indexOf(current) + delta;
+    const nextIdx = cycle ? index % scaleCycle.length : Math.max(0, Math.min(scaleCycle.length - 1, index));
     const nextVal = scaleCycle[nextIdx];
+    if (nextVal === current) return;
     if (!patternTimeScales[currentPage]) patternTimeScales[currentPage] = [];
     patternTimeScales[currentPage][patIdx] = nextVal;
     ws?.readyState === WebSocket.OPEN &&
@@ -7904,6 +7910,7 @@ if (patternScaleToggle) {
     applyPatternScaleUI();
     showToast(`Scale set to ${1 / nextVal}`);
   };
+  bindVerticalDrag(patternScaleToggle, adjust, () => adjust(1, true));
 }
 
 function applyFollowUI() {
@@ -8121,6 +8128,12 @@ function setToggleActive(group, value) {
     btn.classList.toggle("active", matches);
     btn.setAttribute("aria-pressed", matches ? "true" : "false");
   });
+}
+
+function applyParameterControlStyle(value) {
+  const style = value === "knobs" ? "knobs" : "faders";
+  parameterStrip.dataset.controlStyle = style;
+  setToggleActive(parameterControlStyleButtons, style);
 }
 
 function applyWhiteMode(next, opts = {}) {
@@ -8352,6 +8365,8 @@ function loadSavedConfig() {
     const rawLegacy = localStorage.getItem("sgrid_led_config");
     const parsed = rawFull ? JSON.parse(rawFull) : (rawLegacy ? { ledLevels: JSON.parse(rawLegacy) } : null);
     if (!parsed || typeof parsed !== "object") return;
+    applyParameterControlStyle(parsed.parameterControlStyle);
+    allowAllLiveTracksToggle.checked = parsed.allowAllLiveTracks === true;
     if (isG2LockLeadMs(parsed.g2LockLeadMs)) showG2LockLead(parsed.g2LockLeadMs);
     if (typeof parsed.clearParameterLocksWhenStepInactive === "boolean") {
       showClearParameterLocksSetting(parsed.clearParameterLocksWhenStepInactive);
@@ -8368,10 +8383,6 @@ function loadSavedConfig() {
       const resolved = resolveClockInputId(clockInputId);
       if (resolved) clockInputId = resolved;
       if (clockInputSel) clockInputSel.value = clockInputId;
-    }
-    if (Array.isArray(parsed.midiSettings)) {
-      midiSettings = parsed.midiSettings.slice(0, 9).map((m) => m || { outId: "", channel: 1 });
-      applyPageMidi();
     }
     if (Number.isFinite(parsed.baseDivision)) {
       baseDivision = normalizeBaseDivision(parsed.baseDivision);
@@ -8540,18 +8551,6 @@ function pushSavedConfigToServer() {
     gateLedBoost = !!cachedConfig.gateLedBoost;
     applyGateLedBoostUI();
     sendGateLedBoostIfChanged(gateLedBoost);
-  }
-  if (Array.isArray(cachedConfig.midiSettings)) {
-    cachedConfig.midiSettings.forEach((m, idx) => {
-      const page = idx;
-      if (!m || page === 0) return;
-      const outId = m.outId || "";
-      const channel = m.channel || 1;
-      if (!midiSettings[page]) midiSettings[page] = { outId: "", channel: 1 };
-      midiSettings[page].outId = outId;
-      midiSettings[page].channel = channel;
-      sendMidiConfig(page);
-    });
   }
 }
 
@@ -8754,7 +8753,10 @@ function showToast(text) {
 
 // New set modal controls
 if (newSetBtn && newSetModal) {
-  const openNewSetModal = () => newSetModal.classList.remove("hidden");
+  const openNewSetModal = () => {
+    if (keepMidiSettingsToggle) keepMidiSettingsToggle.checked = false;
+    newSetModal.classList.remove("hidden");
+  };
   const closeNewSetModal = () => newSetModal.classList.add("hidden");
   newSetBtn.onclick = openNewSetModal;
   if (newSetClose) newSetClose.onclick = closeNewSetModal;
@@ -8868,7 +8870,7 @@ document.addEventListener("keydown", (e) => {
     return;
   }
   if (e.code === "Space" || e.key === " ") {
-    if (isTypingTarget(e.target) || e.target.closest?.("#parameter-strip, #parameter-settings")) return;
+    if (isTypingTarget(e.target) || e.target.closest?.("#parameter-strip, #parameter-settings, .transport button, [data-vertical-drag], .pattern-tab")) return;
     e.preventDefault();
     toggleTransport();
     return;
@@ -9255,6 +9257,10 @@ nordG2Browser = mountNordG2Browser((request) => {
 abletonBrowser = mountAbletonBrowser({
   root: document.getElementById("settings-panel-adapters"),
   form: document.querySelector("#parameter-settings form"),
+  allowAllTracks: () => allowAllLiveTracksToggle.checked,
+  enableAllTracks: () => {
+    if (!allowAllLiveTracksToggle.checked) allowAllLiveTracksToggle.click();
+  },
   send: (request) => {
     if (ws?.readyState !== WebSocket.OPEN) return false;
     ws.send(JSON.stringify(request));
@@ -9312,9 +9318,11 @@ parameterUI = mountParameterUI({
     ws.send(JSON.stringify(message));
     return true;
   },
-  resize: fitWindowToParameterStrip,
   report: showToast
 });
+if (window.electronAPI?.resizeForScale) {
+  new ResizeObserver(() => fitWindowToWorkspace()).observe(document.getElementById("app-shell"));
+}
 parameterUI.setAnimationTempo(displayedTempo());
 parameterUI.render();
 window.addEventListener("pagehide", () => {

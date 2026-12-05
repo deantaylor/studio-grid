@@ -7,7 +7,7 @@ Warm white is default, cool white is selectable later.
 
 Icons, grid LEDs, pattern followers are white unless explicitly stated.
 
-Only the Device Tab uses the device color.
+Selected device tabs use their track color. Active Play uses the design system green.
 
 All interactive states are generated algorithmically, never manually.
 
@@ -16,14 +16,14 @@ LED brightness is discrete and deterministic (0–16).
 1. Base color tokens (global)
 :root{
   /* Neutrals */
-  --bg: #2E2E2E;
+  --bg: #151515;
   --surface: #3C3C3C;
   --muted: #6F6F75;
   --label: #8F8F8F;
 
   /* Whites */
   --fg-warm: #E6E1D4; /* default */
-  --fg-cold: #F4F3FF; /* selectable later */
+  --fg-cold: #EFEFEF; /* selectable later */
 
   /* Active white */
   --fg: var(--fg-warm);

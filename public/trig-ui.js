@@ -122,48 +122,37 @@ export function mountTrigEditor({ read, send }) {
   };
 }
 
-const FILL_HOLD_MS = 200;
-
 export function mountFill(send) {
   const button = document.getElementById("fill-btn");
   let press = null;
 
   function beginPress(id) {
-    if (press) return false;
-    press = { id, startedAt: performance.now() };
+    if (press !== null) return false;
+    press = id;
     send({ type: "fill_hold", active: true });
     return true;
   }
 
-  function endPress(id, released = false) {
-    if (!press || press.id !== id) return;
-    const tapped = released && performance.now() - press.startedAt < FILL_HOLD_MS;
+  function endPress(id) {
+    if (press === null || press !== id) return;
     press = null;
-    if (tapped) send({ type: "fill_latch" });
     send({ type: "fill_hold", active: false });
   }
 
   function cancelPress() {
-    if (press) endPress(press.id);
+    endPress(press);
   }
 
   button.onpointerdown = (event) => {
     if (event.button === 0 && beginPress(event.pointerId)) button.setPointerCapture(event.pointerId);
   };
-  button.onpointerup = (event) => {
-    const target = document.elementFromPoint(event.clientX, event.clientY);
-    endPress(event.pointerId, button.contains(target));
-  };
-  button.onpointercancel = button.onlostpointercapture = (event) => endPress(event.pointerId);
+  button.onpointerup = button.onpointercancel = button.onlostpointercapture = (event) => endPress(event.pointerId);
   button.onkeydown = (event) => {
     if (event.key !== " " && event.key !== "Enter") return;
     event.preventDefault();
     if (!event.repeat) beginPress(event.key);
   };
-  window.addEventListener("keyup", (event) => endPress(event.key, true));
-  button.onclick = (event) => {
-    if (event.detail === 0) send({ type: "fill_latch" });
-  };
+  window.addEventListener("keyup", (event) => endPress(event.key));
   button.onblur = cancelPress;
   window.addEventListener("blur", cancelPress);
   window.addEventListener("pagehide", cancelPress);

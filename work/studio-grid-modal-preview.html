@@ -1,0 +1,1283 @@
+<div id="sg-modal-review">
+  <label class="sg-review-picker">Preview
+    <select aria-label="Choose a Studio Grid preview">
+      <optgroup label="Editing">
+        <option value="parameter-settings">Parameters</option>
+        <option value="trig-editor">Trig conditions</option>
+        <option value="seq-modal">Change Sequencer Type</option>
+        <option value="confirm-modal">Clear pattern or bar</option>
+        <option value="rename-modal">Rename Device</option>
+        <option value="color-modal">Device color</option>
+        <option value="default-color-modal">Default device color</option>
+      </optgroup>
+      <optgroup label="Settings and connections">
+        <option value="settings-modal">Settings · all five tabs</option>
+        <option value="g2-browser">Nord Modular G2 patch browser</option>
+        <option value="adapter-reconnect">Reconnect adapters</option>
+        <option value="live-target-missing">Live target unavailable</option>
+      </optgroup>
+      <optgroup label="Set management">
+        <option value="new-set-modal">Start New Set</option>
+        <option value="save-set-modal">Save Set</option>
+        <option value="dialog-modal">Discard changes confirmation</option>
+      </optgroup>
+      <optgroup label="TD-3">
+        <option value="td3-action-modal">TD-3 Options</option>
+        <option value="td3-sysex-modal">Write to TD-3</option>
+        <option value="td3-sysex-import">Import from TD-3</option>
+        <option value="td3-scale-modal">Scale Mismatch</option>
+        <option value="td3-replace-modal">Replace current pattern</option>
+      </optgroup>
+      <optgroup label="Related components">
+        <option value="component-states">Buttons, dropdowns and choice states</option>
+        <option value="menu-states">Note, parameter, device and length menus</option>
+      </optgroup>
+    </select>
+  </label>
+  <div class="sg-review-stage viz-dotted-background"></div>
+  <template class="sg-review-source">
+    <div id="settings-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+      <div class="modal-body">
+        <button id="settings-close" type="button" aria-label="Close Settings">×</button>
+        <div class="settings-layout">
+          <aside class="settings-sidebar">
+            <div class="settings-sidebar-head">
+              <h4 id="settings-title">Settings</h4>
+            </div>
+            <nav class="settings-tabs" role="tablist" aria-label="Settings sections">
+              <button type="button" id="settings-tab-workflow" class="settings-tab is-active" role="tab" aria-selected="true"
+                aria-controls="settings-panel-workflow" data-tab="settings-panel-workflow">General</button>
+              <button type="button" id="settings-tab-interface" class="settings-tab" role="tab" aria-selected="false"
+                aria-controls="settings-panel-interface" data-tab="settings-panel-interface">Interface</button>
+              <button type="button" id="settings-tab-midi" class="settings-tab" role="tab" aria-selected="false"
+                aria-controls="settings-panel-midi" data-tab="settings-panel-midi">MIDI</button>
+              <button type="button" id="settings-tab-adapters" class="settings-tab" role="tab" aria-selected="false"
+                aria-controls="settings-panel-adapters" data-tab="settings-panel-adapters">Adapters</button>
+              <button type="button" id="settings-tab-ni" class="settings-tab" role="tab" aria-selected="false"
+                aria-controls="settings-panel-ni" data-tab="settings-panel-ni">NI Bridge</button>
+            </nav>
+            <button type="button" id="settings-restore-default" class="btn settings-link-btn">Restore Config</button>
+          </aside>
+          <div class="settings-content">
+            <div class="settings-panels">
+              <section id="settings-panel-workflow" class="settings-panel is-active" role="tabpanel" aria-labelledby="settings-tab-workflow">
+                <h4>General</h4>
+                <label class="switch-option">
+                  <input type="checkbox" id="auto-fill" checked />
+                  <span class="label-text">Auto-fill new bars</span>
+                </label>
+                <label class="switch-option">
+                  <input type="checkbox" id="pattern-control-latch" checked />
+                  <span class="label-text">Latch pattern launch page</span>
+                </label>
+                <label class="switch-option">
+                  <input type="checkbox" id="gate-led-boost" />
+                  <span class="label-text">Brighten device LED on gate</span>
+                </label>
+                <label class="switch-option">
+                  <input type="checkbox" id="auto-load-set" />
+                  <span class="label-text">Auto-load last set on start-up</span>
+                </label>
+                <label class="switch-option hidden" id="monome-controls-wrap">
+                  <input type="checkbox" id="show-monome-controls" checked />
+                  <span class="label-text">Show monome controls</span>
+                </label>
+                <label class="switch-option">
+                  <input type="checkbox" id="rotate-monome" />
+                  <span class="label-text">Rotate Monome 180°</span>
+                </label>
+                <label class="hidden"><span class="label-text">Gate length</span>
+                  <div class="select-wrap">
+                    <select id="gate-length">
+                      <option value="25">25%</option>
+                      <option value="50">50%</option>
+                      <option value="75">75%</option>
+                      <option value="100" selected>100%</option>
+                    </select>
+                    <i class="iconoir-nav-arrow-down select-caret" aria-hidden="true"></i>
+                  </div>
+                </label>
+              </section>
+              <section id="settings-panel-interface" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-interface">
+                <h4>Interface</h4>
+                <label><span class="label-text">UI Scale</span>
+                  <div class="select-wrap">
+                    <select id="ui-scale">
+                      <option value="0.75">0.75x</option>
+                      <option value="1" selected>1x</option>
+                      <option value="1.25">1.25x</option>
+                    </select>
+                    <i class="iconoir-nav-arrow-down select-caret" aria-hidden="true"></i>
+                  </div>
+                </label>
+                <div class="default-color-row">
+                  <span class="label label-text">Default device color</span>
+                  <button type="button" id="default-color-trigger" class="color-chip"
+                    aria-label="Choose default device color"></button>
+                </div>
+                <div class="toggle-row" aria-label="Temperature">
+                  <span class="label label-text">Temperature</span>
+                  <div class="toggle-group" role="group">
+                    <button type="button" class="toggle-btn" id="temp-warm" data-value="warm">Warm</button>
+                    <button type="button" class="toggle-btn" id="temp-cold" data-value="cold">Cold</button>
+                  </div>
+                </div>
+                <div class="toggle-row" aria-label="Colors">
+                  <span class="label label-text">Colors</span>
+                  <div class="toggle-group" role="group">
+                    <button type="button" class="toggle-btn" id="colors-pastel" data-value="pastel">Soft</button>
+                    <button type="button" class="toggle-btn" id="colors-solid" data-value="solid">Solid</button>
+                  </div>
+                </div>
+                <label class="switch-option">
+                  <input type="checkbox" id="track-color-keys" />
+                  <span class="label-text">Match grid keys to track color</span>
+                </label>
+                <label class="switch-option">
+                  <input type="checkbox" id="rainbow-chain-sweep" checked />
+                  <span class="label-text">Rainbow chain sweep</span>
+                </label>
+              </section>
+              <section id="settings-panel-midi" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-midi">
+                <h4>MIDI</h4>
+                <label><span class="label-text">Clock</span>
+                  <div class="select-wrap">
+                    <select id="clock-source" aria-label="Detected clock source" disabled>
+                      <option value="internal">Internal (auto)</option>
+                      <option value="external">External (auto)</option>
+                    </select>
+                    <i class="iconoir-nav-arrow-down select-caret" aria-hidden="true"></i>
+                  </div>
+                </label>
+                <label id="clock-source-wrap" class="hidden"><span class="label-text">Clock In</span>
+                  <div class="select-wrap">
+                    <select id="clock-input"></select>
+                    <i class="iconoir-nav-arrow-down select-caret" aria-hidden="true"></i>
+                  </div>
+                </label>
+                <label class="switch-option">
+                  <input type="checkbox" id="clock-out-enable" />
+                  <span class="label-text">Send MIDI clock out</span>
+                </label>
+                <label id="clock-out-wrap"><span class="label-text">Clock Out Port</span>
+                  <div class="select-wrap">
+                    <select id="clock-out-port"></select>
+                    <i class="iconoir-nav-arrow-down select-caret" aria-hidden="true"></i>
+                  </div>
+                </label>
+              </section>
+              <section id="settings-panel-adapters" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-adapters">
+                <h4>Adapters</h4>
+                <fieldset class="adapter-card">
+                  <legend>Nord G1</legend>
+                  <label><span class="label-text">PC MIDI input</span>
+                    <div class="select-wrap"><select name="g1Input"></select></div>
+                  </label>
+                  <label><span class="label-text">PC MIDI output</span>
+                    <div class="select-wrap"><select name="g1Output"></select></div>
+                  </label>
+                  <div class="adapter-actions">
+                    <button type="button" class="btn" data-g1-connect>Connect G1</button>
+                    <button type="button" class="btn ghost hidden" data-g1-disconnect>Disconnect G1</button>
+                  </div>
+                  <p data-g1-connection role="status"></p>
+                </fieldset>
+                <fieldset class="adapter-card">
+                  <legend>Nord G2</legend>
+                  <label><span class="label-text">Parameter lock lead (ms)</span>
+                    <input id="g2-lock-lead" class="input-sm" type="number" min="0" step="1" />
+                  </label>
+                  <div class="adapter-actions">
+                    <button type="button" class="btn" data-g2-connect>Connect G2</button>
+                    <button type="button" class="btn ghost hidden" data-g2-disconnect>Disconnect G2</button>
+                  </div>
+                  <p data-g2-connection role="status"></p>
+                </fieldset>
+                <fieldset class="adapter-card">
+                  <legend>Ableton Live</legend>
+                  <button type="button" class="btn" data-live-reconnect>Reconnect</button>
+                  <p data-live-connection role="status"></p>
+                </fieldset>
+              </section>
+              <section id="settings-panel-ni" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-ni">
+                <h4>NI Bridge</h4>
+                <p id="ni-bridge-unavailable" class="settings-description hidden">Available in the macOS desktop app.</p>
+                <label class="switch-option hidden" id="ni-bridge-setting">
+                  <input type="checkbox" id="ni-bridge-enabled" aria-describedby="ni-bridge-error" />
+                  <span class="label-text">Enable NI bridge</span>
+                </label>
+                <label class="switch-option hidden" id="ni-bridge-preview-setting">
+                  <input type="checkbox" id="ni-bridge-preview" aria-describedby="ni-bridge-preview-description" />
+                  <span class="settings-field-text">
+                    <span class="label-text">Show displays on screen</span>
+                    <span class="settings-description" id="ni-bridge-preview-description">Mirror the controller displays in a separate window.</span>
+                  </span>
+                </label>
+                <p id="ni-bridge-error" class="settings-error hidden" role="status"></p>
+              </section>
+            </div>
+            <div class="modal-actions settings-actions">
+              <button type="button" id="settings-save-config" class="btn settings-link-btn">Save Config</button>
+              <button type="button" id="settings-confirm" class="btn large primary">Confirm</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div id="td3-action-modal" class="modal hidden">
+      <div class="modal-body">
+        <div class="modal-head">
+          <h4>TD-3 Options</h4>
+          <button id="td3-action-close" aria-label="Close">×</button>
+        </div>
+        <p>What would you like to do?</p>
+        <div class="modal-actions">
+          <button id="td3-import-btn" type="button" class="btn">Import .seq</button>
+          <button id="td3-export-btn" type="button" class="btn primary">Export .seq</button>
+          <button id="td3-import-sysex-btn" type="button" class="btn">Import from TD3</button>
+          <button id="td3-export-sysex-btn" type="button" class="btn primary">Write to TD3</button>
+        </div>
+      </div>
+    </div>
+    <div id="td3-sysex-modal" class="modal hidden">
+      <div class="modal-body">
+        <div class="modal-head">
+          <h4 id="td3-sysex-title">Write to TD-3</h4>
+          <button id="td3-sysex-close" aria-label="Close">×</button>
+        </div>
+        <div class="modal-grid">
+          <label><span class="label-text">Group</span>
+            <input type="number" id="td3-sysex-group" class="input-sm" min="1" max="4" value="1" />
+          </label>
+          <label><span class="label-text">Bank</span>
+            <div class="select-wrap">
+              <select id="td3-sysex-bank" class="input-sm">
+                <option value="A" selected>A</option>
+                <option value="B">B</option>
+              </select>
+              <i class="iconoir-nav-arrow-down select-caret" aria-hidden="true"></i>
+            </div>
+          </label>
+          <label><span class="label-text">Pattern</span>
+            <input type="number" id="td3-sysex-pattern" class="input-sm" min="1" max="8" value="1" />
+          </label>
+        </div>
+        <div class="modal-actions">
+          <button id="td3-sysex-cancel" type="button" class="btn ghost">Cancel</button>
+          <button id="td3-sysex-confirm" type="button" class="btn primary">Write pattern</button>
+        </div>
+      </div>
+    </div>
+    <div id="td3-scale-modal" class="modal hidden">
+      <div class="modal-body">
+        <div class="modal-head">
+          <h4>Scale Mismatch</h4>
+          <button id="td3-scale-close" aria-label="Close">×</button>
+        </div>
+        <p id="td3-scale-message">Detected a different scale in the imported pattern.</p>
+        <div class="modal-actions">
+          <button id="td3-scale-fit" type="button" class="btn">Fit to current</button>
+          <button id="td3-scale-switch" type="button" class="btn primary">Switch to detected</button>
+        </div>
+      </div>
+    </div>
+    <div id="td3-replace-modal" class="modal hidden">
+      <div class="modal-body">
+        <div class="modal-head">
+          <h4>Replace current pattern?</h4>
+        </div>
+        <p>Importing a TD-3 pattern will overwrite the current pattern.</p>
+        <div class="modal-actions">
+          <button id="td3-replace-cancel" type="button" class="btn ghost">Cancel</button>
+          <button id="td3-replace-confirm" type="button" class="btn danger">Replace pattern</button>
+        </div>
+      </div>
+    </div>
+    <div id="td3-backdrop" class="backdrop hidden"></div>
+
+    <div id="settings-backdrop" class="backdrop hidden"></div>
+
+    <div id="confirm-modal" class="modal hidden">
+      <div class="modal-body">
+        <div class="modal-head">
+          <h4>Confirm clear</h4>
+        </div>
+        <p>Clear current pattern or current bar?</p>
+        <div class="modal-actions">
+          <button id="confirm-clear-cancel" class="btn ghost">Cancel</button>
+          <button id="confirm-clear-pattern" class="btn danger">Clear pattern</button>
+          <button id="confirm-clear-bar" class="btn danger">Clear bar</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- New set modal -->
+    <div id="new-set-modal" class="modal hidden">
+      <div class="modal-body">
+        <div class="modal-head">
+          <h4>Start New Set</h4>
+        </div>
+        <p>This will clear the current set.</p>
+        <label class="switch-option">
+          <input type="checkbox" id="keep-device-names" />
+          <span class="label-text">Keep device names</span>
+        </label>
+        <label class="switch-option">
+          <input type="checkbox" id="keep-midi-settings" />
+          <span class="label-text">Keep MIDI settings</span>
+        </label>
+        <div class="modal-actions">
+          <button id="new-set-cancel" class="btn">Cancel</button>
+          <button id="new-set-confirm" class="btn primary">Confirm</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="seq-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="seq-modal-title">
+      <div class="modal-body">
+        <div class="modal-head">
+          <h4 id="seq-modal-title">Change Sequencer Type</h4>
+        </div>
+        <p>Switching sequencer type will clear the current pattern.</p>
+        <div class="modal-actions">
+          <button id="seq-cancel" class="btn large">Cancel</button>
+          <button id="seq-keep" class="btn large">Keep Current Pattern</button>
+          <button id="seq-ok" class="btn large danger">Clear Pattern</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="toast" class="toast hidden"></div>
+
+    <div id="dialog-modal" class="modal hidden">
+      <div class="modal-body">
+        <div class="modal-head">
+          <h4 id="dialog-title">Confirm</h4>
+        </div>
+        <p id="dialog-message"></p>
+        <div class="modal-actions">
+          <button id="dialog-cancel" class="btn ghost">Cancel</button>
+          <button id="dialog-ok" class="btn danger">OK</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="save-set-modal" class="modal hidden">
+      <div class="modal-body">
+        <div class="modal-head">
+          <h4>Save Set</h4>
+        </div>
+        <p id="save-set-message">Save the current set?</p>
+        <div class="modal-actions">
+          <button id="save-set-cancel" class="btn ghost">Cancel</button>
+          <button id="save-set-new" class="btn">Save As New</button>
+          <button id="save-set-current" class="btn primary">Save Current</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="rename-modal" class="modal hidden">
+      <div class="modal-body">
+        <div class="modal-head">
+          <h4 id="rename-title">Rename Device</h4>
+        </div>
+        <div class="rename-form">
+          <label id="rename-label"><span class="label-text">Name</span>
+            <input id="rename-input" class="rename-input" type="text" maxlength="8" autocomplete="off" />
+          </label>
+        </div>
+        <div class="modal-actions">
+          <button id="rename-cancel" class="btn ghost">Cancel</button>
+          <button id="rename-save" class="btn primary">Save</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Device color modal -->
+    <div id="color-modal" class="modal color-picker hidden">
+      <div class="modal-body">
+        <div class="modal-head">
+          <h4>Select a color</h4>
+        </div>
+        <div class="color-options" id="color-options"></div>
+      </div>
+    </div>
+
+    <!-- Device context menu -->
+    <div id="device-menu" class="context-menu hidden">
+      <button id="menu-rename">Rename</button>
+      <button id="menu-color">Color</button>
+    </div>
+
+    <!-- Pattern length context menu -->
+    <div id="pattern-length-menu" class="context-menu hidden">
+      <button id="menu-pattern-length-custom">Custom...</button>
+    </div>
+
+    <!-- Default color modal -->
+    <div id="default-color-modal" class="modal color-picker hidden">
+      <div class="modal-body">
+        <div class="modal-head">
+          <h4>Select default color</h4>
+          <button id="default-color-close" aria-label="Close">×</button>
+        </div>
+        <div class="color-options" id="default-color-options"></div>
+      </div>
+    </div>
+
+    <!-- Note context menu -->
+    <div id="note-menu" class="context-menu hidden">
+      <button id="note-menu-conditions">Conditions…</button>
+      <button id="note-menu-accent">Accent</button>
+      <button id="note-menu-slide">Slide</button>
+      <button id="note-menu-chain">Create Chain</button>
+    </div>
+
+
+    <pre id="log" class="hidden"></pre>
+  <dialog id="trig-editor" class="modal" aria-labelledby="trig-editor-title">
+    <form class="modal-body">
+      <header class="modal-head"><h4 id="trig-editor-title">Trig conditions</h4></header>
+      <fieldset data-gate aria-label="Execution">
+        <label class="trig-field">
+          <span class="label-text">Execution</span>
+          <span class="select-wrap"><select aria-label="Execution condition"></select></span>
+        </label>
+        <div data-cycle hidden>
+          <div class="trig-cycle-row" role="group" aria-label="Iteration A">
+            <span aria-hidden="true">A</span><div data-cycle-a></div>
+          </div>
+          <div class="trig-cycle-row" role="group" aria-label="Cycle length B">
+            <span aria-hidden="true">B</span><div data-cycle-b></div>
+          </div>
+        </div>
+        <label data-probability hidden>Probability (%) <input type="number" required value="100" min="0" max="100"></label>
+      </fieldset>
+      <label class="trig-pitch-toggle"><input type="checkbox" name="pitchEnabled"> Pitch change</label>
+      <fieldset data-pitch aria-label="Pitch change" hidden>
+        <label class="trig-field">
+          <span class="label-text">Pitch condition</span>
+          <span class="select-wrap"><select aria-label="Pitch change condition"></select></span>
+        </label>
+        <div data-cycle hidden>
+          <div class="trig-cycle-row" role="group" aria-label="Iteration A">
+            <span aria-hidden="true">A</span><div data-cycle-a></div>
+          </div>
+          <div class="trig-cycle-row" role="group" aria-label="Cycle length B">
+            <span aria-hidden="true">B</span><div data-cycle-b></div>
+          </div>
+        </div>
+        <label data-probability hidden>Probability (%) <input type="number" required value="100" min="0" max="100"></label>
+        <label>Semitones (+/−) <input name="semitones" type="number" required value="12" min="-127" max="127"></label>
+      </fieldset>
+      <footer class="modal-actions">
+        <button type="button" class="btn ghost" data-cancel>Cancel</button>
+        <button type="submit" class="btn primary">Apply</button>
+      </footer>
+    </form>
+  </dialog>
+  <dialog id="adapter-reconnect" class="modal" aria-labelledby="adapter-reconnect-title">
+    <div class="modal-body">
+      <header class="modal-head"><h4 id="adapter-reconnect-title">Reconnect adapters</h4></header>
+      <p data-missing-adapters></p>
+      <footer class="modal-actions">
+        <button type="button" class="btn ghost" data-cancel>Cancel</button>
+        <button type="button" class="btn ghost" data-continue>Continue without locks</button>
+        <button type="button" class="btn primary" data-reconnect>Reconnect</button>
+      </footer>
+    </div>
+  </dialog>
+  <dialog id="live-target-missing" class="modal" aria-labelledby="live-target-missing-title">
+    <div class="modal-body">
+      <header class="modal-head"><h4 id="live-target-missing-title">Live target unavailable</h4></header>
+      <p data-live-target-detail></p>
+      <footer class="modal-actions">
+        <button type="button" class="btn ghost" data-live-keep-inactive>Keep inactive</button>
+        <button type="button" class="btn primary" data-live-reassign>Choose new target</button>
+      </footer>
+    </div>
+  </dialog>
+  <dialog id="parameter-settings" class="modal" aria-labelledby="parameter-settings-title">
+    <form class="modal-body">
+      <header class="modal-head">
+        <h4 id="parameter-settings-title">Parameters</h4>
+        <button type="button" class="icon-btn icon-btn-plain" data-close aria-label="Close Parameters">
+          <i class="iconoir-xmark" aria-hidden="true"></i>
+        </button>
+      </header>
+      <div class="parameter-field">
+        <span class="label-text" id="parameter-adapter-label">Adapter</span>
+        <div class="parameter-adapters" role="group" aria-labelledby="parameter-adapter-label">
+          <button type="button" class="btn" data-adapter="midi" aria-pressed="false">Generic MIDI</button>
+          <button type="button" class="btn" data-adapter="live" aria-pressed="false">Ableton Live</button>
+          <button type="button" class="btn" data-adapter="g1" aria-pressed="false">Nord G1</button>
+          <button type="button" class="btn" data-adapter="g2" aria-pressed="false">Nord G2</button>
+        </div>
+      </div>
+      <div class="parameter-destination" data-g2-track hidden>
+        <label class="parameter-field">
+          <span class="label-text">Slot</span>
+          <div class="select-wrap">
+            <select name="g2Slot"><option value="0">A</option><option value="1">B</option><option value="2">C</option><option value="3">D</option></select>
+          </div>
+        </label>
+        <button type="button" class="icon-btn icon-btn-plain" id="g2-open-browser" title="Inspect patch" aria-label="Inspect patch">
+          <i class="iconoir-search" aria-hidden="true"></i>
+        </button>
+      </div>
+      <div class="parameter-destination" data-g1-track hidden>
+        <label class="parameter-field">
+          <span class="label-text">Slot</span>
+          <div class="select-wrap">
+            <select name="g1Slot"><option value="0">A</option><option value="1">B</option><option value="2">C</option><option value="3">D</option></select>
+          </div>
+        </label>
+        <button type="button" class="icon-btn icon-btn-plain" data-g1-refresh title="Refresh Nord G1 slot" aria-label="Refresh Nord G1 slot">
+          <i class="iconoir-refresh" aria-hidden="true"></i>
+        </button>
+      </div>
+      <div class="parameter-destination" data-live-track-field hidden>
+        <label class="parameter-field">
+          <span class="label-text">Live track</span>
+          <div class="select-wrap"><select name="liveTrack"></select></div>
+        </label>
+        <button type="button" class="icon-btn icon-btn-plain" data-live-refresh title="Refresh Live tracks" aria-label="Refresh Live tracks">
+          <i class="iconoir-refresh" aria-hidden="true"></i>
+        </button>
+      </div>
+      <div class="parameter-destination" data-launcher-midi hidden>
+        <label class="parameter-field">
+          <span class="label-text">MIDI out</span>
+          <div class="select-wrap"><select name="launcherOutput"></select></div>
+        </label>
+        <label class="parameter-field">
+          <span class="label-text">Channel</span>
+          <div class="select-wrap"><select name="launcherChannel"></select></div>
+        </label>
+      </div>
+      <div class="parameter-field">
+        <span class="label-text" id="parameter-lanes-label">Parameter lanes</span>
+        <div class="parameter-assignment-list" role="group" aria-labelledby="parameter-lanes-label"></div>
+      </div>
+      <div hidden>
+        <select name="g2Parameter"></select>
+        <select name="g1Parameter"></select>
+        <select name="liveParameter"></select>
+        <select name="controller"></select>
+      </div>
+      <details class="parameter-midi-options" data-generic-lane>
+        <summary>MIDI options</summary>
+        <div class="modal-grid">
+          <label><span class="label-text">Name</span><input name="parameterName" type="text" maxlength="64"></label>
+          <label><span class="label-text">Default</span><input name="baseline" type="number" min="0" max="127"></label>
+        </div>
+        <div class="parameter-settings-tools">
+          <button type="button" class="btn" data-learn>MIDI Learn</button>
+          <button type="button" class="btn" data-capture hidden>Capture observed value</button>
+          <button type="button" class="btn" data-refresh>Refresh default</button>
+        </div>
+        <p data-midi-status></p>
+      </details>
+      <p data-status role="status"></p>
+      <p data-message role="status"></p>
+      <footer class="modal-actions">
+        <button class="btn secondary" type="button" data-close>Cancel</button>
+        <button class="btn" type="submit">Save</button>
+      </footer>
+    </form>
+  </dialog>
+  <dialog id="g2-browser" class="modal" aria-labelledby="g2-browser-title">
+    <div class="modal-body">
+      <header class="modal-head">
+        <h4 id="g2-browser-title">Nord Modular G2</h4>
+        <button type="button" data-close aria-label="Close">×</button>
+      </header>
+      <div class="modal-grid">
+        <label><span class="label-text">Slot</span>
+          <div class="select-wrap">
+            <select name="slot" disabled><option value="0">A</option><option value="1">B</option><option value="2">C</option><option value="3">D</option></select>
+          </div>
+        </label>
+        <label><span class="label-text">Area</span><div class="select-wrap"><select name="area"></select></div></label>
+        <label><span class="label-text">Module</span><div class="select-wrap"><select name="module"></select></div></label>
+        <label><span class="label-text">Variation</span><div class="select-wrap"><select name="variation"></select></div></label>
+        <label><span class="label-text">Parameter</span><div class="select-wrap"><select name="parameter"></select></div></label>
+        <label><span class="label-text">Test value</span><input name="test-value" type="number" step="1"></label>
+      </div>
+      <p role="status"></p>
+      <dl class="g2-parameter-values"></dl>
+      <footer class="modal-actions">
+        <button type="button" class="btn ghost" data-close>Close</button>
+        <button type="button" class="btn primary" data-test>Test &amp; Restore</button>
+      </footer>
+    </div>
+  </dialog>
+<div id="parameter-step-menu" class="context-menu" hidden>
+              <button type="button" data-slide>Slide</button>
+              <button type="button" data-conditions>Conditions…</button>
+            </div>
+  </template>
+</div>
+<style>
+#sg-modal-review {
+  --sg-bg: #151515;
+  --sg-menu-bg: color-mix(in srgb, var(--sg-bg) 90%, transparent);
+  --sg-surface: #3c3c3c;
+  --sg-fg: #e6e1d4;
+  --sg-label: #8f8f8f;
+  --sg-muted: #6f6f75;
+  --sg-danger: #ff786e;
+  --sg-panel: color-mix(in oklch, var(--sg-bg), var(--sg-surface) 70%);
+  --sg-hover: color-mix(in oklch, var(--sg-bg), var(--sg-fg) 12%);
+  --sg-subtle: color-mix(in oklch, var(--sg-bg), var(--sg-fg) 5%);
+  --sg-border: color-mix(in oklch, var(--sg-bg), var(--sg-fg) 22%);
+  --sg-field: color-mix(in oklch, var(--sg-bg), var(--sg-surface) 64%);
+  --sg-disabled: color-mix(in oklch, var(--sg-fg), var(--sg-bg) 45%);
+}
+#sg-modal-review *, #sg-modal-review *::before, #sg-modal-review *::after { box-sizing: border-box; }
+#sg-modal-review [hidden], #sg-modal-review .hidden { display: none !important; }
+#sg-modal-review .sg-review-picker { display:flex; flex-wrap:wrap; align-items:center; gap: 8px; margin-block-end: 12px; }
+#sg-modal-review .sg-review-picker select { max-inline-size: 100%; color: var(--foreground, CanvasText); background: var(--background, Canvas); padding: 5px 8px; border: 1px solid var(--border, GrayText); border-radius: 4px; font: inherit; }
+#sg-modal-review .sg-review-stage { display: grid; justify-items: center; align-items: start; padding: 24px min(4vw,24px); min-width: 0; }
+#sg-modal-review .sg-window {
+  font: 500 12px/1.45 Inter, system-ui, sans-serif;
+  color: var(--sg-fg);
+  color-scheme: dark;
+  background: var(--sg-menu-bg);
+  backdrop-filter: blur(2px);
+  width: min(100%, 416px);
+  padding: 16px;
+  border-radius: 2px;
+  box-shadow: 0 4px 14px #0006;
+}
+#sg-modal-review .sg-window :is(label, div, section, fieldset, nav, aside, footer) { min-width: 0; }
+#sg-modal-review .sg-window .modal-body { display: grid; gap: 24px; }
+#sg-modal-review .sg-window .modal-head { display:flex; justify-content:space-between; align-items:center; gap: 12px; }
+#sg-modal-review .sg-window :is(h4, p, dl, dd) { margin: 0; }
+#sg-modal-review .sg-window h4 { font: 500 12px/1.4 Inter, system-ui, sans-serif; color: var(--sg-fg); }
+#sg-modal-review .sg-window p { color: var(--sg-fg); }
+#sg-modal-review .sg-window :is(p[data-status],p[role="status"],p[data-message],.settings-description,p[data-midi-status]) { color: var(--sg-label); }
+#sg-modal-review .sg-window p:empty { display: none; }
+#sg-modal-review .sg-window .modal-actions { display:flex; flex-wrap:wrap; gap: 8px; align-items:center; justify-content:flex-end; }
+#sg-modal-review #seq-modal .modal-actions { justify-content:flex-start; }
+#sg-modal-review .sg-window :is(button,input,select) { font: inherit; }
+#sg-modal-review .sg-window button { border:0; border-radius:2px; min-height:28px; padding: 0 8px; color:var(--sg-fg); background:var(--sg-panel); cursor:pointer; }
+#sg-modal-review .sg-window button:not(:disabled):hover { background:var(--sg-hover); }
+#sg-modal-review .sg-window button:not(:disabled):active { background:var(--sg-fg); color:var(--sg-bg); }
+#sg-modal-review .sg-window :is(button,input,select):focus-visible { outline:1px solid var(--sg-label); outline-offset:2px; }
+#sg-modal-review .sg-window button:disabled { background:var(--sg-subtle); color:var(--sg-disabled); cursor:default; }
+#sg-modal-review .sg-window .sg-large { min-height:32px; padding-inline:16px; }
+#sg-modal-review .sg-window .primary { color:var(--sg-bg); background:var(--sg-fg); }
+#sg-modal-review .sg-window .primary:not(:disabled):hover { color:var(--sg-bg); background:color-mix(in oklch, var(--sg-fg), var(--sg-bg) 12%); }
+#sg-modal-review .sg-window :is(.secondary,.ghost,.sg-close,.settings-link-btn,.parameter-clear,.parameter-row-number) { background:transparent; }
+#sg-modal-review .sg-window .danger { box-shadow:inset 0 0 0 1px var(--sg-danger); color:var(--sg-danger); }
+#sg-modal-review .sg-window .sg-close { color:var(--sg-label); font-size:17px; width:24px; min-height:24px; padding:0; }
+#sg-modal-review .sg-window :is(.modal-grid,.sg-rows,.parameter-field,.rename-form) { display:grid; gap:8px; }
+#sg-modal-review .sg-window .modal-grid { grid-template-columns:repeat(auto-fit,minmax(min(150px,100%),1fr)); gap:16px; }
+#sg-modal-review .sg-window :is(.modal-grid label,.rename-form label,fieldset label:not(.switch-option)) { display:grid; gap:6px; }
+#sg-modal-review .sg-window :is(.label-text,legend,.sg-section) { color:var(--sg-label); font-size:10px; text-transform:uppercase; letter-spacing:.04em; }
+#sg-modal-review .sg-window :is(.switch-option,.trig-pitch-toggle) { display:flex; align-items:center; gap:8px; }
+#sg-modal-review .sg-window .switch-option .label-text { font-size:12px; text-transform:none; letter-spacing:0; color:var(--sg-fg); }
+#sg-modal-review .sg-window input[type=checkbox] { width:14px; height:14px; margin:0; accent-color:var(--sg-fg); }
+#sg-modal-review .sg-window :is(input:not([type=checkbox]),select) { background:var(--sg-field); border:0; border-radius:2px; color:var(--sg-fg); min-height:34px; padding:0 8px; width:100%; min-width:0; }
+#sg-modal-review .sg-window :is(input:not([type=checkbox]),select):disabled { color:var(--sg-disabled); }
+#sg-modal-review .sg-window select { background:var(--sg-subtle); }
+#sg-modal-review .sg-window select:hover:not(:disabled) { background:var(--sg-hover); }
+#sg-modal-review .sg-window fieldset { display:grid; gap:8px; border:1px solid var(--sg-border); border-radius:2px; padding:8px; margin:0; }
+#sg-modal-review .sg-window .color-options { display:flex; flex-wrap:wrap; gap:8px; }
+#sg-modal-review .sg-window.sg-color-picker { width:max-content; max-width:100%; }
+#sg-modal-review .sg-window.sg-color-picker .modal-body { gap:16px; }
+#sg-modal-review .sg-window button.sg-swatch { background:var(--swatch); width:28px; height:28px; }
+#sg-modal-review .sg-window button.sg-swatch[aria-pressed=true] { outline:1px solid var(--sg-fg); outline-offset:2px; }
+#sg-modal-review #parameter-settings { width:min(100%,376px); }
+#sg-modal-review .sg-window :is(.parameter-adapters,.sg-preview-chip-group) { display:flex; gap:8px; flex-wrap:wrap; }
+#sg-modal-review .sg-window .parameter-adapters button { border-radius:100px; background:var(--sg-subtle); }
+#sg-modal-review .sg-window .parameter-adapters button:not(:disabled):hover { background:var(--sg-hover); }
+#sg-modal-review .sg-window .parameter-adapters button[aria-pressed=true] { background:var(--sg-danger); color:var(--sg-bg); }
+#sg-modal-review .sg-window .parameter-assignment-list { display:grid; gap:4px; }
+#sg-modal-review .sg-window .parameter-assignment-row { display:grid; grid-template-columns:16px minmax(0,1fr) 24px; gap:8px; align-items:center; }
+#sg-modal-review .sg-window .select-wrap { position:relative; width:100%; }
+#sg-modal-review .sg-window .select-wrap.custom-select select { position:absolute; inset:0; opacity:0; pointer-events:none; }
+#sg-modal-review .sg-window .custom-select-trigger { width:100%; height:34px; padding:0 24px 0 8px; background:transparent; text-align:left; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+#sg-modal-review .sg-window .custom-select-trigger:not(:disabled):hover,
+#sg-modal-review .sg-window .is-open > .custom-select-trigger:not(:disabled) { background:var(--sg-hover); }
+#sg-modal-review .sg-window .custom-select-trigger:disabled { background:transparent; color:var(--sg-disabled); }
+#sg-modal-review .sg-window .select-caret { position:absolute; top:50%; right:8px; width:7px; height:7px; border:solid currentColor; border-width:0 1px 1px 0; transform:translateY(-70%) rotate(45deg); pointer-events:none; }
+#sg-modal-review .sg-window .is-open > .select-caret { transform:translateY(-25%) rotate(225deg); }
+#sg-modal-review .sg-window .custom-select-trigger:disabled ~ .select-caret { color:var(--sg-disabled); }
+#sg-modal-review .sg-window .custom-select-menu { display:none; position:absolute; top:calc(100% + 2px); left:0; z-index:20; width:100%; padding:8px; border-radius:2px; background:color-mix(in srgb,var(--sg-bg) 90%,transparent); backdrop-filter:blur(2px); box-shadow:0 4px 4px #0002; max-height:240px; overflow:auto; }
+#sg-modal-review .sg-window .is-open > .custom-select-menu { display:flex; flex-direction:column; }
+#sg-modal-review .sg-window .opens-up > .custom-select-menu { top:auto; bottom:calc(100% + 2px); }
+#sg-modal-review .sg-window .custom-select-option { display:block; width:100%; height:34px; background:transparent; text-align:left; text-overflow:ellipsis; white-space:nowrap; overflow:hidden; }
+#sg-modal-review .sg-window .custom-select-option.is-selected:not(:disabled) { background:var(--sg-fg); color:var(--sg-bg); }
+#sg-modal-review .sg-window .custom-select-search { flex:none; margin-bottom:4px; }
+#sg-modal-review .sg-window .custom-select-results { min-height:0; overflow:auto; }
+#sg-modal-review .sg-window .custom-select-no-results { padding:8px; color:var(--sg-label); }
+#sg-modal-review .sg-window .custom-select-group-label { padding:8px; color:var(--sg-label); }
+#sg-modal-review .sg-window .parameter-row-number { color:var(--sg-label); padding:0; text-align:left; }
+#sg-modal-review .sg-window .parameter-clear { font-size:16px; padding:0; }
+#sg-modal-review .sg-window .parameter-destination { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:end; gap:8px; }
+#sg-modal-review .sg-window .parameter-destination .icon-btn { width:32px; min-height:34px; background:transparent; color:var(--sg-label); font-size:16px; }
+#sg-modal-review .sg-window button.icon-btn-plain,
+#sg-modal-review .sg-window button.icon-btn-plain:is(:hover, :active, :focus-visible, :disabled) { background:transparent; }
+#sg-modal-review .sg-window button.icon-btn-plain { color:var(--sg-label); }
+#sg-modal-review .sg-window button.icon-btn-plain:disabled { color:var(--sg-muted); }
+#sg-modal-review .sg-window button.icon-btn-plain:not(:disabled):hover { color:var(--sg-fg); }
+#sg-modal-review .sg-window button.icon-btn-plain:not(:disabled):active { color:var(--sg-danger); }
+#sg-modal-review .sg-window button.icon-btn-plain:focus-visible { outline:none; text-shadow:0 0 3px var(--sg-fg); }
+#sg-modal-review #trig-editor fieldset { border:0; padding:0; }
+#sg-modal-review .sg-window .parameter-midi-options { color:var(--sg-label); }
+#sg-modal-review .sg-window .parameter-midi-options > :not(summary) { margin-top:8px; }
+#sg-modal-review .sg-window .parameter-settings-tools { display:flex; flex-wrap:wrap; gap:8px; }
+#sg-modal-review .sg-window .g2-parameter-values { display:grid; grid-template-columns:1fr auto; gap:4px 16px; }
+#sg-modal-review #settings-modal { position:relative; width:min(100%,704px); height:520px; }
+#sg-modal-review #settings-modal .modal-body { height:100%; }
+#sg-modal-review #settings-modal #settings-close { position:absolute; top:16px; right:16px; z-index:1; }
+#sg-modal-review #settings-modal .settings-layout { display:grid; grid-template-columns:136px minmax(0,1fr); grid-template-rows:minmax(0,1fr); gap:16px; min-height:0; }
+#sg-modal-review #settings-modal :is(.settings-sidebar,.settings-panel,.settings-tabs) { display:grid; gap:8px; align-content:start; }
+#sg-modal-review #settings-modal .settings-sidebar { border-right:1px solid var(--sg-border); padding-right:16px; grid-template-rows:auto 1fr auto; }
+#sg-modal-review #settings-modal .settings-sidebar-head { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:8px; }
+#sg-modal-review #settings-modal .settings-tab { background:transparent; text-align:left; }
+#sg-modal-review #settings-modal .settings-tab[aria-selected=true] { background:var(--sg-fg); color:var(--sg-bg); }
+#sg-modal-review #settings-modal .settings-panel > :is(label,.default-color-row,.toggle-row) { display:flex; gap:8px; align-items:center; flex-wrap:wrap; min-height:32px; }
+#sg-modal-review #settings-modal .settings-panel .select-wrap { margin-left:auto; width:min(100%,170px); }
+#sg-modal-review #settings-modal .adapter-card label { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,170px); align-items:center; gap:8px; }
+#sg-modal-review #settings-modal .adapter-card > button { justify-self:start; }
+#sg-modal-review #settings-modal .adapter-card input[type=number] { width:min(100%,72px); justify-self:end; }
+#sg-modal-review #settings-modal .settings-panel .toggle-group { margin-left:auto; display:flex; flex-wrap:wrap; gap:4px; }
+#sg-modal-review #settings-modal .settings-panel button[aria-pressed=true] { background:var(--sg-fg); color:var(--sg-bg); }
+#sg-modal-review #settings-modal .settings-content { display:grid; grid-template-rows:minmax(0,1fr) auto; gap:16px; min-height:0; }
+#sg-modal-review #settings-modal .settings-panels { overflow-y:auto; min-height:0; scrollbar-width:thin; }
+#sg-modal-review #settings-modal .settings-panel > h4 { padding-right:32px; }
+#sg-modal-review #settings-modal .settings-actions { border-top:1px solid var(--sg-border); padding-top:8px; }
+#sg-modal-review #settings-modal .default-color-row button { background:var(--sg-danger); min-width:36px; }
+#sg-modal-review .sg-menu-gallery { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(150px,100%),1fr)); gap:16px; }
+#sg-modal-review .sg-menu-gallery section { display:grid; gap:8px; align-content:start; }
+#sg-modal-review .sg-menu-options { display:grid; background:var(--sg-subtle); padding:8px; }
+#sg-modal-review .sg-menu-options button { background:transparent; text-align:left; min-height:34px; }
+#sg-modal-review .sg-menu-options button[aria-selected=true] { background:var(--sg-fg); color:var(--sg-bg); }
+@media (max-width: 510px) {
+  #sg-modal-review #settings-modal .settings-layout { grid-template-columns:1fr; grid-template-rows:auto minmax(0,1fr); }
+  #sg-modal-review #settings-modal .settings-sidebar { border-right:0; border-bottom:1px solid var(--sg-border); padding:0 0 8px; }
+  #sg-modal-review #settings-modal .settings-tabs { display:flex; flex-wrap:wrap; }
+}
+</style>
+<script>
+(() => {
+  const root = document.getElementById("sg-modal-review");
+  const source = root.querySelector(".sg-review-source").content;
+  const picker = root.querySelector(".sg-review-picker select");
+  const stage = root.querySelector(".sg-review-stage");
+  // Studio Grid custom-select implementation, copied from public/main.js for this standalone preview.
+  const customSelects = new Set();
+  const selectValueDescriptor = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value");
+
+  if (selectValueDescriptor && !HTMLSelectElement.prototype.__customSelectPatched) {
+    Object.defineProperty(HTMLSelectElement.prototype, "__customSelectPatched", {
+      value: true,
+      writable: false
+    });
+    Object.defineProperty(HTMLSelectElement.prototype, "value", {
+      get() {
+        return selectValueDescriptor.get.call(this);
+      },
+      set(val) {
+        selectValueDescriptor.set.call(this, val);
+        if (this.__customSelect) updateCustomSelect(this);
+      }
+    });
+  }
+
+  function getSelectLabel(select) {
+    const opt = select.selectedOptions && select.selectedOptions[0];
+    return opt ? opt.textContent.trim() : "";
+  }
+
+  function updateCustomSelect(select) {
+    const custom = select.__customSelect;
+    if (!custom) return;
+    const { trigger, menu } = custom;
+    trigger.textContent = getSelectLabel(select);
+    if (custom.fieldLabel) trigger.setAttribute("aria-label", [custom.fieldLabel, trigger.textContent].filter(Boolean).join(", "));
+    const options = Array.from(menu.querySelectorAll(".custom-select-option"));
+    options.forEach((btn) => {
+      const isSelected = btn.dataset.value === select.value;
+      btn.classList.toggle("is-selected", isSelected);
+      btn.setAttribute("aria-selected", isSelected ? "true" : "false");
+    });
+    trigger.disabled = select.disabled;
+  }
+
+  function filterCustomSelect({ search, listbox, noResults }) {
+    const terms = search.value.toLowerCase().trim().split(/\s+/).filter(Boolean);
+    let matches = 0;
+    for (const option of listbox.querySelectorAll(".custom-select-option")) {
+      option.hidden = terms.length > 0 && (!option.dataset.value ||
+        !terms.every((term) => option.dataset.search.includes(term)));
+      if (!option.hidden) matches++;
+    }
+    for (const group of listbox.querySelectorAll('[role="group"]')) {
+      group.hidden = !group.querySelector(".custom-select-option:not([hidden])");
+    }
+    noResults.hidden = matches > 0;
+    if (terms.length) listbox.scrollTop = 0;
+  }
+
+  function rebuildCustomSelect(select) {
+    const custom = select.__customSelect;
+    if (!custom) return;
+    const { listbox, search } = custom;
+    listbox.replaceChildren();
+    function appendOption(opt, container, groupLabel = "") {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "custom-select-option";
+      btn.textContent = opt.textContent;
+      btn.dataset.value = opt.value;
+      if (search) btn.dataset.search = `${groupLabel} ${opt.textContent}`.toLowerCase();
+      btn.setAttribute("role", "option");
+      btn.dataset.clickOnUp = "true";
+      if (opt.disabled || (opt.parentElement.tagName === "OPTGROUP" && opt.parentElement.disabled)) {
+        btn.disabled = true;
+        btn.setAttribute("aria-disabled", "true");
+      }
+      btn.onclick = () => {
+        if (select.disabled || btn.disabled) return;
+        select.value = opt.value;
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+        if (custom.menu.contains(document.activeElement) && !custom.trigger.disabled) custom.trigger.focus();
+        closeCustomSelect(select);
+      };
+      container.appendChild(btn);
+    }
+    for (const entry of select.children) {
+      if (entry.tagName === "OPTGROUP") {
+        const group = document.createElement("div");
+        group.setAttribute("role", "group");
+        group.setAttribute("aria-label", entry.label);
+        const heading = document.createElement("div");
+        heading.className = "custom-select-group-label";
+        heading.textContent = entry.label;
+        heading.setAttribute("aria-hidden", "true");
+        group.appendChild(heading);
+        for (const option of entry.children) appendOption(option, group, entry.label);
+        listbox.appendChild(group);
+      } else if (entry.tagName === "OPTION") {
+        appendOption(entry, listbox);
+      }
+    }
+    if (search) filterCustomSelect(custom);
+    updateCustomSelect(select);
+  }
+
+  function closeCustomSelect(select) {
+    const wrap = select.closest(".select-wrap");
+    if (!wrap) return;
+    wrap.classList.remove("is-open");
+    const custom = select.__customSelect;
+    if (custom) {
+      custom.trigger.setAttribute("aria-expanded", "false");
+      if (custom.search?.value) {
+        custom.search.value = "";
+        filterCustomSelect(custom);
+      }
+    }
+  }
+
+  function closeAllCustomSelects() {
+    customSelects.forEach((sel) => closeCustomSelect(sel));
+  }
+
+  function openCustomSelect(select) {
+    const wrap = select.closest(".select-wrap");
+    const custom = select.__customSelect;
+    if (!wrap || !custom) return;
+    closeAllCustomSelects();
+    wrap.classList.remove("opens-up");
+    wrap.classList.add("is-open");
+    custom.trigger.setAttribute("aria-expanded", "true");
+    custom.menu.style.minWidth = `${custom.trigger.offsetWidth}px`;
+    custom.menu.style.removeProperty("max-height");
+    const modal = wrap.closest(".modal");
+    const scrollParent = wrap.closest(".settings-panels") ||
+      (modal && getComputedStyle(modal).overflowY === "auto" ? modal : null);
+    const rect = custom.trigger.getBoundingClientRect();
+    const bounds = scrollParent?.getBoundingClientRect();
+    const above = rect.top - Math.max(0, bounds?.top ?? 0);
+    const below = Math.min(window.innerHeight, bounds?.bottom ?? window.innerHeight) - rect.bottom;
+    const menuHeight = custom.menu.getBoundingClientRect().height + 2;
+    const opensUp = menuHeight > below && above > below;
+    wrap.classList.toggle("opens-up", opensUp);
+    if (scrollParent && menuHeight > (opensUp ? above : below)) {
+      const scale = rect.height / custom.trigger.offsetHeight || 1;
+      custom.menu.style.maxHeight = `${Math.max(0, (opensUp ? above : below) / scale - 2)}px`;
+    }
+    if (custom.search) {
+      custom.listbox.scrollTop = 0;
+      custom.search.focus();
+      return;
+    }
+    const selected = custom.menu.querySelector(".custom-select-option.is-selected:not(:disabled)") ||
+      custom.menu.querySelector(".custom-select-option:not(:disabled)");
+    if (selected) selected.focus();
+  }
+
+  function toggleCustomSelect(select) {
+    const wrap = select.closest(".select-wrap");
+    if (!wrap || select.disabled) return;
+    if (wrap.classList.contains("is-open")) {
+      closeCustomSelect(select);
+    } else {
+      openCustomSelect(select);
+    }
+  }
+
+  function handleCustomSelectKeydown(e, select) {
+    if (select.disabled) return;
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      toggleCustomSelect(select);
+    } else if (e.key === "ArrowDown") {
+      e.preventDefault();
+      openCustomSelect(select);
+    } else if (e.key === "Escape") {
+      closeCustomSelect(select);
+    }
+  }
+
+  function handleCustomSelectMenuKeydown(e, select) {
+    const { search } = select.__customSelect;
+    const options = Array.from(e.currentTarget.querySelectorAll(".custom-select-option:not(:disabled):not([hidden])"));
+    const currentIndex = options.findIndex((el) => el === document.activeElement);
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      const next = options[Math.min(options.length - 1, currentIndex + 1)] || options[0];
+      if (next) next.focus();
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      if (search && currentIndex === 0) search.focus();
+      else (currentIndex < 0 && search ? options.at(-1) : options[Math.max(0, currentIndex - 1)])?.focus();
+    } else if (search && e.target === search && e.key === "Enter") {
+      e.preventDefault();
+      if (search.value.trim() && options.length === 1) options[0].click();
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeCustomSelect(select);
+      select.__customSelect?.trigger.focus();
+    }
+  }
+
+  function buildCustomSelect(select, { searchLabel } = {}) {
+    const wrap = select.closest(".select-wrap");
+    if (!wrap || wrap.classList.contains("custom-select")) return;
+    wrap.classList.add("custom-select");
+    const sizeClass = Array.from(select.classList).find((name) => name.startsWith("input-"));
+    if (sizeClass) wrap.classList.add(sizeClass);
+    const trigger = document.createElement("button");
+    trigger.type = "button";
+    trigger.className = "custom-select-trigger";
+    trigger.setAttribute("aria-haspopup", "listbox");
+    trigger.setAttribute("aria-expanded", "false");
+    const menu = document.createElement("div");
+    menu.className = "custom-select-menu";
+    let listbox = menu;
+    let search, noResults;
+    if (searchLabel) {
+      menu.classList.add("is-searchable");
+      search = document.createElement("input");
+      search.type = "search";
+      search.className = "custom-select-search";
+      search.placeholder = searchLabel;
+      search.setAttribute("aria-label", searchLabel);
+      search.autocomplete = "off";
+      search.spellcheck = false;
+      listbox = document.createElement("div");
+      listbox.className = "custom-select-results";
+      noResults = document.createElement("div");
+      noResults.className = "custom-select-no-results";
+      noResults.setAttribute("role", "status");
+      noResults.textContent = "No matching parameters";
+      menu.append(search, listbox, noResults);
+      search.addEventListener("input", () => filterCustomSelect(select.__customSelect));
+    }
+    listbox.setAttribute("role", "listbox");
+    wrap.appendChild(trigger);
+    wrap.appendChild(menu);
+    select.tabIndex = -1;
+    select.setAttribute("aria-hidden", "true");
+    const fieldLabel = select.getAttribute("aria-label") || select.closest("label")?.querySelector(".label-text")?.textContent.trim();
+    if (!wrap.querySelector(".select-caret")) {
+      const caret = document.createElement("i");
+      caret.className = "iconoir-nav-arrow-down select-caret";
+      caret.setAttribute("aria-hidden", "true");
+      wrap.appendChild(caret);
+    }
+    select.__customSelect = { trigger, menu, fieldLabel, listbox, search, noResults };
+    customSelects.add(select);
+    rebuildCustomSelect(select);
+    trigger.addEventListener("click", (e) => {
+      e.preventDefault();
+      toggleCustomSelect(select);
+    });
+    trigger.addEventListener("keydown", (e) => handleCustomSelectKeydown(e, select));
+    menu.addEventListener("keydown", (e) => handleCustomSelectMenuKeydown(e, select));
+    select.addEventListener("change", () => updateCustomSelect(select));
+    const observer = new MutationObserver((changes) => {
+      if (changes.every((change) => change.target === select && change.attributeName === "disabled")) updateCustomSelect(select);
+      else rebuildCustomSelect(select);
+    });
+    observer.observe(select, { childList: true, subtree: true, attributes: true, attributeFilter: ["disabled", "label"] });
+    select.__customSelect.observer = observer;
+  }
+  const colors = ["#ff786e", "#ffb39a", "#ffe09a", "#b6f2a6", "#9de6e8", "#a5c4ff", "#d1b8ff", "#ffb3d8"];
+  const colorNames = ["Coral", "Peach", "Sand", "Green", "Cyan", "Blue", "Lilac", "Pink"];
+  const sampleOptions = {
+    "#clock-out-port": ["None", "IAC Device 1", "Scarlett 18i6 USB"],
+    '[name="g1Input"]': ["Nord Modular PC In", "IAC Device 1"],
+    '[name="g1Output"]': ["Nord Modular PC Out", "Scarlett 18i6 USB"],
+    '[name="area"]': ["Voice", "FX"],
+    '[name="module"]': ["Filter 1", "Oscillator 1"],
+    '[name="variation"]': ["Variation 1", "Variation 2"],
+    '[name="parameter"]': ["Frequency", "Resonance"],
+    '[name="liveTrack"]': ["2 · Operator", "3 · Analog"],
+    '[aria-label="Execution condition"]': ["Probability", "Always", "Fill", "1:2"],
+    '[aria-label="Pitch change condition"]': ["Fill", "Always", "Probability"]
+  };
+  const make = (tag, text, className) => {
+    const node = document.createElement(tag);
+    if (text) node.textContent = text;
+    if (className) node.className = className;
+    return node;
+  };
+  const fillOptions = (select, values) => select.replaceChildren(...values.map(value => new Option(value)));
+  const activate = (group, active, attr) => group.forEach(button => button.setAttribute(attr, String(button === active)));
+  function fillParameters(win) {
+    const adapters = [...win.querySelectorAll("[data-adapter]")];
+    const fields = {midi: "[data-generic-lane]", live: "[data-live-track-field]", g1: "[data-g1-track]", g2: "[data-g2-track]"};
+    const values = {
+      midi: ["CC 9", "CC 74", "CC 71"],
+      live: ["Osc A Coarse", "Filter Freq", "Filter Res"],
+      g1: ["Cutoff", "Resonance", "Osc Pitch"],
+      g2: ["Frequency", "Resonance", "Pitch"]
+    };
+    const assignments = win.querySelector(".parameter-assignment-list");
+    function choose(adapter) {
+      activate(adapters, adapter, "aria-pressed");
+      for (const [key, selector] of Object.entries(fields)) win.querySelector(selector).hidden = key !== adapter.dataset.adapter;
+      assignments.replaceChildren();
+      for (let lane = 0; lane < 4; lane++) {
+        const row = make("div", "", "parameter-assignment-row");
+        const number = make("button", String(lane + 1), "parameter-row-number");
+        number.type = "button";
+        number.setAttribute("aria-label", `Lane ${lane + 1}`);
+        const select = make("select");
+        select.setAttribute("aria-label", `Lane ${lane + 1} parameter`);
+        fillOptions(select, ["Select a parameter", ...values[adapter.dataset.adapter]]);
+        select.selectedIndex = lane < 2 ? lane + 1 : 0;
+        const clear = make("button", "×", "parameter-clear icon-btn-plain");
+        clear.type = "button";
+        clear.setAttribute("aria-label", `Clear lane ${lane + 1}`);
+        clear.disabled = select.selectedIndex === 0;
+        select.addEventListener("change", () => { clear.disabled = select.selectedIndex === 0; });
+        clear.addEventListener("click", () => {
+          select.selectedIndex = 0;
+          updateCustomSelect(select);
+          clear.disabled = true;
+          select.__customSelect.trigger.focus();
+        });
+        const wrap = make("div", "", "select-wrap");
+        wrap.append(select);
+        row.append(number, wrap, clear);
+        assignments.append(row);
+        buildCustomSelect(select, { searchLabel: "Search parameters" });
+      }
+    }
+    for (const button of adapters) button.addEventListener("click", () => choose(button));
+    win.querySelector("[data-adapter=g1]").disabled = true;
+    choose(win.querySelector("[data-adapter=live]"));
+  }
+
+  function fillSettings(win) {
+    const tabs = [...win.querySelectorAll(".settings-tab")];
+    const panels = [...win.querySelectorAll(".settings-panel")];
+    const show = tab => {
+      activate(tabs, tab, "aria-selected");
+      panels.forEach(panel => { panel.hidden = panel.id !== tab.dataset.tab; });
+    };
+    for (const tab of tabs) tab.addEventListener("click", () => show(tab));
+    show(tabs[0]);
+    for (const group of win.querySelectorAll(".toggle-group")) {
+      const buttons = [...group.querySelectorAll("button")];
+      if (!buttons.length) continue;
+      activate(buttons, buttons[0], "aria-pressed");
+      buttons.forEach(button => button.addEventListener("click", () => activate(buttons, button, "aria-pressed")));
+    }
+    win.querySelector("#ni-bridge-setting").classList.remove("hidden");
+    win.querySelector("#ni-bridge-preview-setting").classList.remove("hidden");
+    win.querySelector("#g2-lock-lead").value = "48";
+    win.querySelector("[data-g1-connection]").textContent = "Disconnected";
+    win.querySelector("[data-g2-connection]").textContent = "Disconnected";
+    win.querySelector("[data-live-connection]").textContent = "Connected via Studio Grid Bridge";
+  }
+
+  function fillExample(id, win) {
+    for (const [selector, values] of Object.entries(sampleOptions)) {
+      const target = win.querySelector(selector);
+      if (target) fillOptions(target, values);
+    }
+    const copy = {
+      "#rename-input": "Operator",
+      "#dialog-message": "Close the current set without saving your changes?",
+      "[data-missing-adapters]": "Nord Modular G2 and Ableton Live are required for parameter locks in this set.",
+      "[data-live-target-detail]": "The saved Operator parameter is unavailable on the current Live track.",
+      '[name="test-value"]': "64"
+    };
+    for (const [selector, value] of Object.entries(copy)) {
+      const target = win.querySelector(selector);
+      if (target?.matches("input")) target.value = value;
+      else if (target) target.textContent = value;
+    }
+    if (id === "trig-editor") {
+      const pitch = win.querySelector("[name=pitchEnabled]");
+      const pitchFields = win.querySelector("[data-pitch]");
+      const condition = win.querySelector("[data-gate] select");
+      const probability = win.querySelector("[data-gate] [data-probability]");
+      const sync = () => {
+        pitchFields.hidden = !pitch.checked;
+        probability.hidden = condition.value !== "Probability";
+      };
+      pitch.checked = true;
+      probability.querySelector("input").value = "75";
+      pitch.addEventListener("change", sync);
+      condition.addEventListener("change", sync);
+      sync();
+    }
+    if (id === "parameter-settings") fillParameters(win);
+    if (id === "settings-modal") fillSettings(win);
+    if (id === "g2-browser") {
+      const list = win.querySelector("dl");
+      for (const [label, value] of [["Frequency", "64"], ["Resonance", "36"]]) list.append(make("dt", label), make("dd", value));
+    }
+    if (id === "td3-sysex-import") {
+      win.querySelector("h4").textContent = "Import from TD-3";
+      win.querySelector("#td3-sysex-confirm").textContent = "Read pattern";
+    }
+    if (id === "dialog-modal") {
+      win.querySelector("h4").textContent = "Discard changes?";
+      win.querySelector("#dialog-ok").textContent = "Discard changes";
+    }
+    for (const colorOptions of win.querySelectorAll(".color-options")) {
+      const swatches = colors.map((color, i) => {
+        const button = make("button", "", "sg-swatch");
+        button.style.setProperty("--swatch", color);
+        button.setAttribute("aria-label", colorNames[i]);
+        return button;
+      });
+      if (id === "default-color-modal") {
+        const white = make("button", "", "sg-swatch");
+        white.style.setProperty("--swatch", "var(--sg-fg)");
+        white.setAttribute("aria-label", "Main white");
+        const multicolor = make("button", "", "sg-swatch");
+        multicolor.style.setProperty("--swatch", `linear-gradient(90deg, ${colors.join(", ")})`);
+        multicolor.setAttribute("aria-label", "Multicolor");
+        swatches.unshift(white, multicolor);
+      }
+      activate(swatches, swatches[0], "aria-pressed");
+      swatches.forEach(button => button.addEventListener("click", () => activate(swatches, button, "aria-pressed")));
+      colorOptions.append(...swatches);
+    }
+  }
+
+  function componentExample(win) {
+    const layout = make("div", "", "modal-body");
+    layout.append(make("h4", "Buttons and choices"));
+    for (const [label, examples] of [
+      ["Buttons", [["Save", "primary"], ["Test & Restore", "sg-large"], ["Cancel", "secondary"], ["Clear Pattern", "danger"], ["Unavailable", ""]]],
+      ["Adapter choices", [["Generic MIDI", ""], ["Ableton Live", ""], ["Nord G1", ""], ["Nord G2", ""]]]
+    ]) {
+      const group = make("section", "", "sg-rows");
+      group.append(make("div", label, "sg-section"));
+      const row = make("div", "", "sg-preview-chip-group");
+      const buttons = examples.map(([text, cls]) => make("button", text, cls));
+      if (label === "Adapter choices") {
+        row.classList.add("parameter-adapters");
+        activate(buttons, buttons[1], "aria-pressed");
+        buttons.forEach(button => button.addEventListener("click", () => activate(buttons, button, "aria-pressed")));
+      }
+      buttons.at(-1 - (label === "Adapter choices" ? 1 : 0)).disabled = true;
+      row.append(...buttons);
+      group.append(row);
+      layout.append(group);
+    }
+    const group = make("section", "", "sg-rows");
+    group.append(make("div", "Searchable dropdown", "sg-section"));
+    const wrap = make("div", "", "select-wrap");
+    const select = make("select");
+    select.setAttribute("aria-label", "Parameter");
+    fillOptions(select, ["Osc A Coarse", "Osc A Fine", "Filter Freq", "Filter Res"]);
+    wrap.append(select);
+    buildCustomSelect(select, { searchLabel: "Search parameters" });
+    group.append(wrap);
+    layout.append(group);
+    win.append(layout);
+  }
+
+  function menuExample(win) {
+    const gallery = make("div", "", "sg-menu-gallery");
+    for (const [id,label] of [["note-menu","Note"],["parameter-step-menu","Parameter step"],["device-menu","Device"],["pattern-length-menu","Pattern length"]]) {
+      const section = make("section");
+      const menu = source.getElementById(id).cloneNode(true);
+      menu.className = "sg-menu-options";
+      menu.hidden = false;
+      section.append(make("h4", label), menu);
+      gallery.append(section);
+    }
+    win.append(gallery);
+  }
+
+  function render() {
+    for (const select of customSelects) select.__customSelect.observer.disconnect();
+    customSelects.clear();
+    const id = picker.value;
+    const win = make("section", "", "sg-window");
+    win.id = id;
+    if (id === "color-modal" || id === "default-color-modal") win.classList.add("sg-color-picker");
+    win.setAttribute("aria-label", picker.selectedOptions[0].textContent);
+    if (id === "component-states") componentExample(win);
+    else if (id === "menu-states") menuExample(win);
+    else {
+      const original = source.getElementById(id === "td3-sysex-import" ? "td3-sysex-modal" : id);
+      win.append(...original.cloneNode(true).children);
+      for (const button of win.querySelectorAll("button")) {
+        if (button.textContent.trim() === "×" || (button.matches("[data-close]") && !button.textContent.trim())) {
+          button.classList.add("sg-close");
+          button.textContent = "×";
+        }
+        if (button.matches("[data-live-refresh],[data-g1-refresh]")) button.textContent = "↻";
+        if (button.id === "g2-open-browser") button.textContent = "⌕";
+        if (button.classList.contains("large")) button.classList.add("sg-large");
+        button.type = "button";
+      }
+      for (const caret of win.querySelectorAll(".select-caret")) caret.remove();
+      fillExample(id, win);
+      for (const select of win.querySelectorAll("select")) {
+        if (select.closest("[hidden]") && !select.closest(".parameter-destination,.settings-panel,[data-pitch]")) continue;
+        if (!select.closest(".select-wrap")) {
+          const wrap = make("div", "", "select-wrap");
+          select.before(wrap);
+          wrap.append(select);
+        }
+        buildCustomSelect(select);
+      }
+      win.addEventListener("submit", event => event.preventDefault());
+    }
+    stage.replaceChildren(win);
+  }
+  root.addEventListener("click", event => {
+    if (!event.target.closest(".select-wrap.custom-select")) closeAllCustomSelects();
+  });
+  picker.addEventListener("change", render);
+  render();
+})();
+</script>

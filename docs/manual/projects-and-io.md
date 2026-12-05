@@ -8,7 +8,7 @@
 ## Project Save/Load
 - Export saves the full snapshot as `.studiogrid` via `/api/export`.
 - Import accepts `.json`, `.studiogrid`, and `.sgridset`.
-- New project can preserve selected metadata (device names, MIDI settings).
+- MIDI routes are saved with the set. A new set starts with no MIDI outputs unless you select **Keep MIDI settings**.
 - Auto-load last project is available in settings.
 
 ## Config Persistence

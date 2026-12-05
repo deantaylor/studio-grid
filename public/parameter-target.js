@@ -15,6 +15,26 @@ export function parameterValue(lane, raw) {
   return lane?.native ? Math.max(lane.native.min, Math.min(lane.native.max, Math.round(raw))) : ccValue(raw);
 }
 
+export function liveValueFromLock(value, { min, max, quantized }) {
+  const native = min + (max - min) * value / 127;
+  return quantized ? Math.max(min, Math.min(max, Math.round(native))) : native;
+}
+
+export function formatParameterValue(lane, value, { baseline = false } = {}) {
+  if (!Number.isFinite(value)) return "—";
+  const live = lane?.adapter === "live" ? lane.live : null;
+  if (live && [live.value, live.min, live.max].every(Number.isFinite)) {
+    const native = baseline ? live.value : liveValueFromLock(value, live);
+    if (live.display && Math.abs(native - live.value) <= Math.max(0.000001, Math.abs(live.value) * 0.000001)) {
+      const hz = Number(/^([+-]?\d+(?:\.\d+)?)\s*Hz$/i.exec(live.display)?.[1]);
+      if (Math.abs(hz) >= 1000) return `${Number((hz / 1000).toPrecision(3))}\u202fkHz`;
+      return live.display.replace(/\s+(?=(?:%|[kM]?Hz|ms|dB|s)$)/u, "\u202f");
+    }
+    return String(Number(native.toPrecision(4)));
+  }
+  return String(Math.round(value));
+}
+
 export function normalizeNativeLane(raw, adapter = "g2") {
   const native = raw?.native;
   if (adapter === "live") {
