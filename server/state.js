@@ -2755,7 +2755,7 @@ export class SGridState {
       : (isNoteOn && !!step?.accent);
     const slideProp = seqType === "mdtonal" ? "mdSlide" : "slide";
     const canSlide = seqType === "mono" || seqType === "mdtonal";
-    const canAccent = seqType !== "cc" && seqType !== "drum";
+    const canAccent = seqType !== "cc";
     const noteSlide = seqType === "poly"
       ? (!!step?.noteSlides?.[degree] || (!step?.noteSlides && step?.slide && degree === (step.degree || 0)))
       : !!step?.[slideProp];
