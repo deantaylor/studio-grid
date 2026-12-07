@@ -5517,7 +5517,9 @@ function applyTrackActivity(mask) {
 }
 
 function renderTabs({ force = false } = {}) {
-  patternRow?.style.setProperty("--pattern-cue", getDeviceDisplayColor(currentPage));
+  const trackColor = getDeviceDisplayColor(currentPage);
+  patternRow?.style.setProperty("--pattern-cue", trackColor);
+  barRow?.style.setProperty("--playing-bar-color", trackColor);
   const nextKey = buildTabsRenderKey();
   if (!force && nextKey === lastTabsRenderKey) return;
   lastTabsRenderKey = nextKey;

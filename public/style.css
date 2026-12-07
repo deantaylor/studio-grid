@@ -1603,16 +1603,17 @@ canvas#grid.chain-dragging {
 .bar-row .bar-btn:not(:disabled):hover {
   background: var(--overlay-strong);
 }
-.bar-row .bar-btn.playing,
 .bar-row .bar-btn.active {
   background: var(--led-14);
 }
-.bar-numbers:has(.playing) .bar-btn.active:not(.playing):not(:disabled) {
-  background: var(--overlay-strong);
-}
-.bar-row .bar-btn.playing.flash,
 .bar-row .bar-btn.active:not(:disabled):hover {
   background: var(--fg);
+}
+.bar-row .bar-btn.playing:not(:disabled) {
+  background: var(--playing-bar-color);
+}
+.bar-row .bar-btn.playing.flash:not(:disabled) {
+  background: color-mix(in oklch, var(--playing-bar-color), var(--fg) 30%);
 }
 .bar-row .bar-btn:disabled {
   background: var(--control-subtle);
