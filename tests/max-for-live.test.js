@@ -8,10 +8,14 @@ import { MaxForLiveBridge } from "../server/max-for-live.js";
 
 const deviceFolder = new URL("../bridges/max-for-live/", import.meta.url);
 
-test("the Max patch uses the host's default project context and passes MIDI through", async () => {
-  const { patcher } = JSON.parse(await readFile(new URL("Studio Grid Bridge.maxpat", deviceFolder), "utf8"));
-  assert.equal(Object.hasOwn(patcher, "project"), false);
-  assert.ok(patcher.lines.some(({ patchline }) => patchline.source[0] === "midi-in" && patchline.destination[0] === "midi-out"));
+test("the distributed Max device connects its Live and Node scripts", async () => {
+  const device = await readFile(new URL("studiogrid_bridge.amxd", deviceFolder));
+  assert.equal(device.toString("ascii", 0, 4), "ampf");
+  const patchStart = device.indexOf("{\n");
+  const patchEnd = device.indexOf(0, patchStart);
+  assert.ok(patchStart > 0 && patchEnd > patchStart);
+  const { patcher } = JSON.parse(device.toString("utf8", patchStart, patchEnd));
+  assert.ok(patcher.lines.some(({ patchline }) => patchline.source[0] === "live" && patchline.destination[0] === "node"));
   for (const [id, name] of [["live", "studio-grid-live.js"], ["node", "studio-grid-network.js"]]) {
     const { box } = patcher.boxes.find((entry) => entry.box.id === id);
     assert.ok(box.text.includes(name));

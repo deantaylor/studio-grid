@@ -86,6 +86,9 @@ jobs:
       - build-win
 
     steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
       - name: Download macOS artifacts
         uses: actions/download-artifact@v4
         with:
@@ -110,8 +113,10 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
           tag_name: ${{ github.ref_name }}
           prerelease: true
+          body_path: docs/beta-install.md
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |
             release-assets/mac/**/*.dmg
             release-assets/win/*.exe
+            bridges/max-for-live/studiogrid_bridge.amxd
