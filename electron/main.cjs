@@ -16,12 +16,10 @@ app.commandLine.appendSwitch("disable-renderer-backgrounding");
 
 let chosenPort = 3000;
 let httpServer = null;
-let serialRef = null;
-let startServerFn = null;
-let isQuitting = false;
 let allowQuit = false;
 let rendererDirty = false;
 let cleaningUp = false;
+let cleanupComplete = false;
 const niSettings = createNiSettings(app, (status) => {
   for (const window of BrowserWindow.getAllWindows()) window.webContents.send("ni-bridge-status", status);
 });
@@ -29,7 +27,6 @@ const niServerUrl = () => `ws://127.0.0.1:${chosenPort}`;
 let playbackBlocker = null;
 let pauseLedOutput = () => {};
 let disconnectNordG2 = () => {};
-const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const BASE_WIDTH = 1080;
 const BASE_HEIGHT = 690;
 const WINDOW_BACKGROUND = "#151515";
@@ -206,17 +203,14 @@ function requestRendererSave(win) {
 }
 
 async function ensureServer() {
-  if (startServerFn && httpServer) return;
   // Import the ESM server module from CommonJS.
   const mod = await import(pathToFileURL(path.join(__dirname, "..", "server", "index.js")));
-  startServerFn = mod.startServer;
-  serialRef = mod.serial;
-  pauseLedOutput = mod.pauseLEDOutput || (() => {});
+  pauseLedOutput = mod.pauseLEDOutput;
   disconnectNordG2 = mod.disconnectNordG2;
 
   chosenPort = await findFreePort(3000);
   process.env.PORT = String(chosenPort);
-  httpServer = await startServerFn(chosenPort, { onTransportChange: keepPlaybackActive });
+  httpServer = await mod.startServer(chosenPort, { onTransportChange: keepPlaybackActive });
 }
 
 function keepPlaybackActive(running) {
@@ -277,7 +271,7 @@ function createWindow() {
   };
 
   win.on("close", (e) => {
-    if (allowQuit || isQuitting) return;
+    if (allowQuit) return;
     e.preventDefault();
     const hasChanges = rendererDirty;
     const buttons = hasChanges ? ["Cancel", "Save and Quit", "Quit"] : ["Cancel", "Quit"];
@@ -327,14 +321,16 @@ function createWindow() {
   win.loadURL(`http://localhost:${chosenPort}`);
 }
 
-app.whenReady().then(async () => {
+const startup = app.whenReady().then(async () => {
   await ensureServer();
+  if (cleaningUp) return;
   Menu.setApplicationMenu(buildAppMenu());
   await niSettings.start(niServerUrl());
+  if (cleaningUp) return;
   createWindow();
 
   app.on("activate", () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    if (!cleaningUp && BrowserWindow.getAllWindows().length === 0) createWindow();
   });
 });
 
@@ -394,33 +390,30 @@ ipcMain.handle("save-set", async (_event, payload) => {
   return { filename: name, path: targetPath };
 });
 
-async function cleanupAndQuit() {
-  if (cleaningUp) return;
-  cleaningUp = true;
-  await niSettings.stop();
-  await disconnectNordG2();
+async function cleanup() {
+  if (app.isReady()) await startup.catch(() => {});
+  const results = await Promise.allSettled([niSettings.stop(), Promise.resolve().then(() => disconnectNordG2())]);
+  for (const result of results) {
+    if (result.status === "rejected") console.error("Hardware bridge shutdown failed:", result.reason);
+  }
   keepPlaybackActive(false);
   try {
     pauseLedOutput(true);
-    serialRef?.clearAll?.();
-  } catch (e) {
-    // ignore
+  } finally {
+    httpServer?.close();
   }
-  if (httpServer) {
-    try {
-      httpServer.close();
-    } catch (e) {
-      // ignore
-    }
-  }
-  try {
-    serialRef?.clearAll?.();
-  } catch (e) {
-    // ignore
-  }
-  app.quit();
 }
 
-app.on("window-all-closed", async () => {
-  await cleanupAndQuit();
+app.on("window-all-closed", () => app.quit());
+
+// Cmd+Q reaches will-quit directly after closing the window.
+app.on("will-quit", (event) => {
+  if (cleanupComplete) return;
+  event.preventDefault();
+  if (cleaningUp) return;
+  cleaningUp = true;
+  void cleanup().catch((error) => console.error("Studio Grid shutdown failed:", error)).finally(() => {
+    cleanupComplete = true;
+    app.quit();
+  });
 });
