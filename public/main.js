@@ -5066,7 +5066,7 @@ function updateSetTitle(name) {
   const preferred = currentSetFilename ? displaySetName(currentSetFilename) : name;
   const safe = String(preferred || "default").trim() || "default";
   const display = safe.toLowerCase() === "default" ? "Untitled" : safe;
-  document.title = `studio:grid — ${display}`;
+  document.title = `studiogrid — ${display}`;
 }
 
 function deriveSetNameFromFilename(filename) {

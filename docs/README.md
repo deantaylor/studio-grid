@@ -1,4 +1,4 @@
-# studio:grid docs
+# studiogrid docs
 
 This folder contains internal technical docs and standards for the repo.
 

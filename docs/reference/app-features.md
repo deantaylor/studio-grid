@@ -1,4 +1,4 @@
-# studio:grid feature guide (with file ownership)
+# studiogrid feature guide (with file ownership)
 
 This document explains how the app works and maps each feature to the file(s) responsible.
 It complements `AGENTS.md` (code map) and `README.md` (user manual).

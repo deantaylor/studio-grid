@@ -1,7 +1,7 @@
 # Getting Started
 
 ## Overview
-`studio:grid` is a grid-based multi-sequencer and composer for monome grids (or without).
+studiogrid is a MIDI step sequencer for the desktop and Monome grids.
 
 - Each set has up to 8 devices/pages.
 - Each page has 8 patterns.
@@ -13,7 +13,7 @@
 - WebMIDI-capable browser (Chrome/Chromium) or Electron app
 - OS-visible MIDI destinations
 
-## Starting Studio Grid
+## Starting studiogrid
 
 Open the desktop app or run the browser version from the source checkout. See [Development and builds](development.md) for commands and dependencies.
 

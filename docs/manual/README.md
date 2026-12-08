@@ -1,4 +1,4 @@
-# studio:grid manual
+# studiogrid manual
 
 - [Getting started](getting-started.md)
 - [Sequencing](sequencing.md)
