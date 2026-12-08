@@ -1,2 +1,5 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# Keep standalone UI prototypes in the repository only.
+/work export-ignore

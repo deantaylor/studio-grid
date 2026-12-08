@@ -3,7 +3,7 @@
   "name": "studio-grid",
   "productName": "studio-grid",
   "description": "multi-sequencer and composer for monome devices (and not).",
-  "version": "0.1.2-beta.13",
+  "version": "0.1.2-beta.14",
   "type": "module",
   "private": true,
   "license": "GPL-3.0-or-later",
@@ -40,17 +40,20 @@
     "icon": "assets/icon.png",
     "asar": true,
     "files": [
-      "electron/**/*",
+      "electron/main.cjs",
+      "electron/ni-settings.cjs",
+      "electron/preload.cjs",
       "server/**/*",
       "public/**/*",
-      "fixtures/**/*",
-      "node_modules/**/*",
+      "fixtures/td3/example.seq",
       "package.json",
       "LICENSE",
-      "NOTICE",
-      "bridges/ni/bridge.mjs"
+      "NOTICE"
     ],
     "mac": {
+      "files": [
+        "bridges/ni/bridge.mjs"
+      ],
       "target": [
         "dmg",
         "zip"
