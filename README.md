@@ -13,7 +13,7 @@ studiogrid is a MIDI step sequencer for hardware synths, drum machines, and soft
 3. **Enter steps.** Select **Pattern 1** below the grid and click cells to add notes or drum hits. Columns are steps and rows are pitches or drum sounds. Click an active cell again to clear it.
 4. **Play and save.** Press **Play** to hear the pattern. Use **Save set** in the top bar to save your patterns and MIDI routes as a `.studiogrid` file. Use **Load set** to reopen it.
 
-**Machinedrum setup for MDTonal.** If incoming MIDI notes launch patterns on the Machinedrum, open **Control → Map Editor** in the Global setup you use and clear the **PAT A–H** assignments for those notes. You can configure this in any Global setup. [Elektron Machinedrum manual](https://www.elektron.se/wp-content/uploads/2024/09/machinedrum_manual_OS1.63.pdf#page=67)
+**Machinedrum setup for MDTonal.** If incoming MIDI notes launch patterns on the Machinedrum, open **Control → Map Editor** in the Global setup you use and clear the **PAT A–H** assignments for those notes. You can configure this in any Global setup. [Elektron Machinedrum manual](https://www.elektron.se/media/2024/09/machinedrum_manual_OS1.63_1.pdf)
 
 ## Basic manual
 
