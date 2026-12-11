@@ -243,6 +243,47 @@ test("Max for Live lanes play all assignments, learn manual changes, restore exa
   assert.equal(reopened.parameterConfig().tracks[1].lanes[0].inactive, true);
 });
 
+test("Live drops expired locks and stale slide samples while a bridge reply is delayed", async () => {
+  const state = new SGridState();
+  state.setParameterDevice(1, "live", 0, { index: 0, name: "Bass" });
+  assert.equal(state.setParameterAssignment(1, 0, {
+    id: "cutoff", native: { device: 0, deviceName: "Filter", parameter: 0, parameterName: "Cutoff" }
+  }), null);
+  const trace = [];
+  const writes = [];
+  let now = 100;
+  const controller = new AbletonPlayback({
+    now: () => now,
+    changed() {},
+    status() {},
+    trace: (stage, fields) => trace.push({ stage, ...fields }),
+    open: () => ({
+      connect: async () => "2",
+      tracks: async () => [{ index: 0, name: "Bass" }],
+      deviceNames: async () => ["Filter"],
+      parameterDetails: async () => ({ name: "Cutoff", min: 0, max: 127, value: 64 }),
+      listenParameter: () => true,
+      setParameter: (_address, value, complete) => (writes.push({ value, complete }), true)
+    })
+  });
+  await controller.poll(state.parameterConfig());
+  const lane = controller.enrich(state.parameterConfig()).tracks[1].lanes[0];
+  const write = (value, kind, deadline) => controller.write(lane, value, {
+    kind, ...(deadline != null && { noteDeadline: true, targetAtMs: performance.timeOrigin + deadline })
+  });
+  assert.equal(write(20, "intermediate"), true);
+  assert.equal(write(25, "intermediate"), false);
+  assert.equal(write(40, "boundary", 110), true);
+  assert.equal(write(50, "boundary", 120), false);
+  now = 126;
+  writes.forEach(({ complete }) => complete());
+  assert.equal(write(50, "boundary", 120), false);
+  assert.equal(write(60, "boundary", 140), true);
+  assert.deepEqual(writes.map(({ value }) => value), [20, 40, 60]);
+  assert.deepEqual(trace.filter(({ stage }) => stage === "live-write-skipped").map(({ reason }) => reason),
+    ["parameter-write-in-flight", "parameter-write-in-flight", "note-deadline-passed"]);
+});
+
 test("Operator Pe Peak lock feedback leaves the default intact when Live truncates its value", async () => {
   const state = new SGridState();
   state.setParameterDevice(2, "live", 0, { index: 12, name: "13-Operator" });

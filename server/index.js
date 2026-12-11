@@ -29,6 +29,7 @@ import { NordG2ParameterAdapter } from "./nord-g2-parameter.js";
 import { SGridState } from "./state.js";
 import { niControlCommand, niSurfaceSnapshot } from "./ni-surface.js";
 import { AbletonPlayback } from "./ableton-playback.js";
+import { MaxForLiveBridge } from "./max-for-live.js";
 import { linkBeatAtTime, linkTimeAtBeat, nextLinkBoundary, sampleLinkClock } from "./link-clock.js";
 
 const require = createRequire(import.meta.url);
@@ -100,6 +101,7 @@ const localNordClients = new WeakSet();
 const lockTraceClients = new Set();
 const lockTrace = new LockTrace((records, dropped) => writeLockTrace(records, dropped, "server"), { limit: 1024 });
 let lockTraceDropped = 0;
+let onLockTrace;
 
 function writeLockTrace(records, dropped, source) {
   if (process.stdout.writableNeedDrain) {
@@ -116,10 +118,13 @@ function writeLockTrace(records, dropped, source) {
 }
 
 function traceLock(stage, fields) {
+  onLockTrace?.(stage, fields);
   if (lockTraceClients.size) lockTrace.record(stage, fields);
 }
 const liveBrowsers = new Map();
+let liveBridgePort;
 const abletonPlayback = new AbletonPlayback({
+  open: (options) => new MaxForLiveBridge({ ...options, port: liveBridgePort }),
   trace: traceLock,
   catalogChanged: () => {
     for (const [ws, browser] of liveBrowsers) {
@@ -349,6 +354,19 @@ export function disconnectNordG2(error) {
     if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ type: "g2_disconnected", error }));
   })().finally(() => { nordG2Disconnection = null; });
   return nordG2Disconnection;
+}
+
+export async function readConnectedNordG2Patches(slots) {
+  if (nordG2Watch) await nordG2Watch;
+  if (!nordG2Permission || nordG2Operation || !nordG2Connection.connected) {
+    throw new Error("Connect the Nord G2 and wait for the current editor request to finish.");
+  }
+  return nordG2Playback.runExclusive(async (usb) => {
+    const adapter = new NordG2ParameterAdapter(usb);
+    const patches = new Map();
+    for (const slot of slots) patches.set(slot, await adapter.discover(slot));
+    return patches;
+  }, { background: true });
 }
 
 function watchNordG2Slots() {
@@ -2905,10 +2923,10 @@ function pushPatternControllerFrames() {
   }
 }
 
-setInterval(() => {
+function publishPendingFrame() {
   // Edits and animations can enqueue frames during lookahead. Publish them at the pulse with the playhead.
   if (!preparedStep || performance.timeOrigin + performance.now() > preparedStep.clock.atMs + STEP_LOOKAHEAD_MS) frameTick();
-}, FRAME_INTERVAL_MS);
+}
 setInterval(pushNiSurface, 33).unref();
 
 function pauseLEDOutput(flag = true) {
@@ -2943,9 +2961,14 @@ function midiInputsList() {
 
 export function startServer(port = PORT, options = {}) {
   onTransportChange = options.onTransportChange;
-  return new Promise((resolve) => {
-    server.listen(port, () => {
-      console.log(`sgrid web listening on http://localhost:${port}`);
+  liveBridgePort = options.liveBridgePort;
+  onLockTrace = options.onLockTrace;
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(port, options.host, () => {
+      server.off("error", reject);
+      if (!options.quiet) console.log(`sgrid web listening on http://localhost:${server.address().port}`);
+      const frame = setInterval(publishPendingFrame, FRAME_INTERVAL_MS);
       const poll = setInterval(watchNordG2Slots, 15);
       poll.unref();
       const sample = setInterval(runNativeParameterSteps, 5);
@@ -2955,6 +2978,9 @@ export function startServer(port = PORT, options = {}) {
       }, 300);
       pollLive.unref();
       server.once("close", () => {
+        onLockTrace = undefined;
+        clearInterval(frame);
+        manageLedAnimation(true);
         clearInterval(poll);
         clearInterval(sample);
         clearInterval(pollLive);
@@ -2966,7 +2992,7 @@ export function startServer(port = PORT, options = {}) {
         abletonPlayback.disconnect();
         void disconnectNordG2();
       });
-      serial.start();
+      if (options.serialosc !== false) serial.start();
       resolve(server);
     });
   });

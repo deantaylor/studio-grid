@@ -94,6 +94,65 @@ When Studio Grid detects that a saved target was removed, moved, or renamed, it 
 
 From a source checkout, run `npm start | tee /tmp/studio-grid-locks.log` and open `http://localhost:3000/?lockTrace` in a Web MIDI-capable browser. Use one Studio Grid output window. Play the test pattern, stop, and run `node tests/manual/summarize-lock-trace.mjs /tmp/studio-grid-locks.log`. The summary reports the last G2 write per paired note, late sends, incomplete G2 batches, p50, p95 and p99 timing differences, and peak MIDI bytes scheduled in any 10 ms window per port. Renderer and server trace records use the host's monotonic clock with a common time origin. `midi-submit` reports Web MIDI submission and its timestamp. G2 and OSC completion records report host transport completion. Feedback can corroborate an update, while the audio recording establishes when it took effect.
 
+### Repeatable G2 and Live regression checks
+
+Run `npm run test:locks:e2e` to start an isolated Studio Grid server and play test sets over its normal WebSocket connection. The runner simulates the G2 USB helper and runs the Max for Live bridge scripts against a simulated Live API. It tests four lanes per adapter simultaneously at 120 and 180 BPM, verifies device values against scheduled note attacks, checks lock-only slides and restores defaults on Stop. It also reloads the same assignments between runs. It uses local sockets and requires no hardware, DAW, browser, or manual capture. The normal CI test command and `npm run test:locks` also run this check.
+
+### Parameter lock load tests
+
+The load runner sends four new lock values on every sixteenth note on up to eight tracks. It reports late, missing, and incorrect values against the scheduled note deadlines, along with p50, p95, p99, and worst-case timing. The default profile sends 1,024 locks at 240 BPM. Live runs also collect parameter observer feedback and query the final and restored values. Simulated G2 runs measure when the helper applies each value and read back the patch after Stop. Exit code 1 means a timing, delivery, or restoration check failed. Exit code 2 means the run could not complete.
+
+```sh
+npm run --silent locks:load
+npm run --silent locks:load -- --adapter live --latency-ms 80
+npm run --silent locks:load -- --adapter g2 --tracks 8 --bpm 240
+```
+
+To run against a real Live Set, open it with Studio Grid Bridge active and pass `--live-targets` with a JSON array containing one entry per Studio Grid track. Each entry names a Live track, its device, and four writable parameters. Use a test Set because it receives temporary parameter changes. The runner reads the original values and verifies restoration on Stop. Choose parameters that can represent a different value on every test step.
+
+```json
+[{"track":"Load Test","device":"Test Rack","parameters":["Macro 1","Macro 2","Macro 3","Macro 4"]}]
+```
+
+```sh
+npm run --silent locks:load -- --live-targets /tmp/live-targets.json --tracks 1 --lead-ms 40
+```
+
+On real Live runs, timing measures when feedback reaches Studio Grid's normal Live parameter observer. The report also shows time from submitting a write to receiving the batch reply and time from submitting it to receiving its matching observer feedback. The runner uses scheduled note deadlines as its reference and sends no MIDI notes to Live. Actual audio onset timing requires an audio measurement.
+
+For a physical G2, build the macOS helper with `npm run g2:build` and pass `--g2-targets`. The JSON contains one entry per sequencer track. Number the slots A through D from 0 to 3, and specify four `[area, module ID, parameter index]` addresses per entry. Use test patches because the runner temporarily writes their current variation. Each address needs a known native range with enough distinct values for the requested steps.
+
+```json
+[{"slot":0,"parameters":[[1,7,1],[1,7,2],[1,7,3],[1,7,4]]}]
+```
+
+```sh
+npm run --silent locks:load -- --adapter g2 --g2-targets /tmp/g2-targets.json --tracks 1 --bpm 120
+```
+
+The G2 sends no acknowledgement for an individual parameter write. The report compares USB completion times with scheduled note deadlines, checks the final values by reading the patches, and verifies restoration with a fresh USB connection. It sends no MIDI notes to the G2.
+
+### Manual hardware traces
+
+Use a fresh trace file for each hardware run. Keep one adapter and one sequencer track active. For a **notes** run, start at 120 BPM with a note on every step and alternate two distinct values on every tested lane, with slides off. Choose lock values that differ from the starting defaults. Capture at least 32 attacks, including the first after transport starts. Repeat with four lanes and at the tempos and clock sources you use. This pattern expects every note to receive one new boundary write per lane.
+
+```sh
+npm run locks:trace -- --adapter g2 --lanes 4 /tmp/g2-48ms.log
+npm run locks:trace -- --adapter live --lanes 4 /tmp/live-40ms.log /tmp/live-20ms.log
+```
+
+The notes check fails on missing MIDI submissions, incomplete or skipped lock batches, writes that complete after their note deadline, and lost trace records. Each capture gets its own result, and the command exits nonzero if any fail. Use `--samples` to set the required attack count and `--budget-ms` to set the maximum lateness beyond the scheduled note. A negative offset means the final write completed ahead of the note. For G2, the report also shows queue time and USB helper time. For Live, write time includes the bridge's reply.
+
+For a **slides** run, use a lock-only pattern with two distant locks on a wide-range parameter. Enable Slide on both locks so the sweep repeats in both directions. Use one lane first. Set the largest acceptable gap between completed intermediate writes. The example uses 22 ms as a trial budget, close to the observed 20 ms median of a single-parameter G2 editor sweep. This budget is a test target.
+
+```sh
+npm run locks:trace -- --adapter g2 --mode slides --samples 32 --budget-ms 22 /tmp/g2-slide.log
+```
+
+The slides check requires that many measured intervals on every tested lane. It also reports skipped samples by reason. Use the same command with `--adapter live` for the Live bridge. Compare equal-length runs with the same patch or Live Set. For note timing, sweep the configured lead and record audio alongside MIDI. Choose the smallest lead that passes the trace check and gives consistent attacks without changing the preceding tails more than you can accept. G2 USB completion and Live bridge replies are host-side timing measurements. Use the audio to confirm when the synth or device applied the lock.
+
+### Audio verification
+
 1. Start with an unmodified G2 patch. Choose one audible parameter and alternate between two values on consecutive notes. Record the MIDI and audio returns on the same timeline. Capture an unlocked run and a locked run at 120 BPM. Use the same patch, note pattern and audio settings for both.
 2. Record several hundred attacks per run. Compare wrong attacks, the preceding note's tail, and onset jitter. Repeat with short and long releases, a chord, microtiming, and more locks. Repeat at 60 and 180 BPM when measuring a timing limit. Separate G2 slot and variation results.
 3. Repeat with a Generic MIDI destination, separating DIN from virtual MIDI. For Live OSC, use a test Live Set, note the instrument and audio buffer size, and record its MIDI and instrument output. Keep the note and lock deadlines aligned for this baseline.

@@ -22,6 +22,10 @@
     "lint:syntax": "node --check electron/main.cjs && node --check electron/preload.cjs && node --check server/*.js && node --check public/*.js && node --check tests/*.test.js",
     "test": "node --test --test-concurrency=1 tests/*.test.js",
     "test:manual": "node --test --test-concurrency=1 tests/manual/*.test.js",
+    "test:locks": "node --test --test-concurrency=1 tests/parameter-locks.test.js tests/nord-g2.test.js tests/ableton-playback.test.js tests/max-for-live.test.js tests/lock-trace-report.test.js tests/lock-load.test.js tests/native-lock-playback.test.js",
+    "test:locks:e2e": "node --test tests/native-lock-playback.test.js",
+    "locks:trace": "node tests/manual/check-lock-trace.mjs",
+    "locks:load": "node tests/manual/stress-locks.mjs",
     "check": "npm run lint && npm run test"
   },
   "dependencies": {

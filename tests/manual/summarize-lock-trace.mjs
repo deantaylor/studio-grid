@@ -1,7 +1,6 @@
-import { createReadStream } from "node:fs";
-import { createInterface } from "node:readline";
 import console from "node:console";
 import process from "node:process";
+import { readLockTrace } from "./lock-trace-report.mjs";
 
 const file = process.argv[2];
 if (!file) {
@@ -9,12 +8,7 @@ if (!file) {
   process.exit(1);
 }
 
-const prefix = "[lock-trace] ";
-const events = [];
-for await (const line of createInterface({ input: createReadStream(file), crlfDelay: Infinity })) {
-  if (line.startsWith(prefix)) events.push(JSON.parse(line.slice(prefix.length)));
-}
-if (!events.length) throw new Error("No lock trace records found.");
+const events = await readLockTrace(file);
 
 const noteTargets = new Map();
 const plannedNotes = new Map();

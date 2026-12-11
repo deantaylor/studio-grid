@@ -136,7 +136,8 @@ export class ParameterPlayback {
   }
 
   configure({ tracks, reserved, swing }, { verified, preview = false, reset, keepValidation } = {}) {
-    if (reset) this.reset({ clearValidation: !keepValidation });
+    const resetValidation = reset && !keepValidation;
+    if (reset) this.reset({ clearValidation: resetValidation });
     const nextKeys = new Set();
     const claimed = new Set(reserved);
     const currentBaselines = new Set();
@@ -172,7 +173,7 @@ export class ParameterPlayback {
         const oldState = confirmed && previous ? this.engine.getState(key) : null;
         const rebase = confirmed && baseline != null && !preview && !reset && !contextChanged && previous?.lane.id === lane.id &&
           parameterAddressKey(previous.lane) === address && oldState?.allowWithoutBaseline && !oldState.suspended;
-        if (!previous || previous.registration !== registration) {
+        if (resetValidation || !previous || previous.registration !== registration) {
           if (rebase) {
             this.engine.rebase(key, { ...lane, page, index }, lane.baseline.value);
           } else {

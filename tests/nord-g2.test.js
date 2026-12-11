@@ -80,6 +80,18 @@ test("a native lock sends one SET_PARAM for the addressed slot, module and varia
   assert.deepEqual([...commands[0].subarray(2, -2)], [1, 0x3a, 5, 0x40, 1, 4, 1, 77, 3]);
 });
 
+test("G2 writes reproduce the editor's captured knob sweep without reading replies", async () => {
+  const values = [0x0b, 0x14, 0x1e, 0x22, 0x24, 0x25, 0x24, 0x21, 0x1c, 0x12, 0x0b, 0];
+  const commands = [];
+  const device = new NordG2Usb({ write: async (bytes) => commands.push(bytes),
+    readInterrupt: () => assert.fail("SET_PARAM must stay write-only") });
+  const address = { slot: 0, version: 1, area: 1, module: 3, parameter: 0, variation: 0 };
+  for (const value of values) await device.writeModuleParameter(address, value);
+  assert.equal(commands[0].toString("hex"), "000d013801400103000b008c23");
+  assert.deepEqual(commands.map((bytes) => [...bytes.subarray(2, -2)]),
+    values.map((value) => [1, 0x38, 1, 0x40, 1, 3, 0, value, 0]));
+});
+
 test("sets saved during the G2 CC experiment reopen with native USB locks", () => {
   const state = new SGridState();
   const route = { outId: "nord", channel: 4 };
